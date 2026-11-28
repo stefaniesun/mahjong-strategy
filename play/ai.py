@@ -47,6 +47,14 @@ class TopMixOpponentPool(BasePolicy):
             if hasattr(pol, "rng"):
                 pol.rng = random.Random(seed * 31 + seat * 17 + offset)
 
+    def force_seat_labels(self, labels: dict[int, str]) -> None:
+        """按名称钉死座位策略,用于重启后恢复同一局(避免重新随机分配)。"""
+        by_label = {spec[2]: spec for spec in self._specs}
+        for seat, name in labels.items():
+            spec = by_label.get(name)
+            if spec is not None:
+                self._seat_spec[seat] = spec
+
     def seat_label(self, seat: int) -> str | None:
         spec = self._seat_spec.get(seat)
         return spec[2] if spec else None

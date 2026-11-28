@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Sequence
 
 from assistant.state import AssistantState
 from assistant.tiles import label, tidx
@@ -86,3 +87,30 @@ def seen_breakdown(state: AssistantState) -> list[dict[str, int]]:
 def breakdown_text(row: dict[str, int]) -> str:
     names = {"own": "你手里", "river": "牌河", "meld": "副露", "win": "亮出的胡牌张"}
     return "、".join(f"{names[key]} {count}" for key, count in row.items() if count)
+
+
+def _runs_of(index: int) -> list[tuple[int, int, int]]:
+    """某张牌能参与的顺子(同花色内, 1~9 内)。"""
+    base = (index // 9) * 9
+    rank = index % 9
+    return [(base + lo, base + lo + 1, base + lo + 2) for lo in (rank - 2, rank - 1, rank) if 0 <= lo <= 6]
+
+
+def run_capability(effective_unseen: Sequence[int]) -> list[bool]:
+    """每种牌是否还有可能被别人组成顺子。
+
+    只要它能参与的每个顺子里都有一张已经绝了(有效余牌为 0), 它就只剩对子/刻子一种用途。
+    这类牌没人会为了搭子留手, 摸到基本直接打出来 —— 是判断"听口会不会被送上门"的关键。
+    """
+    return [any(all(effective_unseen[slot] > 0 for slot in run) for run in _runs_of(index)) for index in range(27)]
+
+
+def run_blockers(index: int, effective_unseen: Sequence[int]) -> list[int]:
+    """让某张牌组不成顺子的那些已绝张(用来解释断链原因)。"""
+    runs = _runs_of(index)
+    if not runs:
+        return []
+    if any(all(effective_unseen[slot] > 0 for slot in run) for run in runs):
+        return []
+    dead = {slot for run in runs for slot in run if effective_unseen[slot] <= 0}
+    return sorted(dead)

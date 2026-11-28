@@ -1,0 +1,104 @@
+{
+  "base": "v6_human_tactics",
+  "cand": "v7_winchoice",
+  "deals": 120,
+  "overall_diff_rate": 0.007300922519667213,
+  "diff_by_kind": {
+    "swap_three": {
+      "diff": 0,
+      "total": 480,
+      "rate": 0.0
+    },
+    "declare_void": {
+      "diff": 0,
+      "total": 480,
+      "rate": 0.0
+    },
+    "discard": {
+      "diff": 68,
+      "total": 5115,
+      "rate": 0.013294232649071359
+    },
+    "pass": {
+      "diff": 4,
+      "total": 10793,
+      "rate": 0.0003706105809320856
+    },
+    "win": {
+      "diff": 54,
+      "total": 196,
+      "rate": 0.2755102040816326
+    },
+    "pong": {
+      "diff": 3,
+      "total": 351,
+      "rate": 0.008547008547008548
+    },
+    "self_win": {
+      "diff": 0,
+      "total": 143,
+      "rate": 0.0
+    },
+    "kong": {
+      "diff": 0,
+      "total": 111,
+      "rate": 0.0
+    }
+  },
+  "diff_detail": {
+    "discard->discard": 68,
+    "win->pass": 54,
+    "pass->pong": 4,
+    "pong->pass": 3
+  },
+  "examples": [
+    {
+      "seed": 9000,
+      "seat": 1,
+      "base": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.TIAO: 'T'>, rank=1), None, None)",
+      "cand": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.WAN: 'W'>, rank=6), None, None)"
+    },
+    {
+      "seed": 9000,
+      "seat": 1,
+      "base": "(<ActionKind.WIN: 'win'>, None, None, None)",
+      "cand": "(<ActionKind.PASS: 'pass'>, None, None, None)"
+    },
+    {
+      "seed": 9001,
+      "seat": 1,
+      "base": "(<ActionKind.WIN: 'win'>, None, None, None)",
+      "cand": "(<ActionKind.PASS: 'pass'>, None, None, None)"
+    },
+    {
+      "seed": 9001,
+      "seat": 3,
+      "base": "(<ActionKind.WIN: 'win'>, None, None, None)",
+      "cand": "(<ActionKind.PASS: 'pass'>, None, None, None)"
+    },
+    {
+      "seed": 9002,
+      "seat": 3,
+      "base": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.BING: 'B'>, rank=3), None, None)",
+      "cand": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.WAN: 'W'>, rank=6), None, None)"
+    },
+    {
+      "seed": 9003,
+      "seat": 2,
+      "base": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.BING: 'B'>, rank=2), None, None)",
+      "cand": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.TIAO: 'T'>, rank=5), None, None)"
+    },
+    {
+      "seed": 9003,
+      "seat": 3,
+      "base": "(<ActionKind.WIN: 'win'>, None, None, None)",
+      "cand": "(<ActionKind.PASS: 'pass'>, None, None, None)"
+    },
+    {
+      "seed": 9003,
+      "seat": 2,
+      "base": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.BING: 'B'>, rank=6), None, None)",
+      "cand": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.TIAO: 'T'>, rank=5), None, None)"
+    }
+  ]
+}

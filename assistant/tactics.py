@@ -28,6 +28,7 @@ from assistant.own_hand import (
     my_remaining_draws,
     own_void,
     p_at_least_one,
+    wait_table,
 )
 from assistant.report import Finding, counted, probable
 from assistant.state import AssistantState
@@ -356,6 +357,80 @@ def advise_pong(
     }
 
 
+def win_or_pass_ev(
+    state: AssistantState,
+    hand: Hand,
+    win_score: int,
+    opp_reads: dict[int, OpponentRead] | None = None,
+    *,
+    eff_unseen: tuple[int, ...] | None = None,
+) -> dict:
+    """0 番点炮胡(落袋 win_score 分) 与 弃胡继续听(搏自摸/再点炮) 的期望分对比。
+
+    口径:
+    - 自摸按"每家 2 分 × 在场家数"(0 番自摸加底), 这是 0 番点炮的 n_active 倍以上, 也是弃胡的主要动机;
+    - 自摸概率用超几何精确算(听口活口 / 剩余牌墙 / 自己还能摸几次);
+    - 别人打出来的机会按"每次对手摸牌约 35% 会送出来"粗估(缺门、断链牌会送), 只作为加分项;
+    - 最后乘 0.85 折减, 扣除被对手抢先胡走的风险。
+    """
+    counts = compute_counts(state)
+    void = own_void(state)
+    hand13 = copy_hand(hand)
+    eff = list(eff_unseen if eff_unseen is not None else counts.unseen)
+    # 正在被打出、等我们决定要不要胡的那张, 弃胡后就躺在牌河上, 不可能再被摸到
+    pending = state.pending_discard
+    if pending is not None:
+        seat_d, tile_d = pending
+        view_d = state.players[seat_d]
+        already_seen = tile_d in view_d.river or tile_d in view_d.discards
+        if not already_seen:
+            pi = tidx(tile_d)
+            eff[pi] = max(0, eff[pi] - 1)
+    waits = wait_table(hand13, void, counts, state, tuple(eff))
+    wall = max(0, state.wall_count)
+    n_active = len(state.active_opponents())
+    draws = my_remaining_draws(state)
+    base = max(1, state.rule_config.base_score)
+    tsumo_total = 2 * base * n_active
+
+    n_waits = sum(int(w["remaining"]) for w in waits)
+    sendable = sum(int(w["remaining"]) for w in waits if not w.get("run_capable", True))
+    p_self = p_at_least_one(wall, n_waits, draws)
+
+    p_ron = 0.0
+    if wall > 0 and n_waits > 0 and n_active > 0:
+        # 每次对手摸牌约有 18% 会把这门牌打出来(缺门/断链会更高, 这里取保守中值);
+        # 对手的机会只算"我摸到之前"的一半, 因为我一胡就不再摸了
+        per_draw = (n_waits / wall) * 0.18
+        opp_chances = max(1.0, draws * n_active / 2.0)
+        p_ron = 1.0 - (1.0 - min(0.9, per_draw)) ** opp_chances
+
+    ev_win = float(win_score)
+    ev_pass = 0.85 * (p_self * tsumo_total + p_ron * win_score)
+
+    # 弃胡的硬门槛: 早中局 + 宽听(活口>=5 且密度>=10%) + 至少两家在场
+    density = (n_waits / wall) if wall else 0.0
+    wide_open = n_waits >= 5 and density >= 0.10 and wall >= 28 and n_active >= 2
+    verdict = "建议弃0番搏大" if (wide_open and ev_pass >= 1.25 * ev_win) else "建议直接胡"
+
+    return {
+        "verdict": verdict,
+        "ev_win": round(ev_win, 2),
+        "ev_pass": round(ev_pass, 2),
+        "n_waits": n_waits,
+        "sendable": sendable,
+        "density": round(density, 3),
+        "wall": wall,
+        "draws": draws,
+        "n_active": n_active,
+        "tsumo_total": tsumo_total,
+        "p_self": round(p_self, 3),
+        "p_ron": round(p_ron, 3),
+        "wide_open": wide_open,
+        "waits": [(w["tile"], int(w["remaining"]), int(w["fan"])) for w in waits],
+    }
+
+
 def advise_win_or_pass(
     state: AssistantState,
     hand: Hand,
@@ -368,13 +443,19 @@ def advise_win_or_pass(
 
     仅针对他家点炮的 0 番平胡; 自摸、抢杠胡或 >=1 番点炮均直接建议胡。
     """
+    ev = win_or_pass_ev(state, hand, win_score, opp_reads) if win_fan == 0 else None
+
+    def _ret(payload: dict) -> dict:
+        """把 EV 账目一并带出, 供界面显示"胡 X 分 vs 过牌期望 Y 分"(不改变原判据)。"""
+        return {**payload, "ev": ev} if ev is not None else payload
+
     if win_fan > 0 or state.wall_count < 24:
-        return {"verdict": "建议直接胡", "summary": "", "reasons": []}
+        return _ret({"verdict": "建议直接胡", "summary": "", "reasons": []})
 
     active_opps = state.active_opponents()
     n_active = len(active_opps)
     if n_active < 2:
-        return {"verdict": "建议直接胡", "summary": "", "reasons": []}
+        return _ret({"verdict": "建议直接胡", "summary": "", "reasons": []})
 
     reads = opp_reads or {}
     # 若场上有对手显露强清一色 / 3副露快听 / 极高听牌警戒, 直接胡牌离场止险
@@ -383,7 +464,7 @@ def advise_win_or_pass(
         if r.flush_level == "strong" or r.n_melds >= 3 or r.tenpai_prob >= 0.78
     ]
     if danger_opps:
-        return {"verdict": "建议直接胡", "summary": "", "reasons": []}
+        return _ret({"verdict": "建议直接胡", "summary": "", "reasons": []})
 
     void_code = state.me.void_suit
     void_idx = SUITS.index(Suit(void_code)) if void_code else None
@@ -418,7 +499,7 @@ def advise_win_or_pass(
             reasons.append(f"手里已有 {concealed_trips} 组暗刻: 留听牌不仅可摸暗杠立收 {2 * base * n_active} 分+1根, 摸主花色邻张还能换多面带根听口")
         reasons.append(f"清一色策略提示: 优先保留现有成型副顺维持听牌防点炮, 待摸进第 11~12 张{dom_cn}子或对子成势后再顺势拆他门冲清一色")
         reasons.append("注意过庄规则: 弃胡后至下巡自己摸牌前, 只能胡 >=1 番点炮或自摸")
-        return {"verdict": verdict, "summary": summary, "reasons": reasons, "dom_suit": dom_cn, "n_dom": n_dom}
+        return _ret({"verdict": verdict, "summary": summary, "reasons": reasons, "dom_suit": dom_cn, "n_dom": n_dom})
 
     if n_active == 3 and state.wall_count >= 28 and concealed_trips >= 1:
         verdict = "建议弃0番搏大" if (concealed_trips >= 2 or state.wall_count >= 32) else "可权衡弃0番"
@@ -428,9 +509,37 @@ def advise_win_or_pass(
         )
         reasons.append(f"3 家全在场时自摸收益是 0 番点炮的 6 倍(+{tsumo_0fan_total}分 vs +{win_score}分), 摸暗杠立收 {2 * base * n_active} 分+1根")
         reasons.append("注意过庄规则: 弃胡后至下巡自己摸牌前, 只能胡 >=1 番点炮或自摸")
-        return {"verdict": verdict, "summary": summary, "reasons": reasons, "dom_suit": dom_cn, "n_dom": n_dom}
+        return _ret({"verdict": verdict, "summary": summary, "reasons": reasons, "dom_suit": dom_cn, "n_dom": n_dom})
 
-    return {"verdict": "建议直接胡", "summary": "", "reasons": []}
+    # 宽听自摸通道: 没有清一色潜力也没有暗刻, 但听口够宽、局还早时, 自摸 n 倍收益同样值得弃 0 番
+    if ev is not None and ev["verdict"] == "建议弃0番搏大":
+        ratio = ev["tsumo_total"] / max(1, win_score)
+        summary = (
+            f"当前仅 0 番点炮(+{win_score} 分), 但听口有 {ev['n_waits']} 张活口"
+            f"(余墙 {ev['wall']} 张·自己还能摸 {ev['draws']} 次), 0 番自摸在场 {ev['n_active']} 家可收 "
+            f"{ev['tsumo_total']} 分; 过牌期望约 {ev['ev_pass']} 分 vs 胡牌 {ev['ev_win']} 分, 建议弃胡搏自摸"
+        )
+        reasons.append(
+            f"自摸概率约 {ev['p_self'] * 100:.0f}%(听口 {ev['n_waits']} 张 / 墙 {ev['wall']} 张 / 还能摸 {ev['draws']} 次)"
+        )
+        reasons.append(
+            f"对手把牌送出来的概率粗估 {ev['p_ron'] * 100:.0f}%"
+            + (f"(其中 {ev['sendable']} 张是断链牌, 对手摸到基本直接打)" if ev["sendable"] else "")
+        )
+        reasons.append(f"0 番自摸收 {ev['tsumo_total']} 分, 是 0 番点炮({win_score} 分)的 {ratio:.0f} 倍")
+        reasons.append("注意过庄规则: 弃胡后至下巡自己摸牌前, 只能胡 >=1 番点炮或自摸")
+        return _ret(
+            {
+                "verdict": "建议弃0番搏大",
+                "summary": summary,
+                "reasons": reasons,
+                "ev_pass": ev["ev_pass"],
+                "ev_win": ev["ev_win"],
+                "n_waits": ev["n_waits"],
+            }
+        )
+
+    return _ret({"verdict": "建议直接胡", "summary": "", "reasons": []})
 
 
 def advise_kong(

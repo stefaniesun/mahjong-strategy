@@ -8,7 +8,15 @@ from typing import Any
 import numpy as np
 
 from assistant.alerts import build_alerts
-from assistant.counting import TileCounts, breakdown_text, compute_counts, conservation_errors, seen_breakdown
+from assistant.counting import (
+    TileCounts,
+    breakdown_text,
+    compute_counts,
+    conservation_errors,
+    run_blockers,
+    run_capability,
+    seen_breakdown,
+)
 from assistant.danger import analyze_danger, estimate_wall_expected, random_pool
 from assistant.endgame_enum import enumerate_endgame_opponents
 from assistant.known_holdings import swap_floors
@@ -97,9 +105,25 @@ def _remaining_section(
     pool, pool_total = random_pool(counts, winners, floors)
     wall_exp, winner_exp, active_opp_exp = estimate_wall_expected(state, counts, winners, floors)
     certain_locked = [sum(inf.certain[t] for inf in winners) for t in range(27)]
+    eff_row = [max(0, counts.unseen[t] - certain_locked[t]) for t in range(27)]
+    can_run = run_capability(eff_row)
+    # 牌墙确定牌:已胡者除锁定张数外不可能再多拿这张, 且所有未胡对手都定缺这一门
+    # => 这些牌没有别的去处, 只可能还在牌墙里
+    # 注意 winner_exp 含 certain_locked 部分, 要先减掉再判断"是否可能额外持有"
+    wall_locked = [0] * 27
+    for t in range(27):
+        if eff_row[t] <= 0 or (winner_exp[t] - certain_locked[t]) > 1e-6:
+            continue
+        suit = SUIT_ORDER[t // 9]
+        holder_possible = any(
+            p.seat != state.perspective and not p.won and p.void_suit != suit for p in state.players
+        )
+        if not holder_possible:
+            wall_locked[t] = eff_row[t]
     rows = []
     for t in range(27):
-        eff_unseen = max(0, counts.unseen[t] - certain_locked[t])
+        eff_unseen = eff_row[t]
+        blockers = run_blockers(t, eff_row) if eff_unseen and not can_run[t] else []
         rows.append(
             {
                 "tile": label(t),
@@ -108,6 +132,9 @@ def _remaining_section(
                 "certain_locked": certain_locked[t],
                 "effective_unseen": eff_unseen,
                 "exhausted": eff_unseen == 0,
+                "run_capable": can_run[t],
+                "break_by": [label(b) for b in blockers],
+                "wall_certain": wall_locked[t],
                 "seen_from": breakdown_text(breakdown[t]),
                 "wall_expected": round(wall_exp[t], 2),
                 "winner_expected": round(winner_exp[t], 2),
@@ -169,13 +196,16 @@ def _remaining_section(
                 "tile": label(base + r),
                 "unseen": counts.unseen[base + r],
                 "certain_locked": certain_locked[base + r],
-                "effective_unseen": max(0, counts.unseen[base + r] - certain_locked[base + r]),
+                "effective_unseen": eff_row[base + r],
+                "run_capable": can_run[base + r],
+                "break_by": [label(b) for b in (run_blockers(base + r, eff_row) if eff_row[base + r] and not can_run[base + r] else [])],
                 "wall_expected": round(wall_exp[base + r], 2),
                 "winner_expected": round(winner_exp[base + r], 2),
                 "active_opp_expected": round(active_opp_exp[base + r], 2),
             }
             for r in range(9)
         ]
+        isolated = [label(base + r) for r in range(9) if eff_row[base + r] > 0 and not can_run[base + r]]
         suit_summary.append(
             {
                 "suit": s_code,
@@ -188,6 +218,8 @@ def _remaining_section(
                 "wall_share": round(s_wall / counts.wall, 3) if counts.wall > 0 else 0.0,
                 "winner_expected": round(s_win, 2),
                 "active_opp_expected": round(s_opp, 2),
+                "isolated": isolated,
+                "isolated_blockers": sorted({lib for r in range(9) if eff_row[base + r] > 0 and not can_run[base + r] for lib in (label(b) for b in run_blockers(base + r, eff_row))}),
                 "winner_clues": winner_clues,
                 "tiles": tiles_detail,
             }
@@ -221,6 +253,45 @@ def _remaining_section(
                     f"在牌墙和在场对手暗手牌之间分布的牌共约 {pool_total:.0f} 张,其中牌墙 {counts.wall} 张",
                     "已结合已胡者反推、换牌底牌与在场对手定缺清门进度校正牌墙占比",
                 ],
+            )
+        )
+
+    # 断链:能凑成顺子的张已经绝了, 剩下的同类牌只剩对子/刻子一种用途
+    for summary in suit_summary:
+        iso = summary.get("isolated") or []
+        if not iso:
+            continue
+        blockers = summary.get("isolated_blockers") or []
+        detail = next((f"{t['tile']} 缺 {'、'.join(t['break_by'])}" for t in summary["tiles"] if t["tile"] in iso and t["break_by"]), "")
+        findings.append(
+            probable(
+                "remaining",
+                f"{summary['label']} 断了顺子:{'、'.join(iso)} 只剩对子/刻子用途",
+                [
+                    f"让它们成顺子的牌已经绝了:{'、'.join(blockers) or '同门两侧'}"
+                    + (f"({detail})" if detail else ""),
+                    "这类牌没人会为搭子留手, 摸到基本直接打出来 —— 听它们更容易被人送上门",
+                ],
+                tiles=iso,
+            )
+        )
+    locked_items = [(label(t), wall_locked[t]) for t in range(27) if wall_locked[t]]
+    if locked_items:
+        who_voids = [
+            f"{seat_name(p.seat, state.perspective)} 定缺{suit_label(p.void_suit)}"
+            for p in state.players
+            if p.seat != state.perspective and not p.won and p.void_suit
+        ]
+        findings.append(
+            certain(
+                "wall_certain",
+                f"牌墙里一定还有:{'、'.join(f'{n}×{c}' if c > 1 else n for n, c in locked_items)}",
+                [
+                    f"这些牌已经没有别的去处:牌墙还剩 {counts.wall} 张,而这 {sum(c for _, c in locked_items)} 张只可能落在里面",
+                    f"已胡者的所有可能牌型里都没有它们",
+                    *(who_voids or ["在场对手都还在牌局里,但这一门已被定缺封死"]),
+                ],
+                tiles=[{"tile": n, "count": c} for n, c in locked_items],
             )
         )
     return rows, suit_summary, findings

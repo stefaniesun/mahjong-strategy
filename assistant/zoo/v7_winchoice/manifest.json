@@ -1,0 +1,8 @@
+{
+  "version": "v7_winchoice",
+  "git_commit": "8c40068",
+  "git_subject": "feat(tools): add per-decision EV explainer for human review sessions",
+  "created_at": "2026-11-29 00:39:42",
+  "note": "0番点炮胡 vs 弃胡搏自摸的 EV 比较: 新增宽听自摸通道(听口≥5张且密度≥10%、余墙≥28、在场≥2家时用超几何算自摸概率), 界面同时显示胡/过期望",
+  "benchmark": {}
+}

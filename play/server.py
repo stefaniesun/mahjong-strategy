@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import threading
 import time
 import webbrowser
@@ -35,8 +36,11 @@ def create_app(session: GameSession) -> FastAPI:
         return {"events": events or [], "view": session.view()}
 
     @app.get("/", response_class=HTMLResponse)
-    def index() -> str:
-        return (STATIC / "index.html").read_text(encoding="utf-8")
+    def index() -> HTMLResponse:
+        return HTMLResponse(
+            (STATIC / "index.html").read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-store, must-revalidate"},
+        )
 
     @app.get("/tiles/{name}")
     def tile(name: str) -> FileResponse:
@@ -93,20 +97,40 @@ def main() -> None:
     )
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--port", type=int, default=8770)
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="监听地址。默认只监听本机;需要同局域网其他设备访问时显式传 0.0.0.0",
+    )
     parser.add_argument("--seed", type=int, default=None, help="固定随机种子,便于复现")
     parser.add_argument("--log-dir", type=Path, default=None)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument(
+        "--restore",
+        type=Path,
+        default=None,
+        help="从快照 json 恢复牌局(配合 /api/mark 导出的 replay),重启后接着打同一局",
+    )
     args = parser.parse_args()
 
     print("正在加载 AI 模型…", flush=True)
     ai, ai_name = load_ai(args.ai, args.checkpoint)
     log_dir = args.log_dir or ROOT / "outputs" / "play" / time.strftime("%Y%m%d_%H%M%S")
     session = GameSession(ai, ai_name=ai_name, log_dir=log_dir, rng_seed=args.seed)
+    if args.restore:
+        payload = json.loads(args.restore.read_text(encoding="utf-8"))
+        session.restore(payload)
+        print(
+            f"已恢复牌局:{args.restore}\n"
+            f"  第 {session.hand_no} 局 seed={session.seed} 庄家={session.dealer} "
+            f"已重放 {len(session.log.steps)} 步 余牌={len(session.state.wall)} 阶段={session.state.phase}",
+            flush=True,
+        )
     url = f"http://127.0.0.1:{args.port}"
     print(f"对手:{ai_name}\n对局记录与标记保存在:{log_dir}\n打开 {url}", flush=True)
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
-    uvicorn.run(create_app(session), host="0.0.0.0", port=args.port, log_level="warning")
+    uvicorn.run(create_app(session), host=args.host, port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ from engine.meld import Meld, MeldKind
 from engine.tiles import Suit, Tile, parse_tile
 from engine.ting_check import ting_tiles
 
-from assistant.counting import TileCounts
+from assistant.counting import TileCounts, run_blockers, run_capability
 from assistant.danger import estimate_wall_expected, random_pool
 from assistant.opponent_read import OpponentRead
 from assistant.report import Finding, certain, counted, probable
@@ -229,6 +229,7 @@ def wait_table(
     rows = []
     payers = len(state.active_opponents())
     rem_arr = eff_unseen if eff_unseen is not None else counts.unseen
+    can_run = run_capability(rem_arr)
     for tile in sorted(ting_tiles(hand13, void), key=lambda t: t.index):
         trial = copy_hand(hand13)
         trial.add(tile)
@@ -238,6 +239,8 @@ def wait_table(
             "tile": label(tile.index),
             "remaining": rem_arr[tile.index],
             "raw_unseen": counts.unseen[tile.index],
+            "run_capable": can_run[tile.index],
+            "break_by": [label(b) for b in run_blockers(tile.index, rem_arr)] if not can_run[tile.index] else [],
             "fan": ron.fan,
             "patterns": ron.patterns,
             "ron_score": ron.score_per_payer,

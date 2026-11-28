@@ -977,6 +977,50 @@
       align-content: start;
     }
 
+    /* 牌墙确定牌:牌桌中央上方的绿色小条 */
+    .wall-cert {
+      grid-area: rtop;
+      align-self: end;
+      justify-self: center;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(4, 34, 20, .88);
+      border: 1px solid #22c55e;
+      box-shadow: 0 0 12px rgba(34, 197, 94, .35);
+      color: #eafff2;
+      font-size: 11px;
+      line-height: 1;
+      white-space: nowrap;
+      z-index: 4;
+    }
+
+    .wall-cert .wc-lbl {
+      color: #86efac;
+      font-weight: 700;
+      letter-spacing: .5px;
+    }
+
+    .wall-cert .wc-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 1px;
+      font-weight: 700;
+      color: #fff;
+    }
+
+    .wall-cert .wc-item .tile {
+      height: 22px;
+    }
+
+    .wall-cert .wc-total {
+      color: #bbeecd;
+      font-size: 10px;
+      opacity: .85;
+    }
+
     .r-top {
       grid-area: rtop;
       grid-template-columns: repeat(8, auto);
@@ -1460,6 +1504,28 @@
       color: #fbbf24;
     }
 
+    .tenpai-dock .td-nat {
+      display: inline-block;
+      margin-top: 1px;
+      padding: 0 4px;
+      border-radius: 4px;
+      font-size: 9px;
+      font-weight: 700;
+      line-height: 1.4;
+    }
+
+    .tenpai-dock .td-nat.send {
+      background: rgba(245, 158, 11, .3);
+      color: #fde68a;
+      border: 1px solid rgba(251, 191, 36, .5);
+    }
+
+    .tenpai-dock .td-nat.hold {
+      background: rgba(59, 130, 246, .28);
+      color: #bfdbfe;
+      border: 1px solid rgba(147, 197, 253, .45);
+    }
+
     /* ---------- 主桌残局/花色推理浮卡 ---------- */
     .suit-hud {
       position: absolute;
@@ -1571,6 +1637,29 @@
       background: rgba(245, 158, 11, .2);
       border: 1px solid rgba(251, 191, 36, .45);
       color: #fcd34d;
+    }
+
+    .suit-hud .sh-pill.iso {
+      background: rgba(217, 119, 6, .26);
+      border: 1px solid rgba(251, 146, 60, .6);
+      color: #fdba74;
+    }
+
+    .suit-hud .sh-cell.iso .tile {
+      box-shadow: 0 0 0 2px rgba(251, 146, 60, .85);
+      border-radius: 3px;
+    }
+
+    .suit-hud .sh-cell .iso-tag {
+      display: block;
+      font-size: 8px;
+      font-weight: 700;
+      line-height: 1.1;
+      max-width: 42px;
+      margin: 0 auto;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .suit-hud .sh-clue {
@@ -2082,6 +2171,111 @@
       opacity: .4;
     }
 
+    .rem-cell.iso .tile {
+      outline: 1.5px dashed #d97706;
+      outline-offset: 1px;
+      border-radius: 3px;
+    }
+
+    .rem-cell .iso-tag {
+      display: block;
+      color: #b45309;
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: .5px;
+      min-height: 0;
+      margin-top: -2px;
+    }
+
+    /* 牌墙确定牌:已排除所有对手,只可能还在墙里 */
+    .rem-cell.wall-lock .tile {
+      outline: 1.5px solid #15803d;
+      outline-offset: 1px;
+      border-radius: 3px;
+    }
+
+    .rem-cell .wall-tag {
+      display: block;
+      color: #15803d;
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: .5px;
+      min-height: 0;
+      margin-top: -2px;
+    }
+
+    .wc-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .wc-chip {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      background: rgba(21, 128, 61, .09);
+      border: 1px solid rgba(21, 128, 61, .38);
+      border-radius: 6px;
+      padding: 3px 6px;
+    }
+
+    .wc-chip .tile {
+      max-width: 26px;
+      --riv-w: 26px;
+      --riv-h: auto;
+    }
+
+    .wc-chip b {
+      font-size: 12px;
+      color: #15803d;
+    }
+
+    .wc-note {
+      margin-top: 8px;
+      font-size: 12px;
+      line-height: 1.55;
+    }
+
+    .wc-basis {
+      margin: 6px 0 0;
+      padding-left: 16px;
+      font-size: 11px;
+      line-height: 1.5;
+      color: #6b6253;
+    }
+
+    .wc-basis li {
+      margin-bottom: 2px;
+    }
+
+    .wait-nature {
+      display: inline-block;
+      padding: 1px 5px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .wait-nature.send {
+      color: #92400e;
+      background: #fef3c7;
+      border: 1px solid #fcd34d;
+    }
+
+    .wait-nature.hold {
+      color: #1e40af;
+      background: #e0e7ff;
+      border: 1px solid #c7d2fe;
+    }
+
+    .wait-nature.dead {
+      color: #7f1d1d;
+      background: #fee2e2;
+      border: 1px solid #fecaca;
+    }
+
     .winner-card {
       border: 1px solid #ead9b5;
       border-radius: 8px;
@@ -2549,6 +2743,17 @@
     }
     let freshSeats = new Set();
 
+    // 牌墙确定牌:已排除已胡者与在场对手, 只可能还在墙里 —— 直接贴在牌桌中央上方
+    function wallCertHtml() {
+      const rows = ((view && view.report && view.report.remaining) || []).filter(r => Number(r.wall_certain) > 0);
+      if (!rows.length) return '';
+      const total = rows.reduce((s, r) => s + Number(r.wall_certain), 0);
+      const items = rows.map(r => `<span class="wc-item">${miniL(r.tile)}<b>×${Number(r.wall_certain)}</b></span>`).join('');
+      const tip = `牌墙里一定还有:${rows.map(r => r.tile + '×' + Number(r.wall_certain)).join('、')}`
+        + '\n依据:已胡者的牌型里放不进这张牌,未胡的对手又都定缺这一门 —— 除了牌墙没有别的去处,所以它一定会被摸到';
+      return `<div class="wall-cert" title="${esc(tip)}"><span class="wc-lbl">墙内必在</span>${items}<span class="wc-total">共 ${total} 张</span></div>`;
+    }
+
     function renderTable() {
       const v = view;
       const s = v.seats;
@@ -2574,6 +2779,7 @@
     <div class="river r-top">${riverHtml(top, 'top')}</div>
     <div class="river r-left">${riverHtml(left, 'left')}</div>
     <div class="compass">${dirs}<div class="mid"><div class="wall">${v.wall}</div><div class="lbl">余牌 · ${phaseText}</div></div></div>
+    ${wallCertHtml()}
     <div class="river r-right">${riverHtml(right, 'right')}</div>
     <div class="river r-bot">${riverHtml(me, 'bottom')}</div>
   </div>
@@ -2653,7 +2859,8 @@
       const wallPct = Math.round((cur.wall_share || 0) * 100);
       const pills = `${voidPill}<span class="sh-pill wall">墙内 ≈${cur.wall_expected.toFixed(1)}/${v.wall} (${wallPct}%)</span>`
         + (cur.winner_expected >= 0.2 ? `<span class="sh-pill win">已胡估扣 ≈${cur.winner_expected.toFixed(1)}</span>` : '')
-        + `<span class="sh-pill">在场对手 ≈${cur.active_opp_expected.toFixed(1)}</span>`;
+        + `<span class="sh-pill">在场对手 ≈${cur.active_opp_expected.toFixed(1)}</span>`
+        + ((cur.isolated || []).length ? `<span class="sh-pill iso" title="能凑成顺子的牌已经绝了, 只剩对子/刻子用途: 谁摸到都会直接打出来">断链 ${cur.isolated.map(esc).join('·')}</span>` : '');
 
       const enums = v.report?.endgame_enums || [];
       const enumHtml = enums.map(em => {
@@ -2677,12 +2884,15 @@
         const eff = t.effective_unseen !== undefined ? t.effective_unseen : t.unseen;
         const locked = Number(t.certain_locked) || 0;
         const zero = eff === 0;
+        const iso = !zero && t.run_capable === false;
         const statusLbl = t.unseen === 0 ? '绝' : (eff === 0 ? '锁绝' : (locked > 0 ? '实余' + eff : '余' + t.unseen));
         const wk = locked > 0
           ? `<span class="ck" style="color:#7dd3fc;font-weight:700">必扣${locked}</span>`
           : (t.winner_expected >= 0.25 ? `<span class="ck">扣${t.winner_expected.toFixed(1)}</span>` : '');
-        const tip = `${t.tile} · 牌面未现 ${t.unseen} 张${locked ? ` (已胡100%锁死 ${locked} 张, 实际在外 ${eff} 张)` : ''} | 墙内估 ${t.wall_expected.toFixed(2)} | 已胡估扣 ${t.winner_expected.toFixed(2)} | 在场对手 ${t.active_opp_expected.toFixed(2)}`;
-        return `<div class="sh-cell ${zero ? 'zero' : ''} ${isW ? 'is-wait' : ''}" title="${esc(tip)}">${tileHtml(code, 'mini')}<div class="sh-cmeta"><b>${statusLbl}</b><span class="cw">${zero ? '' : '墙' + t.wall_expected.toFixed(1)}</span>${wk}</div></div>`;
+        const isoTag = iso ? `<span class="iso-tag" style="color:#fbbf24">断${(t.break_by || []).length ? '·' + t.break_by.join('/') + '已绝' : ''}</span>` : '';
+        const tip = `${t.tile} · 牌面未现 ${t.unseen} 张${locked ? ` (已胡100%锁死 ${locked} 张, 实际在外 ${eff} 张)` : ''} | 墙内估 ${t.wall_expected.toFixed(2)} | 已胡估扣 ${t.winner_expected.toFixed(2)} | 在场对手 ${t.active_opp_expected.toFixed(2)}`
+          + (iso ? `\n断链:让它成顺子的 ${(t.break_by || []).join('、') || '同门牌'} 已经绝了 → 只能做对子/刻子, 谁摸到都会直接打出来` : '');
+        return `<div class="sh-cell ${zero ? 'zero' : ''} ${isW ? 'is-wait' : ''} ${iso ? 'iso' : ''}" title="${esc(tip)}">${tileHtml(code, 'mini')}<div class="sh-cmeta"><b>${statusLbl}</b><span class="cw">${zero ? '' : '墙' + t.wall_expected.toFixed(1)}</span>${wk}${isoTag}</div></div>`;
       }).join('');
 
       return `<div class="suit-hud"><div class="sh-top"><span class="sh-title">🔍 ${esc(cur.label)}子推理</span><div style="display:flex;align-items:center;gap:4px"><div class="sh-tabs">${tabs}</div><button class="sh-toggle" onclick="toggleSuitHud()">收起</button></div></div><div class="sh-pills">${pills}</div>${enumHtml}${clues}<div class="sh-grid">${grid}</div></div>`;
@@ -2759,7 +2969,9 @@
         const wLock = winExp >= 0.25 ? ` <span class="wlock">扣≈${winExp.toFixed(1)}</span>` : '';
         const hollowTag = isHollow ? ` <span style="background:rgba(245,158,11,.28);color:#fde68a;border-radius:4px;padding:0 3px;font-weight:700">疑空</span>` : '';
         const infHtml = hasInf ? `<span class="td-inf">墙≈${wExp.toFixed(1)}${wLock}${hollowTag}</span>` : '';
-        return `<div class="td-item ${rem === 0 ? 'dead' : ''}">${tileHtml(code, 'mini')}<div class="td-meta"><span class="td-rem ${remCls}">${remTxt}</span><span class="td-fan ${fanCls}">${fanTxt}</span>${infHtml}</div></div>`;
+        const nat = rem > 0 ? waitNature(w) : null;
+        const natTag = nat ? `<span class="td-nat ${nat.cls}" title="${esc(nat.note)}">${nat.tag}</span>` : '';
+        return `<div class="td-item ${rem === 0 ? 'dead' : ''}">${tileHtml(code, 'mini')}<div class="td-meta"><span class="td-rem ${remCls}">${remTxt}</span><span class="td-fan ${fanCls}">${fanTxt}</span>${infHtml}${natTag}</div></div>`;
       }).join('');
       const totWall = waits.reduce((s, w) => s + (Number(w.wall_expected) || 0), 0);
       const hasWall = waits.some(w => w.wall_expected !== undefined);
@@ -3109,9 +3321,17 @@
       if (winAlert) {
         if (passWinAlert && passWinAlert.data.pass_win_advice.verdict === '建议弃0番搏大') {
           const adv = passWinAlert.data.pass_win_advice;
-          return `<div class="decision-hero"><div class="eyebrow">第一优先 · 攻守抉择（0番可胡）</div><h3><span style="color:#b45309">⚖ 建议弃0番搏大</span></h3><div class="reason">${esc(adv.summary)}</div><div class="quick-actions"><div class="quick-action"><b>${esc(winAlert.title)}</b>若求稳可直接胡</div></div></div>`;
+          const ev = adv.ev || {};
+          const nums = (ev.ev_pass !== undefined)
+            ? `<div class="quick-actions"><div class="quick-action"><b>${ev.ev_pass}</b>过牌期望分</div><div class="quick-action"><b>${ev.ev_win}</b>直接胡得分</div><div class="quick-action"><b>${Math.round((ev.p_self || 0) * 100)}%</b>自摸概率</div><div class="quick-action"><b>${ev.n_waits}</b>听口活口</div></div>`
+            : `<div class="quick-actions"><div class="quick-action"><b>${esc(winAlert.title)}</b>若求稳可直接胡</div></div>`;
+          return `<div class="decision-hero"><div class="eyebrow">第一优先 · 攻守抉择（0番可胡）</div><h3><span style="color:#b45309">⚖ 建议弃0番搏大</span></h3><div class="reason">${esc(adv.summary)}</div>${nums}</div>`;
         }
-        const extra = passWinAlert ? `<div style="margin-top:6px;font-size:12px;color:#92400e;background:#fef3c7;border-radius:6px;padding:4px 8px">💡 ${esc(passWinAlert.data.pass_win_advice.summary)}</div>` : '';
+        const adv2 = passWinAlert ? passWinAlert.data.pass_win_advice : null;
+        const ev2 = adv2 && adv2.ev;
+        const extra = ev2
+          ? `<div class="quick-actions" style="margin-top:8px"><div class="quick-action"><b>${ev2.ev_win}</b>直接胡</div><div class="quick-action"><b>${ev2.ev_pass}</b>过牌期望</div><div class="quick-action"><b>${Math.round((ev2.p_self || 0) * 100)}%</b>自摸概率</div><div class="quick-action"><b>${ev2.n_waits}</b>听口活口</div></div><div style="margin-top:4px;font-size:11px;color:#92400e">${esc(adv2.summary || '')}</div>`
+          : (adv2 ? `<div style="margin-top:6px;font-size:12px;color:#92400e;background:#fef3c7;border-radius:6px;padding:4px 8px">💡 ${esc(adv2.summary)}</div>` : '');
         return `<div class="decision-hero"><div class="eyebrow">第一优先 · 胡牌</div><h3>${esc(winAlert.title)}</h3><div class="reason">${esc((winAlert.basis || []).join(' · ') || '满足胡牌条件')}</div>${extra}</div>`;
       }
 
@@ -3172,6 +3392,16 @@
       const list = rep.sections.alerts || [];
       return card('①', '规则提醒', list.length ? list.map(finding).join('') : '<div class="empty">暂无需要提醒的规则</div>');
     }
+    // 听口的"性质": 断链牌对手用不上, 会被打出来; 能成顺子的活张对手会留着
+    function waitNature(w) {
+      if (w.run_capable === undefined) return null; // 旧后端不带这个字段就不显示
+      if (!Number(w.remaining)) return { cls: 'dead', tag: '死听', note: '牌已全部现身或扣在已胡者手里' };
+      if (w.run_capable === false) {
+        const brk = (w.break_by || []).join('、');
+        return { cls: 'send', tag: '会被送', note: `断链:${brk || '同门两侧'}已绝,对手只能做对子/刻子,摸到基本直接打` };
+      }
+      return { cls: 'hold', tag: '有人抢', note: '还能组顺子,对手留着有用,主要靠自己摸' };
+    }
     function renderOwn(rep) {
       const info = rep.own_info;
       if (!info) return '';
@@ -3194,7 +3424,7 @@
         const useful = (info.useful || []).map(u => `${miniL(u.tile)}<small class="muted">${u.remaining}</small>`).join(' ');
         body = `<div>向听 <b>${info.shanten}</b> · 有效进张剩 <b>${info.live}</b> 张</div><div style="margin:4px 0">${useful || '<span class="muted">无</span>'}</div>`;
         if (info.waits && info.waits.length) {
-          body += `<table class="t"><thead><tr><th>听</th><th>剩</th><th>番</th><th>点炮得</th><th>自摸每家</th></tr></thead><tbody>${info.waits.map(w => `<tr><td>${miniL(w.tile)}</td><td>${w.remaining}</td><td>${w.fan}</td><td>${w.ron_score}</td><td>${w.tsumo_each}</td></tr>`).join('')}</tbody></table>`;
+          body += `<table class="t"><thead><tr><th>听</th><th>剩</th><th>番</th><th>点炮得</th><th>自摸每家</th><th>性质</th></tr></thead><tbody>${info.waits.map(w => { const nat = waitNature(w) || { cls: '', tag: '—', note: '' }; return `<tr title="${esc(nat.note)}"><td>${miniL(w.tile)}</td><td>${w.remaining}</td><td>${w.fan}</td><td>${w.ron_score}</td><td>${w.tsumo_each}</td><td><span class="wait-nature ${nat.cls}">${nat.tag}</span></td></tr>`; }).join('')}</tbody></table>`;
         }
       }
       return card('②', '自己的牌', body + findingsBlock(rep.sections.own_hand, '全部结论'), info.mode === 'discard' ? '鼠标停在手牌上会高亮对应行' : '');
@@ -3247,6 +3477,33 @@
       }).join('');
       return card('④', '已胡者手牌反推', cards + findingsBlock(rep.sections.winners, '全部结论'));
     }
+    function renderWaits(rep) {
+      const info = rep.own_info;
+      if (!info || info.mode !== 'discard') return '';
+      const list = (info.discard_v2_options && info.discard_v2_options.length) ? info.discard_v2_options : (info.candidates || []);
+      const pick = (list || []).find(c => (c.waits || []).length);
+      if (!pick) return '';
+      const waits = pick.waits || [];
+      if (!waits.some(w => w.run_capable !== undefined)) return ''; // 后端未提供断链判定时不显示
+      const face = waits.reduce((sum, w) => sum + (Number(w.remaining) || 0), 0);
+      const wallSum = waits.reduce((sum, w) => sum + (Number(w.wall_expected) || 0), 0);
+      const classify = waitNature;
+      const rows = waits.map(w => {
+        const nat = classify(w) || { cls: '', tag: '—', note: '' };
+        const wall = w.wall_expected !== undefined ? w.wall_expected.toFixed(1) : '—';
+        const opp = w.active_opp_expected !== undefined ? w.active_opp_expected.toFixed(1) : '—';
+        const win = w.winner_expected !== undefined ? w.winner_expected.toFixed(1) : '—';
+        return `<tr title="${esc(nat.note)}"><td>${miniL(w.tile)}</td><td>${w.remaining}</td><td>${wall}</td><td>${opp}</td><td>${win}</td><td>${w.fan}番</td><td><span class="wait-nature ${nat.cls}">${nat.tag}</span></td></tr>`;
+      }).join('');
+      const sendable = waits.filter(w => Number(w.remaining) && w.run_capable === false);
+      const keepable = waits.filter(w => Number(w.remaining) && w.run_capable !== false);
+      let verdict = '';
+      if (sendable.length) verdict += `<div style="font-size:12px;color:#92400e;margin-top:4px">主收 <b>${sendable.map(w => esc(w.tile)).join('、')}</b>:断链牌没人留手,大概率被对手打出来送胡。</div>`;
+      if (keepable.length) verdict += `<div style="font-size:12px;color:#1e40af;margin-top:2px">${keepable.map(w => esc(w.tile)).join('、')} 是活张:对手留着有用,别指望点炮,只能靠自摸(墙内≈${keepable.reduce((s, w) => s + (Number(w.wall_expected) || 0), 0).toFixed(1)} 张)。</div>`;
+      return card('⑥', '听口质量', `<div class="criterion">打 ${miniL(pick.tile)} 后听牌 · 牌面 <b>${face}</b> 张 · 墙内≈${wallSum.toFixed(1)} 张</div>
+      <table class="t"><thead><tr><th>听</th><th>剩</th><th>墙≈</th><th>在场≈</th><th>已胡≈</th><th>番</th><th>性质</th></tr></thead><tbody>${rows}</tbody></table>${verdict}
+      <div class="assume">"断链"= 能凑成顺子的牌已经绝了, 只剩对子/刻子用途; "在场≈"= 估计还压在在场对手暗手里的张数, 越高越说明有人握着不撒手。</div>`);
+    }
     function renderRemaining(rep) {
       const rows = rep.remaining || [];
       if (!rows.length) return '';
@@ -3258,13 +3515,38 @@
           const eff = row.effective_unseen !== undefined ? row.effective_unseen : row.unseen;
           const locked = Number(row.certain_locked) || 0;
           const gone = eff === 0;
+          const iso = !gone && row.run_capable === false;
+          const wc = Number(row.wall_certain) || 0;
           const lbl = row.unseen === 0 ? '绝' : (eff === 0 ? '锁绝' : String(eff));
-          const tip = `${r + 1}${SUIT_CN[s]} · 已现:${row.seen_from || '无'}${locked ? ` · 已胡100%锁死 ${locked} 张` : ''}`;
-          g += `<div class="rem-cell ${gone ? 'zero' : eff === 1 ? 'last' : ''}">${tileHtml(code, 'mini', `title="${esc(tip)}"`)}<b>${lbl}</b><span>${gone ? (locked ? '必扣' + locked : '') : '≈' + Number(row.wall_expected).toFixed(1)}</span></div>`;
+          const brk = (row.break_by || []).join('、');
+          const tip = `${r + 1}${SUIT_CN[s]} · 已现:${row.seen_from || '无'}${locked ? ` · 已胡100%锁死 ${locked} 张` : ''}`
+            + (wc ? `\n牌墙必在 ${wc} 张:已排除所有对手(已胡者牌型里没有、在场对手都定缺这一门), 只可能还在墙里` : '')
+            + (iso ? `\n断链:让它成顺子的 ${brk || '同门牌'} 已绝 → 只剩对子/刻子, 谁摸到都会打出来` : '');
+          g += `<div class="rem-cell ${gone ? 'zero' : eff === 1 ? 'last' : ''} ${iso ? 'iso' : ''} ${wc ? 'wall-lock' : ''}">${tileHtml(code, 'mini', `title="${esc(tip)}"`)}<b>${lbl}</b><span>${gone ? (locked ? '必扣' + locked : '') : '≈' + Number(row.wall_expected).toFixed(1)}</span>${wc ? '<i class="wall-tag">墙必</i>' : ''}${iso ? '<i class="iso-tag">断链</i>' : ''}</div>`;
         }
       });
       g += '</div>';
       return card('⑤', '余牌', g + `<div style="margin-top:6px">${findingsBlock(rep.sections.remaining || [], '相关结论')}</div>`, '大字=实际剩余(已扣已胡必有) · ≈=估计在牌墙', true);
+    }
+    // 牌墙确定牌:已胡者牌型里没有 + 在场对手都定缺这一门 => 这些牌必然还在墙里
+    function renderWallCertain(rep) {
+      const rows = (rep.remaining || []).filter(r => Number(r.wall_certain) > 0);
+      if (!rows.length) return '';
+      const total = rows.reduce((s, r) => s + Number(r.wall_certain), 0);
+      const wall = (rep.meta && rep.meta.wall_count) || 0;
+      const SUIT_CODE = { '万': 'W', '条': 'T', '筒': 'B' };
+      const chips = rows.map(r => {
+        const m = String(r.tile || '').match(/^(\d)([万条筒])$/);
+        const code = m ? m[1] + SUIT_CODE[m[2]] : '';
+        const cnt = Number(r.wall_certain);
+        return `<div class="wc-chip">${tileHtml(code, 'mini')}${cnt > 1 ? `<b>×${cnt}</b>` : ''}</div>`;
+      }).join('');
+      const f = ((rep.sections || {}).remaining || []).find(x => x.category === 'wall_certain');
+      const basis = f && f.basis ? f.basis.slice(1) : [];
+      const body = `<div class="wc-row">${chips}</div>`
+        + `<div class="wc-note">牌墙还剩 <b>${wall}</b> 张,这 <b>${total}</b> 张已经没有别的去处 —— 往后摸到的牌只能从墙里出,它们一定会被人摸到。</div>`
+        + (basis.length ? `<ul class="wc-basis">${basis.map(b => `<li>${esc(b)}</li>`).join('')}</ul>` : '');
+      return card('⑦', `牌墙确定牌 ${total}张`, body, '排除所有对手后仍在墙里');
     }
     function renderOpening(rep) {
       const info = rep.opening_info;
@@ -3300,7 +3582,7 @@
       if (rep.errors && rep.errors.length) html += card('!', '牌面不守恒', (rep.sections.alerts || []).map(finding).join(''));
       else {
         html += renderAlerts(rep);
-        const body = renderOwn(rep) + renderDanger(rep) + renderWinners(rep) + renderRemaining(rep);
+        const body = renderOwn(rep) + renderDanger(rep) + renderWinners(rep) + renderWaits(rep) + renderRemaining(rep) + renderWallCertain(rep);
         html += rep.opening_info ? renderOpening(rep) + body : body + renderOpening(rep);
       }
       html += `<div class="muted" style="font-size:11px;text-align:right">详细分析 · ${rep.elapsed_ms} ms</div>`;

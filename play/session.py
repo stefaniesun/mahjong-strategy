@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -31,6 +32,8 @@ from engine.tiles import SUITS
 
 HUMAN = 0
 FEEDBACK_INBOX = Path(__file__).resolve().parents[1] / "outputs" / "play" / "feedback_inbox.jsonl"
+DECISION_LOG = Path(__file__).resolve().parents[1] / "outputs" / "play" / "decisions.jsonl"
+TACT_RE = re.compile(r"^(碰|明杠|暗杠|补杠)([^\[]+)\[([^\]]+)\]:?(.*)$")
 KONG_NAMES = {GangKind.CONCEALED: "暗杠", GangKind.EXPOSED: "明杠", GangKind.ADDED: "补杠"}
 SUIT_BY_VALUE = {suit.value: suit for suit in Suit}
 
@@ -148,6 +151,38 @@ class GameSession:
         self.settled = False
         self._report_cache: tuple[int, dict | None] | None = None
 
+    def restore(self, payload: dict[str, Any]) -> None:
+        """把会话恢复到已记录的局面:重启服务后接着打同一局。"""
+        replay = payload["replay"]
+        seed = int(replay["seed"])
+        dealer = int(replay["dealer"])
+        steps = list(replay.get("steps") or [])
+        labels = {int(k): str(v) for k, v in (payload.get("seat_models") or {}).items()}
+        if labels and hasattr(self.ai, "force_seat_labels"):
+            self.ai.force_seat_labels(labels)
+        elif hasattr(self.ai, "assign_hand_seats"):
+            self.ai.assign_hand_seats(self.rng, seed)
+        clear_all_zoo_caches()
+        self.seed = seed
+        self.dealer = dealer
+        self.hand_no = int(payload.get("hand_no") or 1)
+        self.totals = list(payload.get("totals") or [0, 0, 0, 0])
+        self.history = list(payload.get("history") or [])
+        self.game = Game(seed=seed, dealer=dealer)
+        self.game.reset()
+        self.recorder = PublicRecorder(self.game)
+        self.log = HandLog(seed, dealer)
+        for step in steps:
+            player = int(step["player"])
+            action = action_from_dict(step["action"])
+            self.recorder.step(player, action)
+            self.log.steps.append({"player": player, "action": action_to_dict(action)})
+        self.events = []
+        self.settled = False
+        self._report_cache = None
+        if self.state.finished and not self.settled:
+            self._settle()
+
     @property
     def state(self):
         return self.game.state
@@ -223,8 +258,100 @@ class GameSession:
             raise ValueError("现在不需要你做决定")
         action = self._match(payload, legal)
         before = len(self.events)
+        self._log_decision(action)
         self._step(HUMAN, action)
         return self.events[before:]
+
+    # ---- 人机决策分歧自动记录(每次由你亲手做的决定都会写一行) ----
+
+    def _advice_for(self, action: Action) -> dict[str, Any]:
+        """把辅助器对当前局面的建议整理成可比对的结构:弃牌给 EV 排序,碰杠给参谋判断。"""
+        report = self.report()
+        if not report:
+            return {}
+        own = report.get("own_info") or {}
+        if action.kind is ActionKind.DISCARD and own.get("mode") == "discard":
+            options = own.get("discard_v2_options") or own.get("candidates") or []
+            if not options:
+                return {}
+            order = own.get("order_by_ev") or [c["tile"] for c in options]
+            tile = label(tile_to_str(action.tile))
+            best = options[0]
+            chosen = next((o for o in options if o["tile"] == tile), None)
+            advice: dict[str, Any] = {
+                "type": "discard",
+                "pick": own.get("discard_v2_pick") or best["tile"],
+                "rank": order.index(tile) + 1 if tile in order else None,
+                "candidates": len(order),
+            }
+            if chosen is not None:
+                advice["peak_ev"] = round(float(best.get("ev_score") or 0.0), 3)
+                advice["chosen_ev"] = round(float(chosen.get("ev_score") or 0.0), 3)
+                advice["ev_gap"] = round(advice["peak_ev"] - advice["chosen_ev"], 3)
+            advice["top"] = [
+                {
+                    "tile": o["tile"],
+                    "ev": round(float(o.get("ev_score") or 0.0), 3),
+                    "offense": round(float(o.get("ev_offense") or 0.0), 3),
+                    "fan": round(float(o.get("ev_fan") or 0.0), 3),
+                    "defense": round(float(o.get("ev_defense") or 0.0), 3),
+                    "shanten": o.get("shanten_after"),
+                    "live": o.get("live"),
+                    "reason": o.get("ev_reason"),
+                }
+                for o in options[:4]
+            ]
+            return advice
+        verdicts = []
+        for finding in (report.get("sections") or {}).get("alerts") or ():
+            m = TACT_RE.match(str(finding.get("title") or ""))
+            if not m:
+                continue
+            verdicts.append(
+                {
+                    "act": m.group(1),
+                    "tile": m.group(2).strip(),
+                    "verdict": m.group(3),
+                    "detail": m.group(4).strip(),
+                }
+            )
+        return {"type": action.kind.value, "verdicts": verdicts} if verdicts else {}
+
+    def _log_decision(self, action: Action) -> None:
+        try:
+            advice = self._advice_for(action)
+        except Exception:
+            return
+        if not advice:
+            return
+        state = self.state
+        void = state.void_suits[HUMAN]
+        counts: dict[str, int] = {}
+        for t in state.hands[HUMAN].tiles():
+            tile_label = label(tile_to_str(t))
+            counts[tile_label] = counts.get(tile_label, 0) + 1
+        entry = {
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "hand_no": self.hand_no,
+            "seed": self.seed,
+            "step": len(self.log.steps),
+            "wall": len(state.wall),
+            "void": void.value if void is not None else None,
+            "hand": " ".join(f"{k}×{v}" if v > 1 else k for k, v in counts.items()),
+            "action": {
+                "kind": action.kind.value,
+                "tile": None if action.tile is None else label(tile_to_str(action.tile)),
+            },
+            "advice": advice,
+        }
+        if advice.get("type") == "discard":
+            entry["agree"] = advice.get("pick") == entry["action"]["tile"]
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with (self.log_dir / "decisions.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(line)
+        DECISION_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with DECISION_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(line)
 
     def _match(self, payload: dict[str, Any], legal: list[Action]) -> Action:
         if "index" in payload:

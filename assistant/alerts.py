@@ -152,6 +152,23 @@ def build_alerts(
                                 pass_win_advice=win_adv,
                             )
                         )
+                    elif win_adv.get("ev"):
+                        ev = win_adv["ev"]
+                        findings.append(
+                            probable(
+                                "alert",
+                                f"建议落袋:胡 {ev['ev_win']:.0f} 分 vs 过牌期望 {ev['ev_pass']:.1f} 分"
+                                f"(听口 {ev['n_waits']} 张活口·余墙 {ev['wall']} 张·还能摸 {ev['draws']} 次)",
+                                [
+                                    f"自摸概率约 {ev['p_self'] * 100:.0f}%, 0 番自摸可收 {ev['tsumo_total']} 分",
+                                    f"弃胡的硬门槛(活口≥5 张、密度≥10%、余墙≥28、在场≥2 家)"
+                                    + ("已满足但仍不划算" if ev["wide_open"] else "未满足, 不值得为小概率放弃落袋"),
+                                    f"过牌期望 {ev['ev_pass']:.2f} 分不足胡牌 {ev['ev_win']:.0f} 分的 1.25 倍, 按落袋处理",
+                                ],
+                                assumption="听口活口按当前张数、自摸按每家 2 分×在场家数估算, 未计对手抢先胡的方差。",
+                                pass_win_advice=win_adv,
+                            )
+                        )
         if hand.count(tile) >= 2:
             pong_adv = advise_pong(
                 state,
