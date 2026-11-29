@@ -119,6 +119,11 @@
       border-color: var(--gold-lo);
     }
 
+    .scorechip b.masked {
+      color: #8b8f9c;
+      font-weight: 700;
+    }
+
     .pos {
       color: var(--green-ok);
     }
@@ -896,6 +901,13 @@
 
     .score-box .score.neg {
       color: #ff7a66;
+    }
+
+    /* 打牌期间的分数占位: 不给数值, 也不给正负色, 避免反推番数 */
+    .score-box .score.masked {
+      color: #8b8f9c;
+      letter-spacing: 1px;
+      font-weight: 700;
     }
 
     .score-box small {
@@ -2655,6 +2667,12 @@
     const minisL = list => (list || []).map(miniL).join('');
     const signed = n => (n > 0 ? '+' : '') + n;
     const cls = n => (n > 0 ? 'pos' : n < 0 ? 'neg' : '');
+    // 一手牌打完之前不公布分数: 分数的高低和正负, 都能反推出胡牌那家是几番(牌的大小),
+    // 这是真人坐桌上拿不到的信息, 所以整手牌期间一律遮住, 结算后才亮出来。
+    const scoreHidden = () => !(view && view.finished);
+    const scoreCell = (total, tip) => scoreHidden()
+      ? `<div class="score masked" title="${esc(tip || '本局结束后公布')}">—</div>`
+      : `<div class="score ${cls(total)}">${signed(total)}</div>`;
 
     // 视角位置:0 自己(下) 1 下家(右) 2 对家(上) 3 上家(左)
     const POS = ['bottom', 'right', 'top', 'left'];
@@ -2690,10 +2708,10 @@
       const voidChip = suit ? `<span class="void-chip ${suit}">缺${SUIT_CN[suit]}</span>` : '<span class="void-chip none">未定缺</span>';
       const won = seat.won && seat.win;
       const wonTag = won ? `<div class="won-tag">${esc(seat.win.how)} · 第${seat.win.order}家</div>` : '';
-      const thisHand = seat.score !== 0 && seat.score !== seat.total ? `<small>本局 ${signed(seat.score)}</small>` : '';
+      const thisHand = (!scoreHidden() && seat.score !== 0 && seat.score !== seat.total) ? `<small>本局 ${signed(seat.score)}</small>` : '';
       return `<div class="plate ${posCls} ${active} ${won ? 'won' : ''} ${suit ? 'void-' + suit : ''}">${wonTag}<div class="avatar">${avatar}</div>
     <div class="info"><div class="who">${esc(seat.name)} ${dealer}</div>${voidChip}</div>
-    <div class="score-box" title="累计得分"><div class="score ${cls(seat.total)}">${signed(seat.total)}</div>${thisHand}</div></div>`;
+    <div class="score-box" title="${scoreHidden() ? '打牌期间不公布分数 · 结算后公布' : '累计得分'}">${scoreCell(seat.total, '打牌期间不公布分数 · 结算后公布')}${thisHand}</div></div>`;
     }
     function meldsHtml(seat, dir) {
       const side = dir === 'left' || dir === 'right';
@@ -3274,7 +3292,7 @@
         `<span>第 <b>${v.hand_no}</b> 局</span><span>对手 <b>${esc(v.ai_name)}</b></span><span>规则 <b>自摸${v.rules.self_draw_mode === 'add_fan' ? '加番' : '加底'} · ${v.rules.max_fan}番封顶</b></span>` +
         (v.dice ? `<span>骰子 <b>${v.dice.join(' + ')}</b> · 换牌给${esc(swapTarget())}</span>` : '');
       document.getElementById('scoreboard').innerHTML = v.seats.map(s =>
-        `<span class="scorechip ${s.seat === 0 ? 'me' : ''}">${esc(s.name)} <b class="${cls(s.total)}">${signed(s.total)}</b></span>`).join('');
+        `<span class="scorechip ${s.seat === 0 ? 'me' : ''}" title="${scoreHidden() ? '打牌期间不公布分数 · 结算后公布' : '累计得分'}">${esc(s.name)} ${scoreHidden() ? '<b class="masked">—</b>' : `<b class="${cls(s.total)}">${signed(s.total)}</b>`}</span>`).join('');
     }
 
     // ---------- 辅助栏 ----------
