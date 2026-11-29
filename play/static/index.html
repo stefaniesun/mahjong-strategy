@@ -3858,7 +3858,11 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
           : (rep.flags?.conflict ? `求快打 ${rep.flags.conflict.speed}，求番大打 ${rep.flags.conflict.fan}` : '综合进张效率、真实余牌与安全度');
         const riskTxt = top.safe_all ? '100%安全' : (top.dealin_prob !== undefined ? `${(top.dealin_prob * 100).toFixed(1)}%` : '—');
         const idxTip = `综合指数 = 该打法 EV ÷ 首选 EV × 100（首选=100）\nEV = 按牌墙实张、他家送牌、点炮风险估出的期望得分, 单位"分/局", 越高越好\n本手首选 EV=${Number(top.ev_score).toFixed(2)}`;
-        return `<div class="decision-hero"><div class="eyebrow">第一优先 · 综合出牌 (discard_v2)</div><h3>建议打出 ${miniL(top.tile)}</h3><div class="reason">${esc(reasonTxt)}</div><div class="quick-actions"><div class="quick-action" title="${esc(idxTip)}"><b>${evIdx(top.ev_score, evBest)}</b>综合指数</div><div class="quick-action"><b>${top.shanten_after}</b>向听</div><div class="quick-action"><b>${top.live}</b>张有效牌</div><div class="quick-action"><b>${riskTxt}</b>点炮风险</div>${alternatives.map(a => `<div class="quick-action secondary" title="${esc(a.tile + ' EV=' + Number(a.ev_score).toFixed(2))}"><b>${miniL(a.tile)}</b>备选 ${evIdx(a.ev_score, evBest)}</div>`).join('')}</div></div>`;
+        // 方案A: 为清一色退一步时, 把"这条路有多大概率做成"直接摆出来
+        const pushChip = info.flush_push
+          ? `<div class="quick-action" title="${esc(info.flush_push)}"><b>${Math.round((info.flush_push_p || 0) * 100)}%</b>清一色听牌</div>`
+          : '';
+        return `<div class="decision-hero"><div class="eyebrow">第一优先 · 综合出牌 (discard_v2)</div><h3>建议打出 ${miniL(top.tile)}</h3><div class="reason">${esc(reasonTxt)}</div><div class="quick-actions">${pushChip}<div class="quick-action" title="${esc(idxTip)}"><b>${evIdx(top.ev_score, evBest)}</b>综合指数</div><div class="quick-action"><b>${top.shanten_after}</b>向听</div><div class="quick-action"><b>${top.live}</b>张有效牌</div><div class="quick-action"><b>${riskTxt}</b>点炮风险</div>${alternatives.map(a => `<div class="quick-action secondary" title="${esc(a.tile + ' EV=' + Number(a.ev_score).toFixed(2))}"><b>${miniL(a.tile)}</b>备选 ${evIdx(a.ev_score, evBest)}</div>`).join('')}</div></div>`;
       }
       if (tactList.length) {
         return renderTactHero(tactList[0]);

@@ -22,9 +22,10 @@ from engine.tiles import SUITS, Suit
 import assistant.counting as counting
 from assistant.counting import TileCounts, wait_mass, wall_backed_count
 from assistant.opponent_read import OpponentRead
-from assistant.own_hand import fast_shanten_hand, fast_useful_indices
+from assistant.own_hand import fast_shanten_hand, fast_useful_indices, my_remaining_draws
 from assistant.state import AssistantState
 from assistant.tiles import from_label, rank_of, suit_of, tidx
+from assistant.flush_odds import p_flush_tenpai
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,16 @@ class DiscardV2Config:
     w_shape_conn: float = 0.015    # 留牌顺滑度/中张连接微调
     w_defense: float = 0.85        # 点炮期望赔付防守权重(240局配对标定甜点:中盘进攻优先+轻避炮,残局远向听强防守)
     w_endgame_chajiao: float = 0.22  # 残局保叫免查叫+防退税加权
+    # ---- 方案 A: 0向听小胡 vs 1向听清一色, 改用线性期望得分判别 ----
+    # 原来"博大牌"只有一个线性红利(_flush_potential_bonus), 而退向听代价是线性的、
+    # 大牌收益是 log 压缩的(ln(1+2^番)), 量纲不一致 -> 公式结构上永远不许为大牌退听。
+    # 这里单独开一条判别通道: E = P(做成听牌) x P(听牌后胡出) x 得分, 两边同一把尺子。
+    w_flush_push: float = 1.2      # >0 启用; 1.2 = 清一色期望得分要多 20% 才博(留出模型误差余量)
+    p_win_after_flush_tenpai: float = 0.55  # 清一色听牌后真正胡出的概率(含对手喂牌; 标定见 flush_odds)
+    flush_push_score: int = 4      # 清一色听牌的结算分(平胡2番=4分; 带 1 根=8分)
+    flush_push_max_small_fan: int = 1  # 只在当前能胡的牌 <= 此番时考虑博大(已经有 2 番的听口不折腾)
+    flush_push_min_dom: int = 10   # 主花色总张数(暗牌+副露)门槛
+    flush_push_ron_bonus: float = 0.25  # 小胡听口额外计入的点炮胡出比例
 
 
 DEFAULT_DISCARD_V2_CONFIG = DiscardV2Config()
@@ -438,6 +449,109 @@ def _wait_quality_multiplier(
     return mult
 
 
+def _flush_push_override(
+    scored: list[dict],
+    state: AssistantState,
+    hand: Hand,
+    config: DiscardV2Config,
+    base_score: int,
+    dom_suit: int,
+    suit_totals: list[int],
+) -> dict | None:
+    """方案 A: 用线性期望得分比较"现在听小胡"与"退一步做清一色"。
+
+    返回被提拔的候选(已加到队首); 不满足条件或算下来不划算则返回 None。
+
+    为什么必须是**判别式**而不是给 EV 加一项:
+      未听牌期 EV = -2.6 x 向听 + 0.72 ln(1+进张), 退一步固定付 2.6;
+      听牌期收益 = 0.85 ln(1+得分), 3 番与 1 番的分差经过 ln 只值 +1.18。
+      代价线性、收益对数 -> 任何权重都摆不平, 只能换一把尺子。
+    """
+    if config.w_flush_push <= 0.0 or len(scored) < 2:
+        return None
+
+    small = scored[0]
+    if small.get("shanten_after") != 0 or (small.get("live") or 0) <= 0:
+        return None
+    small_fan = small.get("max_fan")
+    if small_fan is None or small_fan > config.flush_push_max_small_fan:
+        return None
+
+    # 副露必须是清一色的一部分, 否则这条路线根本不成立
+    for m in hand.melds:
+        if SUITS.index(m.tiles[0].suit) != dom_suit:
+            return None
+
+    draws = my_remaining_draws(state)
+    if draws < 2:
+        return None
+
+    n_dom = suit_totals[dom_suit]
+    if n_dom < config.flush_push_min_dom:
+        return None
+    p_tenpai = p_flush_tenpai(n_dom, 1, draws)
+    if p_tenpai <= 0.0:
+        return None
+
+    # ---- 两边都用"分"来算 ----
+    # 小胡: P(胡) x 得分。p_before_end = 剩余巡内摸到有效张的概率(自摸),
+    # 再按 ron_bonus 计入对手打出来的那一部分。
+    score_small = float(2 ** int(small_fan))
+    waits = small.get("waits") or ()
+    if waits:
+        score_small = max((w.get("ron_score") or 0) for w in waits) / base_score or score_small
+    p_small_raw = small.get("p_before_end")
+    if p_small_raw is None:
+        # 碰牌参谋那条路径不带 p_before_end: 用进张/牌墙估, 缺失时给保守下限,
+        # 绝不能退化成 0 —— 那会让 e_small=0, 每次都判"博大"。
+        mass = small.get("wait_mass") or 0.0
+        p_small_raw = (mass / max(1, state.wall_count)) if mass > 0 else 0.30
+    p_small = max(0.15, min(0.95, float(p_small_raw) * (1.0 + config.flush_push_ron_bonus)))
+    e_small = p_small * score_small
+
+    # 大牌: P(做成听牌) x P(听牌后胡出) x 得分
+    e_big = p_tenpai * config.p_win_after_flush_tenpai * config.flush_push_score
+
+    if e_big <= e_small * max(1e-6, config.w_flush_push):
+        return None
+
+    # 选最像清一色的一手: 打异色牌(不动主花), 打后仍是 1 向听
+    pick = None
+    for c in scored:
+        if c.get("shanten_after") != 1:
+            continue
+        if c["index"] // 9 == dom_suit:
+            continue
+        # 安全阀: 博大这一手如果本身就是高危弃张, 不博(模型只算了收益, 没算接下来几巡的风险)
+        if (c.get("dealin_prob") or 0.0) > max(0.12, (small.get("dealin_prob") or 0.0) + 0.05):
+            continue
+        if pick is None or (c.get("live") or 0) > (pick.get("live") or 0):
+            pick = c
+    if pick is None:
+        return None
+
+    ratio = e_big / max(1e-6, e_small)
+    pick = dict(pick)
+    # 折算成同一把尺子的增量: 只用于排序/展示, 上限 0.80 免得把 log EV 表拉爆
+    bump = min(0.80, max(0.0, math.log1p(e_big) - math.log1p(e_small)))
+    pick["ev_push"] = True
+    pick["ev_push_note"] = (
+        f"为清一色退1向听: 主花色{n_dom}张·剩{draws}巡 -> 听牌率{p_tenpai:.0%} x "
+        f"胡出{config.p_win_after_flush_tenpai:.0%} x {config.flush_push_score}分 = {e_big:.2f} 分, "
+        f"小胡 {p_small:.0%} x {score_small:.0f}分 = {e_small:.2f} 分 (×{ratio:.1f})"
+    )
+    pick["ev_push_e_big"] = round(e_big, 3)
+    pick["ev_push_e_small"] = round(e_small, 3)
+    pick["ev_push_p_tenpai"] = round(p_tenpai, 3)
+    pick["ev_score"] = round((small.get("ev_score") or 0.0) + bump, 4)
+    pick["ev_reason"] = f"{pick.get('ev_reason', '')} · 博大:清一色{p_tenpai:.0%}听牌({e_big:.1f} vs 小胡{e_small:.1f}分)"
+    pick["ev_reason"] = pick["ev_reason"].lstrip(" ·")
+
+    rest = [c for c in scored if c["index"] != pick["index"]]
+    scored[:] = [pick] + rest
+    return pick
+
+
 def score_discard_candidates_v2(
     state: AssistantState,
     hand: Hand,
@@ -707,6 +821,7 @@ def score_discard_candidates_v2(
         scored.append(item)
 
     scored.sort(key=lambda item: (-item["ev_score"], item["shanten_after"], -item["live"], item["index"]))
+    _flush_push_override(scored, state, hand, config, base_score, dom_suit, suit_totals)
     return scored
 
 

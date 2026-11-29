@@ -182,6 +182,12 @@ class GameSession:
         self._report_cache = None
         if self.state.finished and not self.settled:
             self._settle()
+            # 存档里的 totals/history 已经包含这一局的结果, _settle() 会再加一遍 -> 这里回滚,
+            # 否则"打完一局再重启"会把这局的分数重复记一次(实测 8,-9,3,-2 -> 10,-13,3,0)。
+            if payload.get("totals"):
+                self.totals = list(payload["totals"])
+            if payload.get("history"):
+                self.history = list(payload["history"])
 
     @property
     def state(self):
