@@ -26,6 +26,7 @@ RUNTIME_FILES = (
     "counting.py",
     "danger.py",
     "discard_v2.py",
+    "flush_odds.py",
     "known_holdings.py",
     "opponent_read.py",
     "own_hand.py",

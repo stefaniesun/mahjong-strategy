@@ -1,0 +1,8 @@
+{
+  "version": "v10_wallback_cal",
+  "git_commit": "ef91f02",
+  "git_subject": "chore(zoo): 标记 v6/v8 作废(status=deprecated) + 36000 局定标写入 manifest",
+  "created_at": "2026-11-29 23:20:14",
+  "note": "读牌三代合并: 送牌率v2口径+200局实测标定(定缺0.98/孤张0.40/成对0.20)、听口得分接wall_backed_count、残局查叫权重、own_hand死口感知p_before_end",
+  "benchmark": {}
+}
