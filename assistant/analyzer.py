@@ -22,6 +22,7 @@ from assistant.endgame_enum import enumerate_endgame_opponents
 from assistant.known_holdings import floor_text, swap_floors
 from assistant.opening import analyze_opening, swap_tracking
 from assistant.opponent_read import OpponentRead, read_all_opponents
+from assistant.opp_waits import opponent_wait_tables
 from assistant.own_hand import analyze_own_hand
 from assistant.report import Finding, certain, counted, probable
 from assistant.state import AssistantState
@@ -49,6 +50,7 @@ class Report:
     remaining_rows: list[dict] = field(default_factory=list)
     suit_inference: list[dict] = field(default_factory=list)
     endgame_enums: list[dict] = field(default_factory=list)
+    opp_waits: list[dict] = field(default_factory=list)
     sections: dict[str, list[Finding]] = field(default_factory=dict)
     winner_items: list[dict] = field(default_factory=list)
     elapsed_ms: float = 0.0
@@ -84,6 +86,7 @@ class Report:
             "remaining": self.remaining_rows,
             "suit_inference": self.suit_inference,
             "endgame_enums": self.endgame_enums,
+            "opp_waits": self.opp_waits,
             "flags": self.flags,
             "elapsed_ms": round(self.elapsed_ms, 2),
         }
@@ -441,6 +444,10 @@ def analyze(state: AssistantState) -> Report:
         report.winners = winners
         report.opponent_reads = [r.to_dict() for r in opp_reads.values()]
         report.endgame_enums = [e.to_dict() for e in endgame_enums.values()]
+        # 每家"可能在等哪张牌"的概率表(界面直接贴在每家旁边)
+        report.opp_waits = opponent_wait_tables(
+            state, counts, winners, floors, reads=opp_reads, enums=endgame_enums
+        )
         report.winner_items, sections["winners"] = _winner_section(state, winners)
         report.remaining_rows, report.suit_inference, sections["remaining"] = _remaining_section(state, counts, winners, floors)
         if not state.me.won and state.own_hand:
