@@ -101,6 +101,7 @@ def _best_post_pong_discard_ev(
     danger_rows: list[dict] | None,
     opp_reads: dict[int, OpponentRead],
     floors: dict[int, list[int]] | None,
+    winners: list | None = None,
 ) -> tuple[int, int, int, float, float, int | None]:
     """碰牌后(手里 3k+2 张)按统一 discard_v2 EV 找最优弃牌。
 
@@ -143,6 +144,7 @@ def _best_post_pong_discard_ev(
             floors=floors,
             config=cfg,
             compute_1sh_lookahead=(sh_d == min_sh),
+            winners=winners,
         )
         # 与 discard_v2 一致的动态防守乘数
         if min_sh == 0:
@@ -163,6 +165,44 @@ def _best_post_pong_discard_ev(
             best_key = key
             best_res = (idx, sh_val, live_val, risk, total_ev, fan_val)
     return best_res
+
+
+def _wall_backed_live(
+    state: AssistantState,
+    hand: Hand,
+    counts: TileCounts,
+    eff_unseen: tuple[int, ...],
+    floors: dict[int, list[int]] | None = None,
+    winners: list | None = None,
+) -> float:
+    """听口里真正躺在牌墙里的期望张数(用来区分"换听变宽"与"只是亮副露")。
+
+    向听不变时不能只看牌面张数: 6筒 剩 1 张但墙里只 0.6 张, 4筒 剩 3 张墙里 1.8 张,
+    对实战命中率的影响不是 1:3。碰牌该不该扣"假提速"分, 取决于这条。
+    """
+    if fast_shanten_hand(hand.counts, len(hand.melds), _void_index_of(state)) != 0:
+        return 0.0
+    void = own_void(state)
+    from assistant.danger import estimate_wall_expected
+    from assistant.own_hand import wait_table
+
+    w_exp, win_exp, opp_exp = estimate_wall_expected(state, counts, winners or [], floors)
+    waits = wait_table(hand, void, counts, state, eff_unseen, w_exp, win_exp, opp_exp)
+    # 这里要比的是"墙里到底还有几张", 不能用 wall_backed_count —— 那个是布尔化口径
+    # (只要 wall_expected >= 0.05 就整张记成 rem), 拿来做碰/不碰的精细对比会把 0.6 张记成 1 张
+    total = 0.0
+    for w in waits:
+        rem = float(w.get("remaining") or 0.0)
+        if rem <= 0:
+            continue
+        we = w.get("wall_expected")
+        total += rem if we is None else max(0.0, float(we))
+    return total
+
+
+def _void_index_of(state: AssistantState) -> int | None:
+    code = state.me.void_suit
+    return SUITS.index(Suit(code)) if code else None
 
 
 def advise_pong(
@@ -194,6 +234,7 @@ def advise_pong(
         opp_reads=reads,
         floors=floors,
         config=DEFAULT_DISCARD_V2_CONFIG,
+        winners=winners,
     )
 
     after = copy_hand(hand)
@@ -201,8 +242,14 @@ def advise_pong(
     after.remove(tile)
     after.melds.append(Meld(MeldKind.PONG, (tile,) * 3, exposed=True, from_player=discarder))
     disc_idx, sh_yes, live_yes, disc_risk, pong_ev, fan_yes = _best_post_pong_discard_ev(
-        state, after, void, t_counts, eff_unseen, risk_by_idx, danger_rows, reads, floors
+        state, after, void, t_counts, eff_unseen, risk_by_idx, danger_rows, reads, floors, winners
     )
+
+    # 墙内实张: 碰后打牌成 10 张(3k+1), 不碰是 13 张, 两边都按"牌墙里真有多少"比
+    wall_no = _wall_backed_live(state, hand, t_counts, eff_unseen, floors, winners)
+    after_disc_wall = copy_hand(after)
+    after_disc_wall.remove(Tile.from_index(disc_idx))
+    wall_yes = _wall_backed_live(state, after_disc_wall, t_counts, eff_unseen, floors, winners)
 
     # 牌型结构硬护栏检查 (1200局实测标定: 仅 6 对子听牌或带根/清一色 5 对子才硬守七对;
     # 普通无根 4~5 对子果断允许碰牌, 实测胡率 +13%~21%, 杠率翻 2.5 倍, 净分 +0.30~+1.58!)
@@ -259,7 +306,14 @@ def advise_pong(
         else:
             tempo_adj = -0.10
     elif sh_yes == sh_no:
-        tempo_adj = 0.05 if builds_flush else -0.35
+        if builds_flush:
+            tempo_adj = 0.05
+        elif wall_yes >= wall_no + 0.8:
+            # 换听: 向听没变, 但墙里真正能摸到的张数明显变多 -> 不是"假提速",
+            # 只扣亮副露的缩手成本(-0.10), 不该按"白碰"扣 -0.35
+            tempo_adj = -0.10
+        else:
+            tempo_adj = -0.35
     else:
         tempo_adj = -0.65
     delta_ev = pong_ev - pass_ev + tempo_adj
@@ -269,6 +323,8 @@ def advise_pong(
         f"碰后打{label(disc_idx)}:向听 {sh_yes}, 有效进张 {live_yes} 张 (EV {pong_ev:+.2f}, 净差 {delta_ev:+.2f})"
         + (f" | 弃牌点炮风险约 {disc_risk:.0%}" if disc_risk > 0 else " | 弃牌安全"),
     ]
+    if sh_no == 0 and sh_yes == 0:
+        reasons.append(f"墙内实张:{wall_no:.1f} → {wall_yes:.1f} 张(牌面剩余不等于能摸到)")
     waits_after: list[dict] = []
     if sh_yes == 0:
         from assistant.danger import estimate_wall_expected
@@ -331,6 +387,21 @@ def advise_pong(
             suit_cn = {"W": "万", "T": "条", "B": "筒"}[SUITS[dom_suit].value]
             summary = f"冲清一色大牌:碰{label(tile.index)}后{suit_cn}子达 {dom_total_after} 张(剩 {flush_pairs_after} 对可连碰, 净EV {delta_ev:+.2f})"
             reasons.append("早中盘 10+ 张主花色成势, 果断碰牌做清一色/清对对胡(2~3番), 期望收益远高于小平胡")
+        elif (
+            wall_yes >= wall_no + 0.8
+            and live_yes >= live_no + 2
+            and delta_ev >= -0.05
+            and disc_risk < 0.12
+        ):
+            verdict = "建议碰"
+            summary = (
+                f"换听变宽:碰{label(tile.index)}打{label(disc_idx)}向听不变, "
+                f"墙内实张 {wall_no:.1f}→{wall_yes:.1f} (净EV {delta_ev:+.2f})"
+            )
+            reasons.append(
+                f"原听口 {live_no} 张里有 {live_no - wall_no:.1f} 张压在别人手上, "
+                f"换听后墙里真能摸到的多了 {wall_yes - wall_no:.1f} 张"
+            )
         elif delta_ev >= 0.12 and disc_risk < 0.10:
             verdict = "可碰"
             summary = f"碰{label(tile.index)}牌质/番数占优({live_no}→{live_yes}张, 净EV {delta_ev:+.2f})"

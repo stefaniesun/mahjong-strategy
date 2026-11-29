@@ -717,6 +717,7 @@ def evaluate_hand_ev_state(
     floors: dict[int, list[int]] | None = None,
     config: DiscardV2Config = DEFAULT_DISCARD_V2_CONFIG,
     compute_1sh_lookahead: bool = True,
+    winners: list | None = None,
 ) -> tuple[float, int, int, int | None]:
     """用与 discard_v2 完全一致的度量衡, 评估任意 3k+1 手牌的静态综合期望值(EV)。
 
@@ -746,7 +747,12 @@ def evaluate_hand_ev_state(
 
     max_fan: int | None = None
     if sh == 0:
-        waits = wait_table(hand, void_suit, counts, state, eff_unseen)
+        # 必须把 wall_expected 传下去: 少了它 wait 行没有"墙里还有几张",
+        # wait_mass 会退化成按牌面剩余全额算, 碰/不碰的对比就又失真了
+        from assistant.danger import estimate_wall_expected
+
+        w_exp, win_exp, opp_exp = estimate_wall_expected(state, counts, winners or [], floors)
+        waits = wait_table(hand, void_suit, counts, state, eff_unseen, w_exp, win_exp, opp_exp)
         if waits and live > 0:
             max_fan = max((w["fan"] for w in waits if w["remaining"] > 0), default=max(w["fan"] for w in waits))
             ron_w = 0.68 if active_n >= 3 else (0.62 if active_n == 2 else 0.52)
@@ -757,10 +763,14 @@ def evaluate_hand_ev_state(
                 if rem <= 0:
                     continue
                 w_idx = tidx(from_label(w["tile"]))
-                q_mult = _wait_quality_multiplier(w_idx, state, floors)
+                # 与 score_discard 同口径: 牌面剩余 != 可得张数, 墙里没有的部分只能算"被送出来"的那一份
+                mass = wait_mass(w, _void_count_for(w_idx, state), active_n)
+                if mass <= 0:
+                    continue
+                q_mult = _wait_quality_multiplier(w_idx, state, floors, skip_void=counting.WAIT_MASS_V2)
                 ron_s = w["ron_score"] / base_score
                 tsumo_s = (w["tsumo_each"] * max(1, w["tsumo_payers"])) / base_score
-                raw_win_ev += rem * q_mult * (ron_w * ron_s + tsumo_w * tsumo_s)
+                raw_win_ev += mass * q_mult * (ron_w * ron_s + tsumo_w * tsumo_s)
             offense = config.w_tenpai_ev * math.log1p(raw_win_ev) + endgame_chajiao_value
             w_set = {tidx(from_label(w["tile"])) for w in waits}
             offense += _tenpai_upgrade_bonus(
