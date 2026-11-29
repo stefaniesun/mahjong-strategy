@@ -970,61 +970,119 @@
       bottom: 12px;
     }
 
-    /* ---------- 每家"在等什么牌" (尾盘) ---------- */
-    /* 挂在座位牌正下方: 单行紧凑, 免得压住对手的暗牌和牌河 */
-    .plate > .ow {
-      position: absolute;
-      top: calc(100% + 4px);
-      left: 0;
-      z-index: 5;
+    /* ---------- 各家"在等什么牌"· 浮动可拖动面板 ---------- */
+    /* 独立浮在牌桌之上: 位置可自由拖动并记忆, 免得压住暗牌/牌河/座位牌 */
+    .owdock {
+      position: fixed;
+      z-index: 42;
+      width: 336px;
+      max-width: calc(100vw - 12px);
+      border-radius: 12px;
+      background: rgba(7, 11, 17, .93);
+      border: 1px solid rgba(148, 163, 184, .34);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, .6), inset 0 1px 0 rgba(255, 255, 255, .08);
+      backdrop-filter: blur(6px);
+      color: #dbe4f0;
+      user-select: none;
+      touch-action: none;
     }
 
-    .plate.p-right > .ow {
-      left: auto;
-      right: 0;
+    .owdock[hidden] { display: none; }
+
+    .owdock.alert {
+      border-color: rgba(239, 68, 68, .58);
+      box-shadow: 0 0 0 1px rgba(239, 68, 68, .18), 0 10px 28px rgba(0, 0, 0, .6);
     }
 
-    .ow {
+    .owdock.dragging {
+      cursor: grabbing;
+      box-shadow: 0 18px 44px rgba(0, 0, 0, .78), 0 0 0 1px rgba(232, 196, 106, .55);
+    }
+
+    .owd-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 6px 5px 8px;
+      border-radius: 12px 12px 0 0;
+      border-bottom: 1px solid rgba(148, 163, 184, .16);
+      background: linear-gradient(rgba(255, 255, 255, .07), rgba(255, 255, 255, 0));
+      cursor: grab;
+    }
+
+    .owd-grip {
+      font-size: 10px;
+      letter-spacing: -2px;
+      color: #6f7b8c;
+    }
+
+    .owd-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: .6px;
+      color: #e8c46a;
+    }
+
+    .owd-sum {
+      margin-left: auto;
+      font-size: 10px;
+      color: #8fa0b4;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .owd-min {
+      flex: none;
+      width: 16px;
+      height: 16px;
+      padding: 0;
+      border-radius: 5px;
+      border: 1px solid rgba(148, 163, 184, .3);
+      background: rgba(148, 163, 184, .12);
+      color: #b8c4d4;
+      font-size: 10px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .owd-min:hover { background: rgba(232, 196, 106, .22); color: #ffe3a3; }
+
+    .owd-body {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      padding: 3px 4px 4px;
+    }
+
+    .owdock.min .owd-body { display: none; }
+    .owdock.min .owd-head { border-bottom: 0; border-radius: 12px; }
+
+    .owd-row {
       display: flex;
       align-items: center;
       gap: 5px;
-      padding: 3px 7px;
-      max-width: 260px;
-      background: rgba(6, 10, 16, .9);
-      border: 1px solid rgba(148, 163, 184, .38);
-      border-radius: 8px;
-      box-shadow: 0 3px 10px rgba(0, 0, 0, .55);
-      color: #dbe4f0;
+      padding: 2px 4px;
+      border-radius: 7px;
       white-space: nowrap;
-      pointer-events: auto;
     }
 
-    .ow.acute {
-      border-color: rgba(239, 68, 68, .6);
-      box-shadow: 0 0 0 1px rgba(239, 68, 68, .2), 0 3px 12px rgba(0, 0, 0, .55);
-    }
+    .owd-row:hover { background: rgba(148, 163, 184, .1); }
 
-    .ow .ow-h {
-      display: flex;
-      align-items: center;
-      gap: 3px;
-      font-size: 10px;
-      line-height: 1;
-    }
+    .owd-seat { font-size: 10px; font-weight: 700; }
+    .owd-seat.s1 { color: #7dd3fc; }
+    .owd-seat.s2 { color: #f0abfc; }
+    .owd-seat.s3 { color: #fcd34d; }
 
-    .ow .ow-lbl {
-      color: #8fa0b4;
-    }
-
-    .ow .ow-h b {
+    .owd-tp {
       font-size: 12px;
+      font-weight: 700;
+      line-height: 1;
       font-variant-numeric: tabular-nums;
       color: #cbd5e1;
     }
 
-    .ow .ow-h b.hot { color: #ff8a70; }
+    .owd-tp.hot { color: #ff8a70; }
 
-    .ow .ow-src {
+    .owd-src {
       font-size: 8px;
       padding: 1px 3px;
       border-radius: 3px;
@@ -1033,44 +1091,31 @@
       line-height: 1;
     }
 
-    .ow .ow-src.enum {
-      background: rgba(56, 178, 101, .18);
-      color: #86efac;
-    }
+    .owd-src.enum { background: rgba(56, 178, 101, .18); color: #86efac; }
 
-    .ow .ow-l {
+    .owd-tiles {
       display: flex;
       align-items: center;
       gap: 4px;
+      margin-left: auto;
     }
 
-    .ow .ow-t {
+    .owd-t {
       display: inline-flex;
       align-items: center;
       gap: 1px;
       font-size: 10px;
       line-height: 1;
       font-variant-numeric: tabular-nums;
-      color: #9ca8b8;
+      color: #93a3b8;
     }
 
-    .ow .ow-t .tile {
-      height: 22px;
-      margin: 0;
-    }
-
-    .ow .ow-t b { font-weight: 700; }
-
-    .ow .ow-t.cool b { color: #93a3b8; }
-
-    .ow .ow-t.warm b { color: #fbbf24; }
-
-    .ow .ow-t.hot b { color: #ff7b5c; }
-
-    .ow .ow-more {
-      font-size: 9px;
-      color: #7c8899;
-    }
+    .owd-t .tile { height: 22px; margin: 0; }
+    .owd-t b { font-weight: 700; }
+    .owd-t.warm b { color: #fbbf24; }
+    .owd-t.hot b { color: #ff7b5c; }
+    .owd-more { font-size: 9px; color: #7c8899; }
+    .owd-won { font-size: 10px; color: #6b7686; }
 
     /* ---------- 中央 ---------- */
     .center {
@@ -2810,6 +2855,7 @@
       </aside>
     </div>
   </div>
+  <div id="owDock" class="owdock" hidden></div>
   <div id="layer"></div>
 
   <script>
@@ -2907,7 +2953,7 @@
       const thisHand = (!scoreHidden() && seat.score !== 0 && seat.score !== seat.total) ? `<small>本局 ${signed(seat.score)}</small>` : '';
       return `<div class="plate ${posCls} ${active} ${won ? 'won' : ''} ${suit ? 'void-' + suit : ''}">${wonTag}<div class="avatar">${avatar}</div>
     <div class="info"><div class="who">${esc(seat.name)} ${dealer}</div>${voidChip}</div>
-    <div class="score-box" title="${scoreHidden() ? '打牌期间不公布分数 · 结算后公布' : '累计得分'}">${scoreCell(seat.total, '打牌期间不公布分数 · 结算后公布')}${thisHand}</div>${oppWaitHtml(seat.seat)}</div>`;
+    <div class="score-box" title="${scoreHidden() ? '打牌期间不公布分数 · 结算后公布' : '累计得分'}">${scoreCell(seat.total, '打牌期间不公布分数 · 结算后公布')}${thisHand}</div></div>`;
     }
     function meldsHtml(seat, dir) {
       const side = dir === 'left' || dir === 'right';
@@ -2968,35 +3014,128 @@
       return `<div class="wall-cert" title="${esc(tip)}"><span class="wc-lbl">墙内必在</span>${items}<span class="wc-total">共 ${total} 张</span></div>`;
     }
 
-    // 每家"可能在等哪张牌": 挂在座位牌正下方
+    // ---------- 各家"在等什么牌"· 浮动可拖动面板 ----------
     // 概率口径 = P(该家已听) × P(听这张 | 已听); 已听概率低时(且牌墙还厚)不打扰
-    function oppWaitHtml(seatIdx) {
+    // 面板常驻在 felt 之外(只换内容), 所以拖到什么位置都不会被重绘打回原点
+    const OW_KEY = 'mj.owdock.v2';
+    const OW_SEAT_CN = ['自己', '下家', '对家', '上家'];
+    let owState = (() => {
+      try { return JSON.parse(localStorage.getItem(OW_KEY) || 'null') || {}; } catch (e) { return {}; }
+    })();
+    let owDrag = null;
+
+    function owDockEl() { return document.getElementById('owDock'); }
+
+    function owDefaultPos(w) {
+      const stage = document.querySelector('.stage');
+      const r = stage ? stage.getBoundingClientRect() : { right: innerWidth, top: 58, height: innerHeight - 120 };
+      return { x: Math.round(r.right - w - 14), y: Math.round(r.top + 10) };
+    }
+
+    function placeOwDock() {
+      const el = owDockEl();
+      if (!el || el.hidden) return;
+      const w = el.offsetWidth || 240, h = el.offsetHeight || 96;
+      const def = owDefaultPos(w);
+      const x = Number.isFinite(owState.x) ? owState.x : def.x;
+      const y = Number.isFinite(owState.y) ? owState.y : def.y;
+      el.style.left = Math.min(Math.max(4, x), Math.max(4, innerWidth - w - 4)) + 'px';
+      el.style.top = Math.min(Math.max(4, y), Math.max(4, innerHeight - h - 4)) + 'px';
+    }
+
+    function renderOwDock() {
+      const el = owDockEl();
+      if (!el) return;
       const rep = view && view.report;
-      if (!rep || view.finished || seatIdx === 0) return '';
-      const e = (rep.opp_waits || []).find(r => r.seat === seatIdx);
-      if (!e || !e.waits || !e.waits.length) return '';
-      const tp = Number(e.tenpai_prob) || 0;
+      if (!view || view.finished || !rep) { el.hidden = true; return; }
       const wall = Number(view.wall) || 0;
-      if (tp < 0.3 && wall > 20) return '';
-      const seat = view.seats[seatIdx];
-      if (!seat || seat.won) return '';
-      const limit = seatIdx === 2 ? 5 : 3;   // 上方空间宽, 两侧只留 3 张免得压住牌河
+      const bySeat = new Map((rep.opp_waits || []).map(e => [e.seat, e]));
+      const rows = [];
+      for (const i of [1, 2, 3]) {
+        const seat = view.seats[i];
+        if (!seat) continue;
+        if (seat.won) { rows.push({ i, won: true }); continue; }
+        const e = bySeat.get(i);
+        if (!e || !e.waits || !e.waits.length) continue;
+        const tp = Number(e.tenpai_prob) || 0;
+        if (tp < 0.3 && wall > 20) continue;   // 牌墙还厚又没听牌迹象: 不打扰
+        rows.push({ i, e, tp });
+      }
+      if (!rows.length) { el.hidden = true; return; }
       const level = p => (p >= 0.18 ? 'hot' : (p >= 0.10 ? 'warm' : 'cool'));
-      const items = e.waits.slice(0, limit).map(w => {
-        const tip = (w.tags || []).join(' · ') || '按牌河与余张估计';
-        return `<span class="ow-t ${level(w.prob)}" title="${esc(w.tile + ' 约 ' + Math.round(w.prob * 100) + '%' + (tip ? ' · ' + tip : ''))}">${miniL(w.tile)}<b>${Math.round(w.prob * 100)}%</b></span>`;
-      }).join('');
-      const more = e.waits.length > limit ? `<span class="ow-more">+${e.waits.length - limit}</span>` : '';
-      const acute = tp >= 0.6 && e.waits.some(w => w.prob >= 0.18);
-      const srcCls = e.source === 'enum' ? 'enum' : '';
-      const srcTxt = e.source === 'enum' ? '精算' : '粗估';
-      const all = e.waits.map(w => `${w.tile} ${Math.round(w.prob * 100)}%`).join('、');
-      const tip = `${e.name}: 听牌概率约 ${Math.round(tp * 100)}%(暗牌 ${e.hidden} 张 · 副露 ${e.n_melds} 组)
+      const body = rows.map(r => {
+        if (r.won) {
+          return `<div class="owd-row"><span class="owd-seat s${r.i}">${OW_SEAT_CN[r.i]}</span><span class="owd-won">已胡 · 不用管</span></div>`;
+        }
+        const e = r.e;
+        const items = e.waits.slice(0, 4).map(w => {
+          const tag = (w.tags || []).join(' · ') || '按牌河与余张估计';
+          return `<span class="owd-t ${level(w.prob)}" title="${esc(w.tile + ' 约 ' + Math.round(w.prob * 100) + '% · ' + tag)}">${miniL(w.tile)}<b>${Math.round(w.prob * 100)}%</b></span>`;
+        }).join('');
+        const more = e.waits.length > 4 ? `<span class="owd-more">+${e.waits.length - 4}</span>` : '';
+        const all = e.waits.map(w => `${w.tile} ${Math.round(w.prob * 100)}%`).join('、');
+        const tip = `${e.name}: 听牌概率约 ${Math.round(r.tp * 100)}%(暗牌 ${e.hidden} 张 · 副露 ${e.n_melds} 组)
 在等: ${all}
 ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗估: 暗牌太多无法精确枚举, 按副露数/牌河/余张估计'}
-全部加起来约等于口数(一手听牌平均 1.2 口)`;
-      return `<div class="ow ${acute ? 'acute' : ''}" title="${esc(tip)}"><span class="ow-h"><span class="ow-lbl">在等</span><b class="${tp >= 0.8 ? 'hot' : ''}">${Math.round(tp * 100)}%</b><span class="ow-src ${srcCls}">${srcTxt}</span></span><span class="ow-l">${items}${more}</span></div>`;
+各家加起来约等于口数(一手听牌平均只等 1.2 口)`;
+        return `<div class="owd-row" title="${esc(tip)}"><span class="owd-seat s${r.i}">${OW_SEAT_CN[r.i]}</span><span class="owd-tp ${r.tp >= 0.8 ? 'hot' : ''}">${Math.round(r.tp * 100)}%</span><span class="owd-src ${e.source === 'enum' ? 'enum' : ''}">${e.source === 'enum' ? '精算' : '粗估'}</span><span class="owd-tiles">${items}${more}</span></div>`;
+      }).join('');
+      const sum = rows.filter(r => r.e).map(r => `${OW_SEAT_CN[r.i]}${Math.round(r.tp * 100)}%`).join(' ');
+      const alert = rows.some(r => r.e && r.tp >= 0.8 && r.e.waits.some(w => w.prob >= 0.18));
+      el.className = 'owdock' + (owState.min ? ' min' : '') + (alert ? ' alert' : '') + (owDrag ? ' dragging' : '');
+      el.innerHTML = `<div class="owd-head" title="按住可拖到任意位置 · 双击回到默认位置 · 位置会自动记住">`
+        + `<span class="owd-grip">⋮⋮</span><span class="owd-title">各家在等</span>`
+        + `<span class="owd-sum">${esc(sum)}</span>`
+        + `<button class="owd-min" title="${owState.min ? '展开' : '折叠'}">${owState.min ? '+' : '—'}</button></div>`
+        + `<div class="owd-body">${body}</div>`;
+      el.hidden = false;
+      placeOwDock();
     }
+
+    // 拖动 / 折叠 / 复位: 元素常驻, 事件只绑一次
+    (function bindOwDock() {
+      const el = owDockEl();
+      if (!el) return;
+      el.addEventListener('pointerdown', ev => {
+        if (ev.target.closest('.owd-min')) return;
+        if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+        const r = el.getBoundingClientRect();
+        owDrag = { dx: ev.clientX - r.left, dy: ev.clientY - r.top };
+        el.classList.add('dragging');
+        try { el.setPointerCapture(ev.pointerId); } catch (e) { }
+        ev.preventDefault();
+      });
+      window.addEventListener('pointermove', ev => {
+        if (!owDrag) return;
+        const w = el.offsetWidth, h = el.offsetHeight;
+        const x = Math.min(Math.max(4, ev.clientX - owDrag.dx), innerWidth - w - 4);
+        const y = Math.min(Math.max(4, ev.clientY - owDrag.dy), innerHeight - h - 4);
+        el.style.left = x + 'px';
+        el.style.top = y + 'px';
+        owState.x = x;
+        owState.y = y;
+      });
+      window.addEventListener('pointerup', () => {
+        if (!owDrag) return;
+        owDrag = null;
+        el.classList.remove('dragging');
+        try { localStorage.setItem(OW_KEY, JSON.stringify(owState)); } catch (e) { }
+      });
+      el.addEventListener('click', ev => {
+        if (!ev.target.closest('.owd-min')) return;
+        owState.min = !owState.min;
+        try { localStorage.setItem(OW_KEY, JSON.stringify(owState)); } catch (e) { }
+        renderOwDock();
+      });
+      el.addEventListener('dblclick', ev => {
+        if (ev.target.closest('.owd-min')) return;
+        owState.x = null;   // null 不是有限数 → 下次回落默认位置
+        owState.y = null;
+        try { localStorage.setItem(OW_KEY, JSON.stringify(owState)); } catch (e) { }
+        placeOwDock();
+      });
+      window.addEventListener('resize', placeOwDock);
+    })();
 
     function renderTable() {
       const v = view;
@@ -3036,6 +3175,7 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
   ${actionsHtml()}`;
       document.getElementById('felt').innerHTML = html;
       bindHand();
+      renderOwDock();
     }
 
     let suitHudCollapsed = false;
