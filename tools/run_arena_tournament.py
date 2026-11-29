@@ -387,6 +387,11 @@ def main() -> None:
     parser.add_argument("--s4-checkpoint", type=Path, default=DEFAULT_S4_POLICY)
     parser.add_argument("--s5-checkpoint", type=Path, default=None, help="可选: 加入 S5 强化学习存档路径")
     parser.add_argument("--policies", type=str, default=None, help="手动指定参赛策略列表, 逗号分隔")
+    parser.add_argument(
+        "--allow-deprecated",
+        action="store_true",
+        help="允许使用版本库中已标记作废(status=deprecated)的版本, 仅用于复现历史对照",
+    )
     parser.add_argument("--resume", action="store_true", help="从已有 checkpoint 断点续跑")
     parser.add_argument("--out", type=Path, default=Path("outputs/arena_tournament_large.json"))
     args = parser.parse_args()
@@ -403,6 +408,23 @@ def main() -> None:
             policies.append("s5")
 
     rotate = not args.no_rotate
+
+    if not args.allow_deprecated:
+        from assistant.zoo import is_deprecated, parse_zoo_spec
+
+        dead: list[str] = []
+        for name in policies:
+            parsed = parse_zoo_spec(name)
+            if parsed is not None and is_deprecated(parsed[0]):
+                dead.append(name)
+        if dead:
+            raise SystemExit(
+                "以下策略已标记作废(status=deprecated), 默认不参与样本对局:\n  "
+                + ", ".join(dead)
+                + "\n作废依据见各自 manifest.json 的 deprecated_reason。"
+                + "\n确需复现历史对照请加 --allow-deprecated。"
+            )
+
     schedule = build_deal_schedule(args.deals, args.seed_start, policies)
     ckpt_path = args.out.with_suffix(args.out.suffix + ".ckpt.json")
     completed_deals: set[int] = set()

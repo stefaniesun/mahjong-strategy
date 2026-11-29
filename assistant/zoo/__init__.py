@@ -55,6 +55,30 @@ def list_manifests() -> list[dict[str, Any]]:
     return [get_manifest(v) for v in list_versions()]
 
 
+def status_of(version: str) -> str:
+    """版本状态: 'active' (现役候选) 或 'deprecated' (已作废)。
+
+    作废版本仍可加载 (网页对手池 / 历史对照需要), 但默认不再参与样本对局;
+    判定依据写在 manifest.json 的 status / deprecated_reason 字段里。
+    """
+    return str(get_manifest(version).get("status", "active"))
+
+
+def is_deprecated(version: str) -> bool:
+    """该版本是否已标记作废。"""
+    return status_of(version) == "deprecated"
+
+
+def list_active_versions() -> list[str]:
+    """只返回现役候选版本 (不包含已作废的历史版本)。"""
+    return [v for v in list_versions() if not is_deprecated(v)]
+
+
+def list_deprecated_versions() -> list[str]:
+    """只返回已作废版本。"""
+    return [v for v in list_versions() if is_deprecated(v)]
+
+
 def load_version(
     version: str,
     *,

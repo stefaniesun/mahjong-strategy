@@ -16,7 +16,24 @@
       "win_rate": 0.681,
       "blowup_rate": 0.14,
       "verdict": "负: 清一色率 8.4%->11.3% 但均分低于 v7 约 0.10"
+    },
+    "arena_tier_9k": {
+      "deals": 9000,
+      "games": 36000,
+      "mean_score": -0.051,
+      "ci95": 0.05,
+      "vs_v7_det": -0.147,
+      "vs_v7_ci": 0.11,
+      "vs_v6_det": 0.018,
+      "flush_per_game": 0.116,
+      "win_rate": 0.682,
+      "verdict": "末档: 清一色率 11.6%(v6 的 2.2 倍) 换不到净分, 与 v6 同级不可分"
     }
   },
+  "status": "deprecated",
+  "deprecated_at": "2026-11-29",
+  "deprecated_reason": "36000 局定标 -0.051(±0.050), 显著弱于 v9 -0.108(±0.10)、v7 -0.147(±0.11); 与 v6 同级末档",
+  "superseded_by": "v9_flush_push_cal",
+  "deprecated_note": "保留为\"会做大牌\"的行为对照样本; 复现历史对照需在锦标赛加 --allow-deprecated",
   "base_version": "v7_winchoice"
 }

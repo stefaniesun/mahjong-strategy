@@ -4,5 +4,22 @@
   "git_subject": "feat(assistant,play): v6 human-calibrated tactics, Long-7p shanten, void-aware wall & UI upgrades",
   "created_at": "2026-11-28 15:53:23",
   "note": "人类高水平实战精调版: 清缺生张中张顺序 + 普通4~5对子果断碰牌 + 听牌换听改良/摸杠潜力 + 四川龙七对精确向听 + 早中盘10+张清一色动态潜力与成势碰 + 断张胡牌确定档反推 + 定缺感知牌墙IPF校正",
-  "benchmark": {}
+  "benchmark": {
+    "arena_tier_9k": {
+      "deals": 9000,
+      "games": 36000,
+      "mean_score": -0.099,
+      "ci95": 0.047,
+      "vs_v7_det": -0.218,
+      "vs_v7_ci": 0.1,
+      "flush_per_game": 0.052,
+      "win_rate": 0.736,
+      "verdict": "显著弱于 v7/v9(末档): 胡率最高 73.6% 但均胡分仅 1.69, 大赢>=6 只有 12.2%"
+    }
+  },
+  "status": "deprecated",
+  "deprecated_at": "2026-11-29",
+  "deprecated_reason": "36000 局定标 -0.099(±0.047), 显著弱于 v7 -0.218(±0.10); 与 v8 同级末档, 不再作为候选",
+  "superseded_by": "v7_winchoice",
+  "deprecated_note": "仍保留在网页对手池 top_mix 中充当人类风格对手(风格多样性有价值), 只是不参与样本对局"
 }

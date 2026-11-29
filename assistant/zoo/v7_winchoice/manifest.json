@@ -4,5 +4,18 @@
   "git_subject": "feat(tools): add per-decision EV explainer for human review sessions",
   "created_at": "2026-11-29 00:39:42",
   "note": "0番点炮胡 vs 弃胡搏自摸的 EV 比较: 新增宽听自摸通道(听口≥5张且密度≥10%、余墙≥28、在场≥2家时用超几何算自摸概率), 界面同时显示胡/过期望",
-  "benchmark": {}
+  "benchmark": {
+    "arena_tier_9k": {
+      "deals": 9000,
+      "games": 36000,
+      "mean_score": 0.066,
+      "ci95": 0.048,
+      "vs_v6_det": 0.218,
+      "vs_v6_ci": 0.1,
+      "vs_v8_det": 0.147,
+      "flush_per_game": 0.085,
+      "win_rate": 0.711,
+      "verdict": "第一梯队(与 v9 不可分); 对 v6 的 +0.218 是全场最大可靠差距"
+    }
+  }
 }

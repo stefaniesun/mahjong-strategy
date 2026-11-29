@@ -16,6 +16,19 @@
       "win_rate": 0.705,
       "blowup_rate": 0.131,
       "verdict": "与 v7 持平(不显著), 清一色率 +0.5pp, 作为行为更贴近真人的等价版本"
+    },
+    "arena_tier_9k": {
+      "deals": 9000,
+      "games": 36000,
+      "mean_score": 0.075,
+      "ci95": 0.047,
+      "vs_v7_det": 0.009,
+      "vs_v7_ci": 0.1,
+      "vs_v8_det": 0.108,
+      "vs_v6_det": 0.191,
+      "flush_per_game": 0.092,
+      "win_rate": 0.706,
+      "verdict": "定标: 与 v7 完全不可分(±0.10), 显著强于 v8/v6; 博大改动零净收益"
     }
   },
   "base_version": "v8_flush_push"
