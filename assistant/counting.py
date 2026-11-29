@@ -122,11 +122,20 @@ def run_blockers(index: int, effective_unseen: Sequence[int]) -> list[int]:
 SEND_RATE_BROKEN = 0.80
 SEND_RATE_LIVE = 0.12
 
+# v2 口径(影子测试用, 默认关闭):
+# 旧口径只在"墙里彻底没牌"时才拆解送牌率, 只要墙里还有一点就按牌面剩余全额算,
+# 于是 "墙 1.3 + 他家 0.1" 和 "墙 0.85 + 他家 1.15" 都被记成 2 张。
+# v2 直接算 可得 = 墙内期望 + 他家持有 x 送牌率, 送牌率第一判据是"对手定缺这门"
+# (摸到必打, 规则事实), 其次才是"这张牌对手能不能用顺子组"(断链只能当对子, 更愿意打)。
+WAIT_MASS_V2 = False
+SEND_RATE_VOID = 0.95      # 在场对手全部定缺该花色: 摸到必须打
+SEND_RATE_BROKEN_PAIR = 0.30  # 对手不缺这门, 但这张只能当对子/刻子: 孤张会打, 成对则攥着
+
 # wall_expected 低于这个值视为"这张牌基本不在牌墙里"
 WALL_EMPTY = 0.05
 
 
-def wait_mass(wait: dict) -> float:
+def wait_mass(wait: dict, n_void: int | None = None, n_active: int | None = None) -> float:
     """一个听口真正能变成胡牌的期望张数(而不是牌面还剩几张)。
 
     「牌面剩余」不等于「可得张数」: 若某张听口已经被证明不在牌墙里
@@ -134,8 +143,12 @@ def wait_mass(wait: dict) -> float:
     自己能摸到的部分就是 0, 只剩对手愿不愿意打出来:
     断链牌 0.80 / 活张 0.12。
 
-    wall_expected 明显 > 0 时保持原口径(牌面剩余), 不做全局缩放 ——
+    wall_expected 明显 > 0 时旧口径保持"牌面剩余", 不做全局缩放 ——
     这条只修"确定摸不到却按满额算"的漏, 不改变正常听口的相对强弱。
+
+    WAIT_MASS_V2 打开后改为逐张拆解: 可得 = 墙内期望 + 他家持有 x 送牌率,
+    送牌率先看"对手是否定缺这门"(摸到必打), 再看断链(只能当对子)。
+    n_void / n_active: 在场对手里定缺该花色的家数 / 在场对手总数。
     """
     try:
         rem = float(wait.get("remaining") or 0)
@@ -147,6 +160,16 @@ def wait_mass(wait: dict) -> float:
     if w_exp is None:
         return rem
     w_exp = max(0.0, float(w_exp))
+    aopp = wait.get("active_opp_expected")
+    if WAIT_MASS_V2 and aopp is not None:
+        aopp = max(0.0, float(aopp))
+        if n_void is not None and n_active is not None and n_active > 0 and n_void >= n_active:
+            send = SEND_RATE_VOID
+        elif wait.get("run_capable") is False:
+            send = SEND_RATE_BROKEN_PAIR
+        else:
+            send = SEND_RATE_LIVE
+        return min(rem, w_exp + aopp * send)
     if w_exp >= WALL_EMPTY:
         return rem
     send = SEND_RATE_BROKEN if wait.get("run_capable") is False else SEND_RATE_LIVE

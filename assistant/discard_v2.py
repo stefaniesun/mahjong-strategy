@@ -19,6 +19,7 @@ from engine.hand import Hand
 from engine.meld import Meld, MeldKind
 from engine.tiles import SUITS, Suit
 
+import assistant.counting as counting
 from assistant.counting import TileCounts, wait_mass, wall_backed_count
 from assistant.opponent_read import OpponentRead
 from assistant.own_hand import fast_shanten_hand, fast_useful_indices
@@ -384,10 +385,17 @@ def _pong_speedup_outs(
     return outs
 
 
+def _void_count_for(w_idx: int, state: AssistantState) -> int:
+    """在场对手里, 定缺 w_idx 所在花色的家数。"""
+    w_suit = suit_of(w_idx)
+    return sum(1 for p in state.active_opponents() if p.void_suit == w_suit)
+
+
 def _wait_quality_multiplier(
     w_idx: int,
     state: AssistantState,
     floors: dict[int, list[int]] | None,
+    skip_void: bool = False,
 ) -> float:
     """听牌张质量加成(160局实测校准):
     1. 听对手缺门(active opp 缺该花色 -> 摸到必打送胡): 0家 1.00 / 1家 1.14 / 2家 1.24 / 3家 1.36;
@@ -395,14 +403,16 @@ def _wait_quality_multiplier(
     3. 边幺好胡(1/9 -> 1.11, 2/8 -> 1.06, 3-7 -> 1.00)。
     """
     w_suit = suit_of(w_idx)
-    n_void = 0
+    n_void = _void_count_for(w_idx, state)
     forced_swap_void = False
     for p in state.active_opponents():
         if p.void_suit == w_suit:
-            n_void += 1
             if floors is not None and floors.get(p.seat, [0] * 27)[w_idx] > 0:
                 forced_swap_void = True
-    if n_void >= 3:
+    if skip_void:
+        # 缺门红利已经算进 wait_mass 的送牌率里, 这里不再重复加成
+        void_mult = 1.00
+    elif n_void >= 3:
         void_mult = 1.36
     elif n_void == 2:
         void_mult = 1.24
@@ -566,13 +576,13 @@ def score_discard_candidates_v2(
                     rem = w["remaining"]
                     if rem <= 0:
                         continue
+                    w_idx = tidx(from_label(w["tile"]))
                     # 牌面剩余 ≠ 可得张数: 已证明不在墙里的张数只能算"被送出来"的那一份
-                    mass = wait_mass(w)
+                    mass = wait_mass(w, _void_count_for(w_idx, state), active_n)
                     if mass <= 0:
                         continue
                     mass_sum += mass
-                    w_idx = tidx(from_label(w["tile"]))
-                    q_mult = _wait_quality_multiplier(w_idx, state, floors)
+                    q_mult = _wait_quality_multiplier(w_idx, state, floors, skip_void=counting.WAIT_MASS_V2)
                     ron_s = w["ron_score"] / base_score
                     tsumo_s = (w["tsumo_each"] * max(1, w["tsumo_payers"])) / base_score
                     raw_win_ev += mass * q_mult * (ron_w * ron_s + tsumo_w * tsumo_s)
