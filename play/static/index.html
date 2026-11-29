@@ -2341,6 +2341,40 @@
       color: #a76a0a;
     }
 
+    /* 综合指数: 大数字 + 条形 + 原始 EV */
+    .evix {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      line-height: 1;
+    }
+
+    .evix b {
+      font-size: 13px;
+      color: #8a4b06;
+    }
+
+    .evix .ebar {
+      width: 44px;
+      height: 3px;
+      border-radius: 2px;
+      background: rgba(90, 74, 46, 0.14);
+      overflow: hidden;
+    }
+
+    .evix .ebar > i {
+      display: block;
+      height: 100%;
+      border-radius: 2px;
+      background: linear-gradient(90deg, #f0b429, #c2410c);
+    }
+
+    .evix small {
+      font-size: 10px;
+      color: var(--muted);
+    }
+
     .err {
       color: #c0392b;
       font-weight: 700;
@@ -3724,6 +3758,17 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
     function card(num, title, body, hint = '', open = true) {
       return `<details class="card" ${open ? 'open' : ''} data-card="${num}"><summary><span class="num">${num}</span>${esc(title)}<span class="hint">${esc(hint)}</span></summary><div class="body">${body}</div></details>`;
     }
+    // 综合指数: 把 EV 归一到"首选=100"的百分制, 便于一眼看出差距(比例关系与 EV 一致)
+    function evBestOf(list) {
+      const nums = (list || []).map(x => Number(x.ev_score)).filter(n => Number.isFinite(n));
+      const best = nums.length ? Math.max(...nums) : 0;
+      return best > 0 ? best : 0;
+    }
+    function evIdx(v, best) {
+      const n = Number(v);
+      if (!best || !Number.isFinite(n) || n <= 0) return 0;
+      return Math.max(1, Math.round(100 * n / best));
+    }
     function renderDecisionHero(rep) {
       const d = view.decision;
       if (!d) return `<div class="decision-hero"><div class="eyebrow">当前状态</div><h3>等待牌局推进</h3><div class="reason">AI 正在行动，辅助信息会在需要你决策时更新。</div></div>`;
@@ -3806,12 +3851,14 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
       const top = evList ? evList[0] : null;
       if (top) {
         const alternatives = (evList || []).slice(1, 3);
+        const evBest = evBestOf(evList) || Number(top.ev_score) || 0;
         const endgameAlert = alerts.find(f => f.title.startsWith('残局'));
         const reasonTxt = top.ev_reason
           ? `${top.ev_reason}${rep.flags?.defense_conflict ? ` · 攻防:求快${rep.flags.defense_conflict.speed}/求稳${rep.flags.defense_conflict.safe}` : ''}${endgameAlert ? ' · ' + endgameAlert.title : ''}`
           : (rep.flags?.conflict ? `求快打 ${rep.flags.conflict.speed}，求番大打 ${rep.flags.conflict.fan}` : '综合进张效率、真实余牌与安全度');
         const riskTxt = top.safe_all ? '100%安全' : (top.dealin_prob !== undefined ? `${(top.dealin_prob * 100).toFixed(1)}%` : '—');
-        return `<div class="decision-hero"><div class="eyebrow">第一优先 · 综合出牌 (discard_v2)</div><h3>建议打出 ${miniL(top.tile)}</h3><div class="reason">${esc(reasonTxt)}</div><div class="quick-actions"><div class="quick-action"><b>${top.shanten_after}</b>向听</div><div class="quick-action"><b>${top.live}</b>张有效牌</div><div class="quick-action"><b>${riskTxt}</b>点炮风险</div>${alternatives.map(a => `<div class="quick-action secondary"><b>${miniL(a.tile)}</b>备选</div>`).join('')}</div></div>`;
+        const idxTip = `综合指数 = 该打法 EV ÷ 首选 EV × 100（首选=100）\nEV = 按牌墙实张、他家送牌、点炮风险估出的期望得分, 单位"分/局", 越高越好\n本手首选 EV=${Number(top.ev_score).toFixed(2)}`;
+        return `<div class="decision-hero"><div class="eyebrow">第一优先 · 综合出牌 (discard_v2)</div><h3>建议打出 ${miniL(top.tile)}</h3><div class="reason">${esc(reasonTxt)}</div><div class="quick-actions"><div class="quick-action" title="${esc(idxTip)}"><b>${evIdx(top.ev_score, evBest)}</b>综合指数</div><div class="quick-action"><b>${top.shanten_after}</b>向听</div><div class="quick-action"><b>${top.live}</b>张有效牌</div><div class="quick-action"><b>${riskTxt}</b>点炮风险</div>${alternatives.map(a => `<div class="quick-action secondary" title="${esc(a.tile + ' EV=' + Number(a.ev_score).toFixed(2))}"><b>${miniL(a.tile)}</b>备选 ${evIdx(a.ev_score, evBest)}</div>`).join('')}</div></div>`;
       }
       if (tactList.length) {
         return renderTactHero(tactList[0]);
@@ -3843,13 +3890,21 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
         if (rep.flags.conflict) flags.push(`<span class="flag">求快打${esc(rep.flags.conflict.speed)},求番大打${esc(rep.flags.conflict.fan)}</span>`);
         if (rep.flags.defense_conflict) flags.push(`<span class="flag">攻防:求快打${esc(rep.flags.defense_conflict.speed)},求稳打${esc(rep.flags.defense_conflict.safe)}</span>`);
         const displayList = (info.discard_v2_options && info.discard_v2_options.length) ? info.discard_v2_options : info.candidates;
-        const rows = displayList.map(c => `<tr data-row-tile="${fromLabel(c.tile)}" title="${esc(c.ev_reason || '')}"><td>${miniL(c.tile)}</td><td>${c.shanten_after}</td><td>${c.useful_kinds}种 <b>${c.live}</b>张${c.wall_expected_live !== undefined ? `<br><small class="muted">墙≈${c.wall_expected_live.toFixed(1)}</small>` : ''}</td>
+        const evBest = evBestOf(displayList);
+        const idxTipRow = '综合指数 = EV ÷ 首选 EV × 100, 首选=100; 条长为同一比例';
+        const rows = displayList.map(c => {
+          const ix = evIdx(c.ev_score, evBest);
+          const evTxt = c.ev_score !== undefined ? Number(c.ev_score).toFixed(2) : '—';
+          const cell = c.ev_score === undefined ? '<b>—</b>'
+            : `<b>${ix}</b><span class="ebar"><i style="width:${Math.max(2, Math.min(100, ix))}%"></i></span><small>EV ${evTxt}</small>`;
+          return `<tr data-row-tile="${fromLabel(c.tile)}" title="${esc(c.ev_reason || '')}"><td>${miniL(c.tile)}</td><td>${c.shanten_after}</td><td>${c.useful_kinds}种 <b>${c.live}</b>张${c.wall_expected_live !== undefined ? `<br><small class="muted">墙≈${c.wall_expected_live.toFixed(1)}</small>` : ''}</td>
       <td>${c.max_fan === null ? '—' : c.max_fan + '番' + (c.dead_wait ? ' <span class="err">死听</span>' : '')}</td>
       <td class="${c.safe_all ? 'safe' : (c.dealin_prob >= 0.12 ? 'err' : 'p3')}">${c.safe_all ? '安全' : (c.dealin_prob !== undefined ? (c.dealin_prob * 100).toFixed(1) + '%' : '—')}</td>
-      <td class="p3"><b>${c.ev_score !== undefined ? c.ev_score.toFixed(2) : '—'}</b></td>
-      <td class="p3">${pct(c.p_next)}</td></tr>`).join('');
+      <td class="p3" title="${esc(idxTipRow)}"><div class="evix">${cell}</div></td>
+      <td class="p3">${pct(c.p_next)}</td></tr>`;
+        }).join('');
         body = `<div class="criterion">排序:${esc(info.criterion_ev || info.criterion)}</div>${flags.join('')}
-      <table class="t"><thead><tr><th>打出</th><th>向听</th><th>进张</th><th>最大番</th><th><span class="tier t3">风险</span>点炮</th><th><span class="tier t3">综合</span>EV</th><th><span class="tier t3">概率</span>下摸</th></tr></thead><tbody>${rows}</tbody></table>
+      <table class="t"><thead><tr><th>打出</th><th>向听</th><th>进张</th><th>最大番</th><th><span class="tier t3">风险</span>点炮</th><th title="${esc(idxTipRow)}">综合<br>指数</th><th><span class="tier t3">概率</span>下摸</th></tr></thead><tbody>${rows}</tbody></table>
       <div class="criterion" style="margin-top:6px">按求番大:${(info.order_by_fan || []).slice(0, 6).map(esc).join(' › ')}</div>`;
       } else {
         const useful = (info.useful || []).map(u => `${miniL(u.tile)}<small class="muted">${u.remaining}</small>`).join(' ');
