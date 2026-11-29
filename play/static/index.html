@@ -2900,7 +2900,9 @@
         const code = `${t.rank}${cur.suit}`;
         const isW = waits.has(code);
         const eff = t.effective_unseen !== undefined ? t.effective_unseen : t.unseen;
-        const locked = Number(t.certain_locked) || 0;
+        const wl = Number(t.certain_locked) || 0;
+        const sl = Number(t.swap_locked) || 0;
+        const locked = Number(t.locked) || (wl + sl);
         const zero = eff === 0;
         const iso = !zero && t.run_capable === false;
         const statusLbl = t.unseen === 0 ? '绝' : (eff === 0 ? '锁绝' : (locked > 0 ? '实余' + eff : '余' + t.unseen));
@@ -2908,7 +2910,8 @@
           ? `<span class="ck" style="color:#7dd3fc;font-weight:700">必扣${locked}</span>`
           : (t.winner_expected >= 0.25 ? `<span class="ck">扣${t.winner_expected.toFixed(1)}</span>` : '');
         const isoTag = iso ? `<span class="iso-tag" style="color:#fbbf24">断${(t.break_by || []).length ? '·' + t.break_by.join('/') + '已绝' : ''}</span>` : '';
-        const tip = `${t.tile} · 牌面未现 ${t.unseen} 张${locked ? ` (已胡100%锁死 ${locked} 张, 实际在外 ${eff} 张)` : ''} | 墙内估 ${t.wall_expected.toFixed(2)} | 已胡估扣 ${t.winner_expected.toFixed(2)} | 在场对手 ${t.active_opp_expected.toFixed(2)}`
+        const lockWhy = [wl ? `已胡者锁死 ${wl} 张` : '', sl ? `换牌已知 ${sl} 张` : ''].filter(Boolean).join(' · ');
+        const tip = `${t.tile} · 牌面未现 ${t.unseen} 张${locked ? ` (${lockWhy}, 实际在外 ${eff} 张)` : ''} | 墙内估 ${t.wall_expected.toFixed(2)} | 已胡估扣 ${t.winner_expected.toFixed(2)} | 在场对手 ${t.active_opp_expected.toFixed(2)}`
           + (iso ? `\n断链:让它成顺子的 ${(t.break_by || []).join('、') || '同门牌'} 已经绝了 → 只能做对子/刻子, 谁摸到都会直接打出来` : '');
         return `<div class="sh-cell ${zero ? 'zero' : ''} ${isW ? 'is-wait' : ''} ${iso ? 'iso' : ''}" title="${esc(tip)}">${tileHtml(code, 'mini')}<div class="sh-cmeta"><b>${statusLbl}</b><span class="cw">${zero ? '' : '墙' + t.wall_expected.toFixed(1)}</span>${wk}${isoTag}</div></div>`;
       }).join('');
@@ -3531,20 +3534,23 @@
           const row = rows[si * 9 + r];
           const code = `${r + 1}${s}`;
           const eff = row.effective_unseen !== undefined ? row.effective_unseen : row.unseen;
-          const locked = Number(row.certain_locked) || 0;
+          const wl = Number(row.certain_locked) || 0;   // 已胡者100%锁死
+          const sl = Number(row.swap_locked) || 0;      // 换牌已知(你换给他,还没出手)
+          const locked = Number(row.locked) || (wl + sl);
+          const lockWhy = [wl ? `已胡者锁死 ${wl} 张` : '', sl ? `换牌已知 ${sl} 张(你换给他的,还没出来)` : ''].filter(Boolean).join(' · ');
           const gone = eff === 0;
           const iso = !gone && row.run_capable === false;
           const wc = Number(row.wall_certain) || 0;
           const lbl = row.unseen === 0 ? '绝' : (eff === 0 ? '锁绝' : String(eff));
           const brk = (row.break_by || []).join('、');
-          const tip = `${r + 1}${SUIT_CN[s]} · 已现:${row.seen_from || '无'}${locked ? ` · 已胡100%锁死 ${locked} 张` : ''}`
+          const tip = `${r + 1}${SUIT_CN[s]} · 已现:${row.seen_from || '无'}${locked ? ` · ${lockWhy}` : ''}`
             + (wc ? `\n牌墙必在 ${wc} 张:已排除所有对手(已胡者牌型里没有、在场对手都定缺这一门), 只可能还在墙里` : '')
             + (iso ? `\n断链:让它成顺子的 ${brk || '同门牌'} 已绝 → 只剩对子/刻子, 谁摸到都会打出来` : '');
           g += `<div class="rem-cell ${gone ? 'zero' : eff === 1 ? 'last' : ''} ${iso ? 'iso' : ''} ${wc ? 'wall-lock' : ''}">${tileHtml(code, 'mini', `title="${esc(tip)}"`)}<b>${lbl}</b><span>${gone ? (locked ? '必扣' + locked : '') : '≈' + Number(row.wall_expected).toFixed(1)}</span>${wc ? '<i class="wall-tag">墙必</i>' : ''}${iso ? '<i class="iso-tag">断链</i>' : ''}</div>`;
         }
       });
       g += '</div>';
-      return card('⑤', '余牌', g + `<div style="margin-top:6px">${findingsBlock(rep.sections.remaining || [], '相关结论')}</div>`, '大字=实际剩余(已扣已胡必有) · ≈=估计在牌墙', true);
+      return card('⑤', '余牌', g + `<div style="margin-top:6px">${findingsBlock(rep.sections.remaining || [], '相关结论')}</div>`, '大字=实际剩余(已扣已胡必有 / 换牌已知) · ≈=估计在牌墙', true);
     }
     // 牌墙确定牌:已胡者牌型里没有 + 在场对手都定缺这一门 => 这些牌必然还在墙里
     function renderWallCertain(rep) {

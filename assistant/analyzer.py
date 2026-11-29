@@ -19,7 +19,7 @@ from assistant.counting import (
 )
 from assistant.danger import analyze_danger, estimate_wall_expected, random_pool
 from assistant.endgame_enum import enumerate_endgame_opponents
-from assistant.known_holdings import swap_floors
+from assistant.known_holdings import floor_text, swap_floors
 from assistant.opening import analyze_opening, swap_tracking
 from assistant.opponent_read import OpponentRead, read_all_opponents
 from assistant.own_hand import analyze_own_hand
@@ -105,7 +105,14 @@ def _remaining_section(
     pool, pool_total = random_pool(counts, winners, floors)
     wall_exp, winner_exp, active_opp_exp = estimate_wall_expected(state, counts, winners, floors)
     certain_locked = [sum(inf.certain[t] for inf in winners) for t in range(27)]
-    eff_row = [max(0, counts.unseen[t] - certain_locked[t]) for t in range(27)]
+    # 换牌已知: 你换给某家的牌, 只要没从他手里出来(打出/碰杠/被抢杠), 就一定还捏在他暗手里。
+    # 这是张数守恒的严格下限, 和"已胡者100%锁定"一样确定, 所以同样要从未定位张数里扣掉。
+    swap_locked = [0] * 27
+    for _seat, _floor in swap_floors(state).items():
+        for _t, _c in enumerate(_floor):
+            swap_locked[_t] += _c
+    locked_total = [certain_locked[t] + swap_locked[t] for t in range(27)]
+    eff_row = [max(0, counts.unseen[t] - locked_total[t]) for t in range(27)]
     can_run = run_capability(eff_row)
     # 牌墙确定牌:已胡者除锁定张数外不可能再多拿这张, 且所有未胡对手都定缺这一门
     # => 这些牌没有别的去处, 只可能还在牌墙里
@@ -130,6 +137,8 @@ def _remaining_section(
                 "seen": counts.seen[t],
                 "unseen": counts.unseen[t],
                 "certain_locked": certain_locked[t],
+                "swap_locked": swap_locked[t],
+                "locked": locked_total[t],
                 "effective_unseen": eff_unseen,
                 "exhausted": eff_unseen == 0,
                 "run_capable": can_run[t],
@@ -196,6 +205,8 @@ def _remaining_section(
                 "tile": label(base + r),
                 "unseen": counts.unseen[base + r],
                 "certain_locked": certain_locked[base + r],
+                "swap_locked": swap_locked[base + r],
+                "locked": locked_total[base + r],
                 "effective_unseen": eff_row[base + r],
                 "run_capable": can_run[base + r],
                 "break_by": [label(b) for b in (run_blockers(base + r, eff_row) if eff_row[base + r] and not can_run[base + r] else [])],
@@ -253,6 +264,21 @@ def _remaining_section(
                     f"在牌墙和在场对手暗手牌之间分布的牌共约 {pool_total:.0f} 张,其中牌墙 {counts.wall} 张",
                     "已结合已胡者反推、换牌底牌与在场对手定缺清门进度校正牌墙占比",
                 ],
+            )
+        )
+
+    # 换牌已知: 你换出去的牌只要没从他手里出来, 就还捏在他暗手里 —— 这几张已从"未定位"里扣掉
+    if any(swap_locked):
+        swap_lines = [
+            f"{seat_name(seat, state.perspective)} 手里一定还有:{floor_text(floor)}(你换给他的, 既没打出也没碰杠出去)"
+            for seat, floor in swap_floors(state).items()
+            if any(floor)
+        ]
+        findings.append(
+            counted(
+                "remaining",
+                "换牌已知:这些张已经不在牌堆里,谁也摸不到",
+                swap_lines + ["换出去的牌只会以'打出'或'碰杠从手里拿出'离开他, 这些都摆在明面上, 所以这是严格下限"],
             )
         )
 
