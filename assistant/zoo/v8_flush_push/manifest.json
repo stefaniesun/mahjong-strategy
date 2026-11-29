@@ -1,0 +1,22 @@
+{
+  "version": "v8_flush_push",
+  "git_commit": "c1ac7c1",
+  "git_subject": "feat(A): 0向听小胡 vs 1向听清一色改用线性期望得分判别",
+  "created_at": "2026-11-29 21:10",
+  "note": "单变量升级: 相对 v7_winchoice 只加\"方案A\"——为清一色退1向听时改用线性期望得分(P(做成)x P(胡出)x得分)判别, 门槛1.2, 附高危弃张安全阀; 用来做 v7 vs v8 配对实验",
+  "benchmark": {
+    "arena_v7_vs_v8": {
+      "deals": 4000,
+      "games": 16000,
+      "mean_score": 0.01,
+      "ci95": 0.079,
+      "vs_v7_det": -0.103,
+      "vs_v7_ci": 0.16,
+      "flush_per_game": 0.113,
+      "win_rate": 0.681,
+      "blowup_rate": 0.14,
+      "verdict": "负: 清一色率 8.4%->11.3% 但均分低于 v7 约 0.10"
+    }
+  },
+  "base_version": "v7_winchoice"
+}

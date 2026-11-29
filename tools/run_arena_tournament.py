@@ -137,6 +137,17 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
             dealt_in[w.from_seat] += 1
 
     kongs = [sum(1 for m in st.hands[p].melds if len(m.tiles) == 4) for p in range(4)]
+    # 清一色判定: 胡牌手牌(含副露)只出现一门 -> 用来衡量"会不会做大牌"
+    hand_suits = []
+    for p in range(4):
+        suits: set[int] = set()
+        for i, c in enumerate(st.hands[p].counts):
+            if c:
+                suits.add(i // 9)
+        for m in st.hands[p].melds:
+            for t in m.tiles:
+                suits.add(t.index // 9)
+        hand_suits.append(suits)
     finished_clean = bool(st.finished)
     # 判断流局无叫(未胡且流局)
     exhausted_wall = len(st.wall) == 0 and sum(st.won) < 3
@@ -154,6 +165,7 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
                 "blowup": bool(st.scores[p] <= -6),
                 "big_win": bool(st.scores[p] >= 6),
                 "unready_end": bool(exhausted_wall and not st.won[p] and st.scores[p] < 0),
+                "flush": bool(st.won[p] and len(hand_suits[p]) == 1),
             }
         )
     return {
@@ -262,6 +274,11 @@ def summarize_tournament(games: list[dict], policies: list[str]) -> dict:
         bl_r = sum(1 for x in ss if x["blowup"]) / n
         win_scores = [x["score"] for x in ss if x["won"]]
         avg_win_sc = sum(win_scores) / len(win_scores) if win_scores else 0.0
+        n_wins = len(win_scores)
+        n_flush = sum(1 for x in ss if x.get("flush"))
+        flush_of_wins = (n_flush / n_wins) if n_wins else 0.0
+        flush_scores = [x["score"] for x in ss if x.get("flush")]
+        avg_flush_sc = sum(flush_scores) / len(flush_scores) if flush_scores else 0.0
         leaderboard.append(
             {
                 "policy": p,
@@ -276,6 +293,10 @@ def summarize_tournament(games: list[dict], policies: list[str]) -> dict:
                 "avg_win_score": round(avg_win_sc, 3),
                 "big_win_rate": round(big_r, 4),
                 "blowup_rate": round(bl_r, 4),
+                "flush_wins": n_flush,
+                "flush_per_game": round(n_flush / n, 4),
+                "flush_of_wins": round(flush_of_wins, 4),
+                "avg_flush_score": round(avg_flush_sc, 3),
             }
         )
     leaderboard.sort(key=lambda r: -r["mean_score"])
@@ -298,14 +319,15 @@ def summarize_tournament(games: list[dict], policies: list[str]) -> dict:
     print(f"\n================ 多策略随机匹配锦标赛总榜 (共 {len(games)} 场对局, 异常局={bad_games}) ================")
     print(
         f"{'策略':<16} | {'场均净分 (±95%CI)':<19} | {'胡率':>6} | {'自摸率':>6} | {'场均点炮':>7} | "
-        f"{'大赢>=6':>7} | {'重赔<=-6':>8} | {'参战人次':>7}"
+        f"{'大赢>=6':>7} | {'清一色':>7} | {'清/胡':>7} | {'重赔<=-6':>8} | {'参战人次':>7}"
     )
-    print("-" * 102)
+    print("-" * 118)
     for r in leaderboard:
         sc_txt = f"{r['mean_score']:+.3f} (±{r['ci95']:.3f})"
         print(
             f"{r['policy']:<16} | {sc_txt:<19} | {r['win_rate']:6.1%} | {r['self_draw_rate']:6.1%} | "
-            f"{r['deal_in_per_game']:7.3f} | {r['big_win_rate']:7.1%} | {r['blowup_rate']:8.1%} | {r['seat_games']:7d}"
+            f"{r['deal_in_per_game']:7.3f} | {r['big_win_rate']:7.1%} | {r['flush_per_game']:7.1%} | "
+            f"{r['flush_of_wins']:7.1%} | {r['blowup_rate']:8.1%} | {r['seat_games']:7d}"
         )
 
     print("\n================ 两两同桌净胜分矩阵 (行策略 - 列策略, * 表示 95% 显著) ================")

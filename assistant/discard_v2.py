@@ -58,6 +58,11 @@ class DiscardV2Config:
     flush_push_max_small_fan: int = 1  # 只在当前能胡的牌 <= 此番时考虑博大(已经有 2 番的听口不折腾)
     flush_push_min_dom: int = 10   # 主花色总张数(暗牌+副露)门槛
     flush_push_ron_bonus: float = 0.25  # 小胡听口额外计入的点炮胡出比例
+    # ---- v9 复盘修正 (16000 局竞技场 + 1000 手复盘) ----
+    # 第一版把"不胡"当成 0 成本: 实际退听后是对手先胡, 自己还要赔。
+    # 两边都补上 p x 分 + (1-p) x 对手胡走代价, 判据才变成"谁先胡"的比较。
+    flush_push_opp_win_cost: float = 2.0   # 这手被别人胡走时自己的期望损失(分)
+    flush_push_min_p_tenpai: float = 0.50  # 做成清一色听牌的概率地板(复盘: <0.5 的档位全是负收益)
 
 
 DEFAULT_DISCARD_V2_CONFIG = DiscardV2Config()
@@ -507,10 +512,18 @@ def _flush_push_override(
         mass = small.get("wait_mass") or 0.0
         p_small_raw = (mass / max(1, state.wall_count)) if mass > 0 else 0.30
     p_small = max(0.15, min(0.95, float(p_small_raw) * (1.0 + config.flush_push_ron_bonus)))
-    e_small = p_small * score_small
+
+    # 两边都要算上"这手被别人胡走"的代价 v:
+    #   E = p x (自己胡的分 + v) - v  <=>  比较 p x (分 + v)
+    # 少这一项就等于假设"不胡不亏", 而实战里退一步听牌, 对手先胡是要赔的。
+    v_opp = max(0.0, config.flush_push_opp_win_cost)
+    e_small = p_small * (score_small + v_opp)
 
     # 大牌: P(做成听牌) x P(听牌后胡出) x 得分
-    e_big = p_tenpai * config.p_win_after_flush_tenpai * config.flush_push_score
+    if p_tenpai < config.flush_push_min_p_tenpai:
+        return None
+    p_flush_win = p_tenpai * config.p_win_after_flush_tenpai
+    e_big = p_flush_win * (config.flush_push_score + v_opp)
 
     if e_big <= e_small * max(1e-6, config.w_flush_push):
         return None

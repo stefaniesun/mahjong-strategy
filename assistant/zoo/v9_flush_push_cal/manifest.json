@@ -1,0 +1,22 @@
+{
+  "version": "v9_flush_push_cal",
+  "git_commit": "c1ac7c1",
+  "git_subject": "feat(A2): 博大判据补上\"对手胡走\"的机会成本 + 听牌率地板",
+  "created_at": "2026-11-29 21:40",
+  "note": "v8 的校准版: 16000 局竞技场显示 v8 清一色率 +35%(11.3% vs 8.4%)但均分 -0.11, 复盘定位到判据漏了\"退听后对手先胡\"的损失; 两边都加 p x 分 + (1-p) x 对手胡走代价, 并加 P(做成听牌)>=0.5 地板",
+  "benchmark": {
+    "arena_v9": {
+      "deals": 3000,
+      "games": 12000,
+      "mean_score": 0.088,
+      "ci95": 0.083,
+      "vs_v7_det": 0.02,
+      "vs_v7_ci": 0.16,
+      "flush_per_game": 0.09,
+      "win_rate": 0.705,
+      "blowup_rate": 0.131,
+      "verdict": "与 v7 持平(不显著), 清一色率 +0.5pp, 作为行为更贴近真人的等价版本"
+    }
+  },
+  "base_version": "v8_flush_push"
+}
