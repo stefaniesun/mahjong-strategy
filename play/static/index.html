@@ -2742,6 +2742,12 @@
 
     let view = null;
     let busy = false;
+    let busySince = 0;          // busy 看门狗: 15s 还没解开就强制重同步, 防止界面永久卡死
+    setInterval(() => {
+      if (!busy) { busySince = 0; return; }
+      if (!busySince) { busySince = Date.now(); return; }
+      if (Date.now() - busySince > 15000) { busy = false; busySince = 0; resync('请求卡住, 已自动重连'); }
+    }, 2000);
     let selected = [];          // 换三张已选的手牌下标 / 出牌预选
     let hoverTile = null;
     let lastEventN = 0;
@@ -2755,11 +2761,36 @@
     } catch (e) { }
 
     async function api(path, body) {
-      const res = await fetch(path, { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+      // 服务重启/请求被杀在半路时, 没有超时的 fetch 会永远 pending, 把 busy 锁死 -> 整个界面点不动
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 12000);
+      let res;
+      try {
+        res = await fetch(path, { method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body), signal: ctrl.signal });
+      } catch (e) {
+        if (e.name === 'AbortError') throw new Error('服务响应超时, 已自动重连');
+        throw new Error('连不上服务(可能正在重启), 已自动重连');
+      } finally {
+        clearTimeout(timer);
+      }
       if (!res.ok) { const t = await res.json().catch(() => ({})); throw new Error(t.detail || res.statusText); }
       return res.json();
     }
     function toast(msg) { const el = document.createElement('div'); el.className = 'toast'; el.textContent = msg; document.body.appendChild(el); setTimeout(() => el.remove(), 2200); }
+
+    // 请求失败后不要停在旧画面上装死: 重新拉一次最新状态, 把 busy 解开
+    async function resync(reason) {
+      try {
+        const r = await api('/api/state');
+        apply(r);
+        toast(reason || '已重新同步牌局');
+      } catch (e) {
+        toast('重连失败, 请刷新页面');
+      } finally {
+        busy = false;
+      }
+      if (view && !view.finished && !view.decision) run();
+    }
 
     // ---------- 牌桌 ----------
     function plate(seat, posCls) {
@@ -3225,8 +3256,12 @@
         const r = await api('/api/act', payload);
         selected = [];
         apply(r);
-      } catch (e) { toast('操作失败:' + e.message); }
-      busy = false;
+      } catch (e) {
+        toast('操作失败:' + e.message);
+        return resync('请求没落地, 已回到服务端最新局面');
+      } finally {
+        busy = false;
+      }
       run();
     }
     function discard(code) { send({ kind: 'discard', tile: code }); }
@@ -3245,8 +3280,12 @@
           selected = [];
           apply(r2);
         }
-      } catch (e) { toast('操作失败:' + e.message); }
-      busy = false;
+      } catch (e) {
+        toast('操作失败:' + e.message);
+        return resync('请求没落地, 已回到服务端最新局面');
+      } finally {
+        busy = false;
+      }
       run();
     }
     function declareVoid(s) { send({ kind: 'declare_void', suit: s }); }
@@ -3343,8 +3382,12 @@
       try {
         const r = await api('/api/advance', {});
         apply(r);
-      } catch (e) { toast('出错了:' + e.message); }
-      busy = false;
+      } catch (e) {
+        toast('出错了:' + e.message);
+        return resync('');
+      } finally {
+        busy = false;
+      }
     }
 
     function setDelay(ms) {
@@ -3374,8 +3417,13 @@
             await sleep(waitMs);
           }
         }
-      } catch (e) { toast('出错了:' + e.message); }
-      busy = false;
+      } catch (e) {
+        toast('出错了:' + e.message);
+        busy = false;
+        return resync('');
+      } finally {
+        busy = false;
+      }
     }
 
     // ---------- 顶栏 ----------
