@@ -114,3 +114,74 @@ def run_blockers(index: int, effective_unseen: Sequence[int]) -> list[int]:
         return []
     dead = {slot for run in runs for slot in run if effective_unseen[slot] <= 0}
     return sorted(dead)
+
+
+# 对手"愿不愿意把这张牌打出来"的粗估: 断链牌只能当对子/刻子, 摸到基本直接打;
+# 活张对手留着有用, 多数时候攥在手里。wall_expected 已经告诉你它在不在牌墙里,
+# 这两档只负责拆解"不在墙里的那部分还有多少机会被送出来"。
+SEND_RATE_BROKEN = 0.80
+SEND_RATE_LIVE = 0.12
+
+# wall_expected 低于这个值视为"这张牌基本不在牌墙里"
+WALL_EMPTY = 0.05
+
+
+def wait_mass(wait: dict) -> float:
+    """一个听口真正能变成胡牌的期望张数(而不是牌面还剩几张)。
+
+    「牌面剩余」不等于「可得张数」: 若某张听口已经被证明不在牌墙里
+    (wall_expected ≈ 0, 也就是不是扣在已胡者手里就是压在对手暗手里),
+    自己能摸到的部分就是 0, 只剩对手愿不愿意打出来:
+    断链牌 0.80 / 活张 0.12。
+
+    wall_expected 明显 > 0 时保持原口径(牌面剩余), 不做全局缩放 ——
+    这条只修"确定摸不到却按满额算"的漏, 不改变正常听口的相对强弱。
+    """
+    try:
+        rem = float(wait.get("remaining") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if rem <= 0:
+        return 0.0
+    w_exp = wait.get("wall_expected")
+    if w_exp is None:
+        return rem
+    w_exp = max(0.0, float(w_exp))
+    if w_exp >= WALL_EMPTY:
+        return rem
+    send = SEND_RATE_BROKEN if wait.get("run_capable") is False else SEND_RATE_LIVE
+    return rem * send
+
+
+def wall_backed_count(wait: dict) -> float:
+    """这张听口里"确实还在牌墙里、自己摸得到"的张数。
+
+    已证明不在墙里(wall_expected ≈ 0, 牌压在对手暗手里或扣在已胡者手里)时返回 0 ——
+    自摸概率不能按牌面剩余张数算, 否则死口会被当成活口。
+    """
+    try:
+        rem = float(wait.get("remaining") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if rem <= 0:
+        return 0.0
+    w_exp = wait.get("wall_expected")
+    if w_exp is None:
+        return rem
+    w_exp = max(0.0, float(w_exp))
+    if w_exp >= WALL_EMPTY:
+        return rem
+    return 0.0
+
+
+def p_draw_any(total: float, good: float, draws: int) -> float:
+    """从 total 张里摸 draws 张, 至少摸到一张 good 的概率(允许小数张数)。"""
+    if draws <= 0 or good <= 0 or total <= 0:
+        return 0.0
+    p_miss = 1.0
+    for i in range(int(draws)):
+        denom = total - i
+        if denom <= 0:
+            break
+        p_miss *= max(0.0, 1.0 - min(good, denom) / denom)
+    return 1.0 - p_miss

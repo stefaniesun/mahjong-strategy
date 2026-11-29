@@ -13,7 +13,7 @@ from engine.hand import Hand
 from engine.meld import Meld, MeldKind
 from engine.tiles import SUITS, Suit, Tile, parse_tile
 
-from assistant.counting import TileCounts, compute_counts
+from assistant.counting import TileCounts, compute_counts, p_draw_any, wall_backed_count
 from assistant.discard_v2 import (
     DEFAULT_DISCARD_V2_CONFIG,
     _opp_expected_deal_in_payout,
@@ -395,7 +395,9 @@ def win_or_pass_ev(
 
     n_waits = sum(int(w["remaining"]) for w in waits)
     sendable = sum(int(w["remaining"]) for w in waits if not w.get("run_capable", True))
-    p_self = p_at_least_one(wall, n_waits, draws)
+    # 自摸只能摸"墙里确实还有"的张数: 已证明压在对手暗手里的死口不该按牌面剩余算
+    self_mass = sum(wall_backed_count(w) for w in waits)
+    p_self = p_draw_any(wall, self_mass, draws)
 
     p_ron = 0.0
     if wall > 0 and n_waits > 0 and n_active > 0:

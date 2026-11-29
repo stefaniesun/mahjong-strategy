@@ -19,7 +19,7 @@ from engine.hand import Hand
 from engine.meld import Meld, MeldKind
 from engine.tiles import SUITS, Suit
 
-from assistant.counting import TileCounts
+from assistant.counting import TileCounts, wait_mass, wall_backed_count
 from assistant.opponent_read import OpponentRead
 from assistant.own_hand import fast_shanten_hand, fast_useful_indices
 from assistant.state import AssistantState
@@ -554,20 +554,28 @@ def score_discard_candidates_v2(
         # 1) 进攻分
         if sh == 0:
             waits = c.get("waits") or ()
+            mass_sum = 0.0
+            wall_mass = 0.0
             if waits and live > 0:
                 # 综合点炮分 + 自摸期望, 并叠加"听对手缺门/边幺好胡/已知换牌缺门必打"质量系数
                 ron_w = 0.68 if active_n >= 3 else (0.62 if active_n == 2 else 0.52)
                 tsumo_w = 1.0 - ron_w
                 raw_win_ev = 0.0
+                wall_mass = sum(wall_backed_count(w) for w in waits)
                 for w in waits:
                     rem = w["remaining"]
                     if rem <= 0:
                         continue
+                    # 牌面剩余 ≠ 可得张数: 已证明不在墙里的张数只能算"被送出来"的那一份
+                    mass = wait_mass(w)
+                    if mass <= 0:
+                        continue
+                    mass_sum += mass
                     w_idx = tidx(from_label(w["tile"]))
                     q_mult = _wait_quality_multiplier(w_idx, state, floors)
                     ron_s = w["ron_score"] / base_score
                     tsumo_s = (w["tsumo_each"] * max(1, w["tsumo_payers"])) / base_score
-                    raw_win_ev += rem * q_mult * (ron_w * ron_s + tsumo_w * tsumo_s)
+                    raw_win_ev += mass * q_mult * (ron_w * ron_s + tsumo_w * tsumo_s)
                 offense = config.w_tenpai_ev * math.log1p(raw_win_ev) + endgame_chajiao_value
             else:
                 # 死听: 中盘大扣分, 但残局仍保留保叫价值(不赔查叫不退税)
@@ -660,6 +668,9 @@ def score_discard_candidates_v2(
             else:
                 mx_fan = c.get("max_fan") or 0
                 reasons.append(f"听牌{live}张(最高{mx_fan}番)")
+                # 听口在墙上已无实张, 但仍排第一时, 必须说清是哪一笔分在撑着
+                if wall_mass <= 0.0 and endgame_chajiao_value > 0:
+                    reasons.append(f"牌全在墙外·靠残局保叫({endgame_chajiao_value:.2f})占优")
         else:
             reasons.append(f"{sh}向听·{live}进张")
         if good_wait_term >= 0.42:

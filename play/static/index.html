@@ -1462,16 +1462,79 @@
     }
 
     .tenpai-dock .tile.mini {
-      --riv-w: 25px;
-      --riv-h: 35px;
+      --riv-w: 28px;
+      --riv-h: 39px;
       margin-bottom: 0;
     }
 
     .tenpai-dock .td-meta {
       display: flex;
       flex-direction: column;
-      line-height: 1.25;
+      gap: 2px;
+      line-height: 1.2;
       font-variant-numeric: tabular-nums;
+    }
+
+    /* 一行式: 剩 N 张 · 番 · 来源拆解 */
+    .tenpai-dock .td-row {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      white-space: nowrap;
+    }
+
+    .tenpai-dock .td-split {
+      color: rgba(255, 255, 255, .28);
+      font-size: 10px;
+      font-weight: 400;
+    }
+
+    .tenpai-dock .td-chip {
+      font-size: 10px;
+      padding: 0 4px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, .08);
+      border: 1px solid rgba(255, 255, 255, .14);
+      color: #cbd5e1;
+      line-height: 1.45;
+    }
+
+    .tenpai-dock .td-chip.zero {
+      color: #fca5a5;
+      border-color: rgba(248, 113, 113, .45);
+      background: rgba(239, 68, 68, .14);
+    }
+
+    .tenpai-dock .td-chip.cut {
+      color: #fbbf24;
+      border-color: rgba(251, 191, 36, .4);
+      background: rgba(245, 158, 11, .13);
+    }
+
+    .tenpai-dock .td-chip.good {
+      color: #86efac;
+      border-color: rgba(74, 222, 128, .4);
+      background: rgba(34, 197, 94, .13);
+    }
+
+    /* 结论句: 这张听口到底有没有戏 */
+    .tenpai-dock .td-verdict {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: .2px;
+      white-space: nowrap;
+    }
+
+    .tenpai-dock .td-verdict.bad {
+      color: #fdba74;
+    }
+
+    .tenpai-dock .td-verdict.good {
+      color: #6ee7a8;
+    }
+
+    .tenpai-dock .td-verdict.mid {
+      color: #93c5fd;
     }
 
     .tenpai-dock .td-rem {
@@ -2986,18 +3049,45 @@
         const hasInf = rem > 0 && w.wall_expected !== undefined;
         const wExp = Number(w.wall_expected) || 0;
         const winExp = Number(w.winner_expected) || 0;
-        const isHollow = hasInf && wExp < 0.45 && winExp >= 0.7;
-        const wLock = winExp >= 0.25 ? ` <span class="wlock">扣≈${winExp.toFixed(1)}</span>` : '';
-        const hollowTag = isHollow ? ` <span style="background:rgba(245,158,11,.28);color:#fde68a;border-radius:4px;padding:0 3px;font-weight:700">疑空</span>` : '';
-        const infHtml = hasInf ? `<span class="td-inf">墙≈${wExp.toFixed(1)}${wLock}${hollowTag}</span>` : '';
+        const actExp = Number(w.active_opp_expected) || 0;
         const nat = rem > 0 ? waitNature(w) : null;
+
+        // 来源拆解: 墙上几张 / 在场对手手里几张 / 已胡者扣掉几张 —— 只显示有意义的项
+        const chips = [];
+        if (hasInf) {
+          const wk = wExp < 0.05 ? 0 : wExp;
+          const wTxt = wk === 0 ? '墙 0' : `墙 ${Math.abs(wk - Math.round(wk)) < 0.05 ? Math.round(wk) : wk.toFixed(1)}`;
+          chips.push(`<span class="td-chip ${wk === 0 ? 'zero' : 'good'}" title="预期还在牌墙里的张数">${wTxt}</span>`);
+        }
+        if (actExp >= 0.5) chips.push(`<span class="td-chip" title="预期在未胡对手手里的张数">他家 ${Math.round(actExp)}</span>`);
+        if (winExp >= 0.25) chips.push(`<span class="td-chip cut" title="预期被已胡者扣住的张数">已胡扣 ${winExp >= 1 ? Math.round(winExp) : winExp.toFixed(1)}</span>`);
+
+        const verdict = waitVerdict(w, rem, wExp, hasInf, nat);
         const natTag = nat ? `<span class="td-nat ${nat.cls}" title="${esc(nat.note)}">${nat.tag}</span>` : '';
-        return `<div class="td-item ${rem === 0 ? 'dead' : ''}">${tileHtml(code, 'mini')}<div class="td-meta"><span class="td-rem ${remCls}">${remTxt}</span><span class="td-fan ${fanCls}">${fanTxt}</span>${infHtml}${natTag}</div></div>`;
+        return `<div class="td-item ${rem === 0 ? 'dead' : ''}">${tileHtml(code, 'mini')}<div class="td-meta">`
+          + `<div class="td-row"><span class="td-rem ${remCls}">${remTxt}</span><span class="td-fan ${fanCls}">${fanTxt}</span>${chips.length ? '<span class="td-split">/</span>' + chips.join('') : ''}</div>`
+          + `<div class="td-row">${natTag}<span class="td-verdict ${verdict.cls}">${verdict.txt}</span></div>`
+          + `</div></div>`;
       }).join('');
-      const totWall = waits.reduce((s, w) => s + (Number(w.wall_expected) || 0), 0);
-      const hasWall = waits.some(w => w.wall_expected !== undefined);
-      const sumSub = hasWall && totalLive > 0 ? ` · 墙≈<b>${totWall.toFixed(1)}</b>` : '';
-      return `<div class="tenpai-dock ${deadAll ? 'dead' : ''}"><div class="td-head"><div class="td-title">${headHtml}</div><div class="td-sum">牌面 <b>${totalLive}</b> 张${sumSub}</div></div><div class="td-list">${itemsHtml}</div></div>`;
+      const nWait = waits.filter(w => (Number(w.remaining) || 0) > 0).length;
+      // 全部听口都摸不到(墙内 0 张)但还没荒庄: 听牌身份本身值钱(查叫不赔), 要说清楚
+      const allOutOfWall = !deadAll && waits.every(w => (w.wall_expected === undefined ? 1 : Number(w.wall_expected)) < 0.05);
+      const guardNote = allOutOfWall && Number(view.wall) <= 18 ? ' · 守叫免赔' : '';
+      const headSub = (deadAll ? '全部已绝' : (nWait > 1 ? `活口 ${totalLive} 张` : `独听 ${totalLive} 张`)) + guardNote;
+      return `<div class="tenpai-dock ${deadAll ? 'dead' : ''}"><div class="td-head"><div class="td-title">${headHtml}</div><div class="td-sum">${headSub}</div></div><div class="td-list">${itemsHtml}</div></div>`;
+    }
+
+    // 这张听口到底有没有戏: 明确给结论, 而不是丢一堆数字让人自己算
+    function waitVerdict(w, rem, wExp, hasInf, nat) {
+      if (rem === 0) return { cls: 'bad', txt: '牌已绝·无解' };
+      if (!hasInf) return { cls: 'mid', txt: '可等' };
+      const sendLike = nat && nat.cls === 'send';
+      if (wExp >= 0.95) return { cls: 'good', txt: '墙上还有实张·自己能摸' };
+      if (wExp >= 0.4) return { cls: 'mid', txt: '墙上剩<1张·靠摸靠送' };
+      // 墙上基本没有 -> 只能靠对手打出来
+      if (sendLike) return { cls: 'good', txt: '墙上无·但断链对手会打' };
+      if (Number(w.active_opp_expected) >= 0.9) return { cls: 'bad', txt: '墙上无·大概率在对手手里' };
+      return { cls: 'bad', txt: '墙上无·只能等对手不要' };
     }
 
     function updateTenpaiPreview(code) {
@@ -3419,9 +3509,9 @@
       if (!Number(w.remaining)) return { cls: 'dead', tag: '死听', note: '牌已全部现身或扣在已胡者手里' };
       if (w.run_capable === false) {
         const brk = (w.break_by || []).join('、');
-        return { cls: 'send', tag: '会被送', note: `断链:${brk || '同门两侧'}已绝,对手只能做对子/刻子,摸到基本直接打` };
+        return { cls: 'send', tag: '对手会打', note: `断链:${brk || '同门两侧'}已绝,对手只能做对子/刻子,摸到基本直接打` };
       }
-      return { cls: 'hold', tag: '有人抢', note: '还能组顺子,对手留着有用,主要靠自己摸' };
+      return { cls: 'hold', tag: '对手会留', note: '还能组顺子,对手留着有用,主要靠自己摸' };
     }
     function renderOwn(rep) {
       const info = rep.own_info;

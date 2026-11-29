@@ -7,7 +7,7 @@ from engine.meld import Meld, MeldKind
 from engine.tiles import Suit, Tile, parse_tile
 from engine.ting_check import ting_tiles
 
-from assistant.counting import TileCounts, run_blockers, run_capability
+from assistant.counting import TileCounts, p_draw_any, run_blockers, run_capability
 from assistant.danger import estimate_wall_expected, random_pool
 from assistant.opponent_read import OpponentRead
 from assistant.report import Finding, certain, counted, probable
@@ -318,7 +318,12 @@ def analyze_own_hand(
                 p_next = sum(pool[u["index"]] for u in useful) / pool_total
             else:
                 p_next = live / counts.total_unseen if counts.total_unseen else 0.0
-            p_before = p_at_least_one(counts.total_unseen, live, draws)
+            # 到流局前的命中率要按"牌墙里确实还有多少进张"算: 全按未现牌平均分布会把
+            # 已经压在对手手里的死口算成 9%(44 张未现里 4 摸), 那是假的
+            if state.wall_count > 0 and wall_exp is not None:
+                p_before = p_draw_any(state.wall_count, wall_exp_live, draws)
+            else:
+                p_before = p_at_least_one(counts.total_unseen, live, draws)
             t_label = label(index)
             d_row = risk_by_tile.get(t_label)
             dealin_prob = d_row.get("total_dealin_prob", 0.0) if d_row else 0.0
