@@ -128,8 +128,16 @@ SEND_RATE_LIVE = 0.12
 # v2 直接算 可得 = 墙内期望 + 他家持有 x 送牌率, 送牌率第一判据是"对手定缺这门"
 # (摸到必打, 规则事实), 其次才是"这张牌对手能不能用顺子组"(断链只能当对子, 更愿意打)。
 WAIT_MASS_V2 = False
-SEND_RATE_VOID = 0.95      # 在场对手全部定缺该花色: 摸到必须打
-SEND_RATE_BROKEN_PAIR = 0.30  # 对手不缺这门, 但这张只能当对子/刻子: 孤张会打, 成对则攥着
+# 200 局实测标定 (outputs/_calib_send.py, 只统计"之后至少还有5巡"的快照, 8巡内被打出的比例):
+#   定缺牌      0.998  (规则强制打出, 几乎必送)
+#   断链·孤张   0.412      断链·成对 0.181
+#   活张·孤张   0.404      活张·成对 0.229
+# 结论: "断链会被送"这个前提不成立 —— 断链孤张和活张孤张一样(0.41 vs 0.40),
+#       真正决定会不会被打出来的是"孤张还是成对"(0.40 vs 0.20), 不是能不能组顺子。
+SEND_RATE_VOID = 0.98
+SEND_RATE_SINGLE = 0.40
+SEND_RATE_PAIR = 0.20
+PAIR_EXPECTED = 1.5   # 他家持有期望超过这个数, 大概率是成对而非孤张
 
 # wall_expected 低于这个值视为"这张牌基本不在牌墙里"
 WALL_EMPTY = 0.05
@@ -165,10 +173,10 @@ def wait_mass(wait: dict, n_void: int | None = None, n_active: int | None = None
         aopp = max(0.0, float(aopp))
         if n_void is not None and n_active is not None and n_active > 0 and n_void >= n_active:
             send = SEND_RATE_VOID
-        elif wait.get("run_capable") is False:
-            send = SEND_RATE_BROKEN_PAIR
+        elif aopp >= PAIR_EXPECTED:
+            send = SEND_RATE_PAIR
         else:
-            send = SEND_RATE_LIVE
+            send = SEND_RATE_SINGLE
         return min(rem, w_exp + aopp * send)
     if w_exp >= WALL_EMPTY:
         return rem
