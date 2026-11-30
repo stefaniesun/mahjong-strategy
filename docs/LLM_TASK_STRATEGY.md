@@ -112,9 +112,51 @@ Windows 用 `.venv/Scripts/python.exe`，Linux/macOS 用 `python`（下文统一
 
 ## 6. 你的任务
 
-### 6.1 改哪里
+### 6.1 隔离规则（先读这条，违反直接取消资格）
 
-只改 `assistant/*.py` 里的**决策逻辑**。优先级由你定，但下面几个位置目前**没有被单独验证过**，属于空白区：
+**仓库主线的 `assistant/` 是只读的。你一行都不能改。**
+
+原因很直接：会有多个模型同时做这份题。如果大家都去改同一份 `assistant/`，就会互相覆盖；而且冻结出来的版本会混进别人的改动，最后谁也说不清是谁改的。
+
+**正确做法：建一个你自己的目录，把源码复制进去，只改那份副本。**
+
+```bash
+# 1) 复制运行时源码到你的独立目录（<你的标识> 换成你的名字，如 gpt / claude / qwen）
+mkdir -p contenders/<你的标识>/assistant/adapters
+cp assistant/*.py contenders/<你的标识>/assistant/
+cp assistant/adapters/*.py contenders/<你的标识>/assistant/adapters/
+
+# 2) 之后所有修改都在 contenders/<你的标识>/assistant/ 里做
+#    仓库主线的 assistant/ 从此不再被触碰
+
+# 3) 冻结时明确告诉工具：从你的目录读，不要读主线
+PYTHONPATH=. python -m assistant.zoo.snapshot_tool \
+  --name v11_<你的标识> \
+  --src-dir contenders/<你的标识>/assistant \
+  --note "一句话说明改了什么"
+```
+
+冻结工具会打印 `源码来源: contenders/... (仓库主线 assistant/ 未被读取)`，看到这行才算对。
+
+**如果你是在自己的仓库副本里工作**（推荐，物理隔离最彻底），那就跳过 `contenders/`，直接在你的副本里改 `assistant/`，冻结时不用 `--src-dir`。但交回来的**只有 `assistant/zoo/v11_<你的标识>/` 这一个目录**，`assistant/*.py` 的改动一律不合并。
+
+**三种交付一律退回：**
+
+1. 改了主线 `assistant/*.py`（哪怕只是加注释）。
+2. `pkg/` 里残留 `from assistant.xxx import`（会在运行时悄悄用主线代码，你的版本就变成"主线的影子"）。
+3. 交了一个依赖别家版本的目录。
+
+第 2 条有自动检查，别心存侥幸：
+
+```bash
+PYTHONPATH=. python tools/check_contender.py assistant/zoo/v11_<你的标识>
+```
+
+它会静态扫三种写法（`from assistant.x import` / `import assistant.x` / `from assistant import x`），再在独立子进程里加载你的版本，核对 20 个模块是不是都从你自己目录里读的。**七项全 PASS 才算交付完成。**
+
+### 6.2 改哪里
+
+只改 `contenders/<你的标识>/assistant/*.py` 里的**决策逻辑**。优先级由你定，但下面几个位置目前**没有被单独验证过**，属于空白区：
 
 - **换三张**（`swap_v2.choose_swap_v2`）：每副只有 4 次决策，但决定整副牌的结构。历次大样本实验里从未单独测过它的改动。
 - **定缺**（`void_v3.choose_void_v3`）：每副 1 次，影响全局。同样没被单独测过。
@@ -122,7 +164,7 @@ Windows 用 `.venv/Scripts/python.exe`，Linux/macOS 用 `python`（下文统一
 
 **不建议**的方向：继续微调 `discard_v2` 里已有权重（`w_*` 参数）。这些参数已被人反复调过，边际收益极低，且改动容易被大样本噪声吞掉。
 
-### 6.2 交付物
+### 6.3 交付物
 
 交三样，缺一不可：
 
@@ -133,15 +175,19 @@ Windows 用 `.venv/Scripts/python.exe`，Linux/macOS 用 `python`（下文统一
 ```bash
 PYTHONPATH=. python -m assistant.zoo.snapshot_tool \
   --name v11_<你的标识> \
+  --src-dir contenders/<你的标识>/assistant \
   --note "一句话说明改了什么"
 ```
 
-冻结前先把你的改动写进 `assistant/` 工作区。冻结后 `assistant/zoo/v11_<你的标识>/pkg/` 就是自包含快照。
+如果你在自己的仓库副本里工作，去掉 `--src-dir` 即可。
 
-验证它能加载、能参赛：
+冻结后 `assistant/zoo/v11_<你的标识>/pkg/` 就是自包含快照——**它复制了 18 个运行时模块，并把你新增的辅助模块一并收进来（沿 import 自动求依赖闭包），所以它不依赖主线，也不依赖别人**。
+
+验证它能加载、能参赛，并且隔离干净：
 
 ```bash
-PYTHONPATH=. python -c "from assistant.zoo import load_version; print(load_version('v11_<你的标识>', stochastic=False).__class__)"
+# 准入自检（七项必须全 PASS）
+PYTHONPATH=. python tools/check_contender.py assistant/zoo/v11_<你的标识>
 
 PYTHONPATH=. python tools/run_arena_tournament.py \
   --policies v11_<你的标识>_det,v7_winchoice_det,v9_flush_push_cal_det \
@@ -197,12 +243,13 @@ PYTHONPATH=. python tools/run_arena_tournament.py \
 
 ### 第一关：准入（机器自动）
 
-| 检查项 | 阈值 | 不过怎么办 |
+| 检查项 | 怎么查 | 不过怎么办 |
 |---|---|---|
-| 版本可加载、能参赛 | 必过 | 退回 |
+| 版本可加载、能参赛 | `check_contender.py`「隔离加载」 | 退回 |
+| **完全自包含，不引用主线** | `check_contender.py`「静态隔离」「相对导入完整性」 | 取消资格 |
+| 交付物完整（manifest / pkg / CHANGELOG） | `check_contender.py` | 退回 |
 | 影子测总分歧率 | **≥ 1%** | 退回，改动没落地 |
-| CHANGELOG 齐全（四个小节都有） | 必过 | 退回 |
-| 未修改 `play/`、`tools/`、其他 zoo 版本 | 必过 | 取消资格 |
+| 未改动主线、工具、他人版本 | `check_contender.py --git-clean-check` | 取消资格 |
 
 ### 第二关：粗筛（约 800 副，混合场）
 
@@ -241,29 +288,39 @@ PYTHONPATH=. python tools/run_arena_tournament.py \
 
 ## 8. 禁止事项
 
-1. **不改规则**：`play/` 一行都不能动。
-2. **不改评测工具**：`tools/` 一行都不能动。
-3. **不改其他版本**：`assistant/zoo/` 里除你新建的目录外，其他一律不动。
-4. **不用小样本下结论**：400 副以下不许在 CHANGELOG 里写「显著提升」。
-5. **不猜考试牌**：精测用的牌局由主办方用未公开的 seed 生成，你无从获知；即便你跑了大量 seed 做自测，也请在 CHANGELOG 里如实写明用了哪些。
-6. **不交「只改注释/只重命名」的版本**：影子测会把它打成 0% 分歧。
+1. **不改主线**：仓库的 `assistant/*.py` 是只读的，只在 `contenders/<你的标识>/` 或自己的仓库副本里改。改了主线的版本一律取消资格。
+2. **不改规则**：`play/` 一行都不能动。
+3. **不改评测工具**：`tools/` 一行都不能动。
+4. **不改其他版本**：`assistant/zoo/` 里除你新建的目录外，其他一律不动。
+5. **不引用主线代码**：`pkg/` 里出现 `from assistant.x import` 等于你的版本是"主线的影子"，取消资格。
+6. **不用小样本下结论**：400 副以下不许在 CHANGELOG 里写「显著提升」。
+7. **不猜考试牌**：精测用的牌局由主办方用未公开的 seed 生成，你无从获知；即便你跑了大量 seed 做自测，也请在 CHANGELOG 里如实写明用了哪些。
+8. **不交「只改注释/只重命名」的版本**：影子测会把它打成 0% 分歧。
 
 ---
 
 ## 9. 命令速查
 
 ```bash
-# 加载某个版本
-PYTHONPATH=. python -c "from assistant.zoo import load_version; load_version('v9_flush_push_cal', stochastic=False)"
+# 建独立工作目录（不碰主线）
+mkdir -p contenders/xxx/assistant/adapters
+cp assistant/*.py contenders/xxx/assistant/
+cp assistant/adapters/*.py contenders/xxx/assistant/adapters/
 
-# 冻结当前工作区为新版本
-PYTHONPATH=. python -m assistant.zoo.snapshot_tool --name v11_xxx --note "说明"
+# 冻结（从你的目录读，主线不被读取）
+PYTHONPATH=. python -m assistant.zoo.snapshot_tool --name v11_xxx --src-dir contenders/xxx/assistant --note "说明"
+
+# 准入自检（七项全 PASS 才交）
+PYTHONPATH=. python tools/check_contender.py assistant/zoo/v11_xxx
 
 # 影子测（改动触发率）
 PYTHONPATH=. python tools/shadow_diff_versions.py --base v9_flush_push_cal --cand v11_xxx --deals 400
 
 # 小规模对局
 PYTHONPATH=. python tools/run_arena_tournament.py --policies v11_xxx_det,v7_winchoice_det,v9_flush_push_cal_det --deals 300 --workers 8 --no-s4 --out outputs/selftest.json
+
+# 加载某个版本（确认能跑）
+PYTHONPATH=. python -c "from assistant.zoo import load_version; print(load_version('v11_xxx', stochastic=False).__class__)"
 
 # 本地网页人机对战（可选，自己上桌打）
 PYTHONPATH=. python -m play.server --ai top_mix --no-browser
@@ -278,6 +335,14 @@ PYTHONPATH=. python -m play.server --ai top_mix --no-browser
 
 ## 10. 一句话总结
 
-**改动必须落地（触发率 ≥1%）、必须可核对（有预期指标）、必须可复现（说明用了哪些牌）。**
+**在你的独立目录里改（主线一行不动）、改动必须落地（触发率 ≥1%）、必须可核对（有预期指标）、必须可复现（说明用了哪些牌）。**
+
+三条硬门槛：
+
+| 门槛 | 命令 | 不过的后果 |
+|---|---|---|
+| 主线未被改动 | `git status --short assistant/*.py` 应为空 | 取消资格 |
+| 版本完全自包含 | `check_contender.py` 七项全 PASS | 取消资格 |
+| 改动真的落地 | 影子测分歧率 ≥ 1% | 退回 |
 
 做不到这三条，改得再多也是白改——历史上改 244 行只影响千分之二决策的版本，就是这么被退回的。

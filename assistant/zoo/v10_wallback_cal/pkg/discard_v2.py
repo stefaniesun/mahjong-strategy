@@ -19,7 +19,7 @@ from engine.hand import Hand
 from engine.meld import Meld, MeldKind
 from engine.tiles import SUITS, Suit
 
-import assistant.counting as counting
+from . import counting as counting
 from .counting import TileCounts, wait_mass, wall_backed_count
 from .opponent_read import OpponentRead
 from .own_hand import fast_shanten_hand, fast_useful_indices, my_remaining_draws

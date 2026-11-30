@@ -32,3 +32,6 @@ Thumbs.db
 # 辅助器回放等本地生成物
 outputs/
 .superpowers/
+
+# 参选者独立工作目录(不追踪)
+contenders/
