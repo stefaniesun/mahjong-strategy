@@ -1,0 +1,6 @@
+官方 check_contender.py：7项全PASS。隔离加载pkg模块20个。
+附加 --git-clean-check：7 PASS、1 FAIL，原因是任务开始前已有未跟踪 .workbuddy/ 和 tools/generate_v5_compare_replay.py，未触碰这些文件。
+308个受保护Python源码集合SHA256前后一致：09cee62a7b51a95dbb97ea669c9cf0821ed36b4a06bb55150b0b9d9ef82ec6d5。
+单元测试8项通过。
+最终400副影子测731/62101=1.177115%达到门槛。
+最终300副轮转自测1200局，异常0；机制方向不佳，未证明更强。

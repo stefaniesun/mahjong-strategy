@@ -1,0 +1,133 @@
+{
+  "base": "v9_flush_push_cal",
+  "cand": "v11_astra",
+  "deals": 400,
+  "overall_diff_rate": 0.004846942883367417,
+  "diff_by_kind": {
+    "swap_three": {
+      "diff": 151,
+      "total": 1600,
+      "rate": 0.094375
+    },
+    "declare_void": {
+      "diff": 0,
+      "total": 1600,
+      "rate": 0.0
+    },
+    "discard": {
+      "diff": 124,
+      "total": 17573,
+      "rate": 0.007056279519717749
+    },
+    "pass": {
+      "diff": 18,
+      "total": 38662,
+      "rate": 0.00046557343127618853
+    },
+    "pong": {
+      "diff": 8,
+      "total": 1181,
+      "rate": 0.006773920406435224
+    },
+    "self_win": {
+      "diff": 0,
+      "total": 474,
+      "rate": 0.0
+    },
+    "win": {
+      "diff": 0,
+      "total": 660,
+      "rate": 0.0
+    },
+    "kong": {
+      "diff": 0,
+      "total": 350,
+      "rate": 0.0
+    },
+    "rob_kong_win": {
+      "diff": 0,
+      "total": 1,
+      "rate": 0.0
+    }
+  },
+  "diff_detail": {
+    "swap_three->swap_three": 151,
+    "discard->discard": 124,
+    "pass->pong": 18,
+    "pong->pass": 8
+  },
+  "examples": [
+    {
+      "seed": 900001,
+      "seat": 3,
+      "base": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.TIAO: 'T'>, rank=2), Tile(suit=<Suit.TIAO: 'T'>, rank=5), Tile(suit=<Suit.TIAO: 'T'>, rank=9)))",
+      "cand": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.TIAO: 'T'>, rank=2), Tile(suit=<Suit.TIAO: 'T'>, rank=6), Tile(suit=<Suit.TIAO: 'T'>, rank=9)))"
+    },
+    {
+      "seed": 900002,
+      "seat": 1,
+      "base": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.WAN: 'W'>, rank=2), Tile(suit=<Suit.WAN: 'W'>, rank=7), Tile(suit=<Suit.WAN: 'W'>, rank=9)))",
+      "cand": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.WAN: 'W'>, rank=1), Tile(suit=<Suit.WAN: 'W'>, rank=7), Tile(suit=<Suit.WAN: 'W'>, rank=9)))"
+    },
+    {
+      "seed": 900004,
+      "seat": 1,
+      "base": "(<ActionKind.PONG: 'pong'>, Tile(suit=<Suit.TIAO: 'T'>, rank=1), None, None)",
+      "cand": "(<ActionKind.PASS: 'pass'>, None, None, None)"
+    },
+    {
+      "seed": 900005,
+      "seat": 1,
+      "base": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.WAN: 'W'>, rank=1), Tile(suit=<Suit.WAN: 'W'>, rank=2), Tile(suit=<Suit.WAN: 'W'>, rank=7)))",
+      "cand": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.WAN: 'W'>, rank=1), Tile(suit=<Suit.WAN: 'W'>, rank=2), Tile(suit=<Suit.WAN: 'W'>, rank=8)))"
+    },
+    {
+      "seed": 900007,
+      "seat": 0,
+      "base": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.TIAO: 'T'>, rank=2), None, None)",
+      "cand": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.TIAO: 'T'>, rank=5), None, None)"
+    },
+    {
+      "seed": 900012,
+      "seat": 2,
+      "base": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.TIAO: 'T'>, rank=2), Tile(suit=<Suit.TIAO: 'T'>, rank=6), Tile(suit=<Suit.TIAO: 'T'>, rank=7)))",
+      "cand": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.TIAO: 'T'>, rank=3), Tile(suit=<Suit.TIAO: 'T'>, rank=6), Tile(suit=<Suit.TIAO: 'T'>, rank=7)))"
+    },
+    {
+      "seed": 900012,
+      "seat": 0,
+      "base": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.TIAO: 'T'>, rank=6), None, None)",
+      "cand": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.WAN: 'W'>, rank=2), None, None)"
+    },
+    {
+      "seed": 900014,
+      "seat": 3,
+      "base": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.TIAO: 'T'>, rank=2), Tile(suit=<Suit.TIAO: 'T'>, rank=4), Tile(suit=<Suit.TIAO: 'T'>, rank=6)))",
+      "cand": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.TIAO: 'T'>, rank=2), Tile(suit=<Suit.TIAO: 'T'>, rank=5), Tile(suit=<Suit.TIAO: 'T'>, rank=6)))"
+    },
+    {
+      "seed": 900015,
+      "seat": 1,
+      "base": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.TIAO: 'T'>, rank=1), Tile(suit=<Suit.TIAO: 'T'>, rank=5), Tile(suit=<Suit.TIAO: 'T'>, rank=8)))",
+      "cand": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.WAN: 'W'>, rank=2), Tile(suit=<Suit.WAN: 'W'>, rank=5), Tile(suit=<Suit.WAN: 'W'>, rank=6)))"
+    },
+    {
+      "seed": 900016,
+      "seat": 1,
+      "base": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.TIAO: 'T'>, rank=1), Tile(suit=<Suit.TIAO: 'T'>, rank=7), Tile(suit=<Suit.TIAO: 'T'>, rank=8)))",
+      "cand": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.BING: 'B'>, rank=4), Tile(suit=<Suit.BING: 'B'>, rank=5), Tile(suit=<Suit.BING: 'B'>, rank=7)))"
+    },
+    {
+      "seed": 900016,
+      "seat": 3,
+      "base": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.WAN: 'W'>, rank=2), None, None)",
+      "cand": "(<ActionKind.DISCARD: 'discard'>, Tile(suit=<Suit.WAN: 'W'>, rank=1), None, None)"
+    },
+    {
+      "seed": 900017,
+      "seat": 0,
+      "base": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.WAN: 'W'>, rank=5), Tile(suit=<Suit.WAN: 'W'>, rank=9), Tile(suit=<Suit.WAN: 'W'>, rank=9)))",
+      "cand": "(<ActionKind.SWAP_THREE: 'swap_three'>, (Tile(suit=<Suit.TIAO: 'T'>, rank=3), Tile(suit=<Suit.TIAO: 'T'>, rank=6), Tile(suit=<Suit.TIAO: 'T'>, rank=7)))"
+    }
+  ]
+}
