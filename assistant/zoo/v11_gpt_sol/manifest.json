@@ -1,0 +1,9 @@
+{
+  "version": "v11_gpt_sol",
+  "git_commit": "d6ed095",
+  "git_subject": "feat(zoo): 冻结 v11_hy 参选版本 —— 送牌率v2口径 + 换三张期望向听优先 + 锁牌口径统一",
+  "created_at": "2026-12-01 15:25:56",
+  "note": "未听牌出牌按墙内进张及流局前命中率修正",
+  "benchmark": {},
+  "source_dir": "contenders\\gpt_sol\\assistant"
+}
