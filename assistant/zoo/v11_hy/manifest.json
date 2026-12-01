@@ -1,0 +1,9 @@
+{
+  "version": "v11_hy",
+  "git_commit": "0200f65",
+  "git_subject": "feat(zoo): 参选版本隔离机制 —— 独立目录冻结 + 七项准入校验",
+  "created_at": "2026-12-01 11:54:28",
+  "note": "启用200局实测送牌率口径；换三张近成本候选按期望向听优先；弃牌/碰牌统一锁牌口径并修补空听与退向听；弃0番结构通道加EV闸门",
+  "benchmark": {},
+  "source_dir": "contenders\\hy\\assistant"
+}
