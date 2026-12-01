@@ -79,6 +79,20 @@ def list_deprecated_versions() -> list[str]:
     return [v for v in list_versions() if is_deprecated(v)]
 
 
+def tier_of(version: str) -> int | str | None:
+    """版本梯队。1 = 一档现役主力, 2 = 二档(可用但已被显著超越), 'reference' = 参照物。
+
+    未标注时返回 None —— 表示"尚未定标", 与"已定标但为二档"是两件事,
+    不要用默认值把两者混在一起。
+    """
+    return get_manifest(version).get("tier")
+
+
+def list_versions_by_tier(tier: int | str) -> list[str]:
+    """按梯队筛选(只看现役, 已作废的不返回)。"""
+    return [v for v in list_active_versions() if tier_of(v) == tier]
+
+
 def load_version(
     version: str,
     *,

@@ -4,6 +4,30 @@
   "git_subject": "feat(zoo): 冻结 v11_hy 参选版本 —— 送牌率v2口径 + 换三张期望向听优先 + 锁牌口径统一",
   "created_at": "2026-12-01 15:25:56",
   "note": "未听牌出牌按墙内进张及流局前命中率修正",
-  "benchmark": {},
+  "benchmark": {
+    "arena_v11_screen_800": {
+      "deals": 800,
+      "games": 3200,
+      "mean_score": -0.257,
+      "ci95": 0.169,
+      "rank": 5,
+      "vs_hy_det": -0.446,
+      "vs_hy_ci": 0.325,
+      "vs_astra_det": -0.42,
+      "vs_v9_det": -0.35,
+      "vs_v7_det": -0.22,
+      "vs_v7_ci": 0.304,
+      "win_rate": 0.644,
+      "blowup_rate": 0.17,
+      "avg_win_score": 2.414,
+      "flush_per_game": 0.123,
+      "verdict": "唯一负分且被 hy/astra/v9 三家显著打穿(0.35~0.45)，差值是 800 副分辨率(±0.15)的 2~3 倍；未进精测直接淘汰"
+    }
+  },
+  "status": "deprecated",
+  "deprecated_at": "2026-12-01",
+  "deprecated_reason": "800 副粗筛 -0.257(±0.169)：胡率 64.4%(v9 71.8)、重赔 17.0%(v9 13.8)、均胡分 2.414(全场最高) —— 属\"搏大牌\"的策略崩坏而非调优偏差，加样本无法救回",
+  "superseded_by": "v9_flush_push_cal",
+  "deprecated_note": "可长期作负对照：若后续评测中它由负转正，说明评测系统异常",
   "source_dir": "contenders\\gpt_sol\\assistant"
 }

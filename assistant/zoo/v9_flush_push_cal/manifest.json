@@ -29,7 +29,25 @@
       "flush_per_game": 0.092,
       "win_rate": 0.706,
       "verdict": "定标: 与 v7 完全不可分(±0.10), 显著强于 v8/v6; 博大改动零净收益"
+    },
+    "arena_v11_10k": {
+      "deals": 10000,
+      "games": 40000,
+      "mean_score": 0.061,
+      "ci95": 0.038,
+      "rank": 2,
+      "vs_v7_det": -0.014,
+      "vs_v7_ci": 0.06,
+      "vs_astra_det": 0.072,
+      "vs_astra_ci": 0.07,
+      "vs_hy_det": 0.192,
+      "vs_hy_ci": 0.07,
+      "flush_per_game": 0.094,
+      "win_rate": 0.713,
+      "blowup_rate": 0.141,
+      "verdict": "与 v7 并列一档(0.014 不显著)；显著高于 astra 0.072、hy 0.192"
     }
   },
+  "tier": 1,
   "base_version": "v8_flush_push"
 }

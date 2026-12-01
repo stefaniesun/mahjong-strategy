@@ -4,6 +4,56 @@
   "git_subject": "feat(zoo): 参选版本隔离机制 —— 独立目录冻结 + 七项准入校验",
   "created_at": "2026-12-01 11:54:28",
   "note": "启用200局实测送牌率口径；换三张近成本候选按期望向听优先；弃牌/碰牌统一锁牌口径并修补空听与退向听；弃0番结构通道加EV闸门",
-  "benchmark": {},
+  "benchmark": {
+    "arena_v11_screen_800": {
+      "deals": 800,
+      "games": 3200,
+      "mean_score": 0.1,
+      "ci95": 0.143,
+      "rank": 1,
+      "vs_v9_det": -0.037,
+      "vs_v9_ci": 0.287,
+      "win_rate": 0.708,
+      "blowup_rate": 0.137,
+      "flush_per_game": 0.094,
+      "verdict": "榜单第 1，但对 v9 的配对差已是 -0.037 且不显著；榜单名次受对手池构成影响"
+    },
+    "arena_v11_precise_3000": {
+      "deals": 3000,
+      "games": 12000,
+      "mean_score": -0.108,
+      "ci95": 0.069,
+      "rank": 4,
+      "vs_v9_det": -0.182,
+      "vs_v9_ci": 0.122,
+      "vs_astra_det": -0.149,
+      "vs_v7_det": -0.135,
+      "win_rate": 0.696,
+      "blowup_rate": 0.146,
+      "verdict": "800 副第 1 名 -> 3000 副唯一显著最差，符号翻转 0.21"
+    },
+    "arena_v11_10k": {
+      "deals": 10000,
+      "games": 40000,
+      "mean_score": -0.128,
+      "ci95": 0.038,
+      "rank": 4,
+      "vs_v7_det": -0.212,
+      "vs_v7_ci": 0.07,
+      "vs_v9_det": -0.192,
+      "vs_v9_ci": 0.07,
+      "vs_astra_det": -0.129,
+      "vs_astra_ci": 0.06,
+      "win_rate": 0.694,
+      "blowup_rate": 0.15,
+      "flush_per_game": 0.104,
+      "verdict": "终测末档，与其它三家全部显著；清一色 10.4%(-2.6pp 胡率/+1.4pp 重赔) 换不到净分"
+    }
+  },
+  "status": "deprecated",
+  "deprecated_at": "2026-12-01",
+  "deprecated_reason": "40000 局终测 -0.128(±0.038)，显著弱于 v7 -0.212(±0.07)、v9 -0.192(±0.07)、astra -0.129(±0.06)；800/3000/10000 三档样本结论一致",
+  "superseded_by": "v9_flush_push_cal",
+  "deprecated_note": "保留为\"追清一色\"行为对照样本；复现历史对照需在锦标赛加 --allow-deprecated",
   "source_dir": "contenders\\hy\\assistant"
 }

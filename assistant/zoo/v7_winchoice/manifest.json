@@ -16,6 +16,24 @@
       "flush_per_game": 0.085,
       "win_rate": 0.711,
       "verdict": "第一梯队(与 v9 不可分); 对 v6 的 +0.218 是全场最大可靠差距"
+    },
+    "arena_v11_10k": {
+      "deals": 10000,
+      "games": 40000,
+      "mean_score": 0.077,
+      "ci95": 0.037,
+      "rank": 1,
+      "vs_v9_det": 0.014,
+      "vs_v9_ci": 0.06,
+      "vs_astra_det": 0.072,
+      "vs_astra_ci": 0.07,
+      "vs_hy_det": 0.212,
+      "vs_hy_ci": 0.07,
+      "flush_per_game": 0.085,
+      "win_rate": 0.72,
+      "blowup_rate": 0.136,
+      "verdict": "与 v9 并列一档(0.014 不显著, 要 19 万副才可分)；显著高于 astra 0.072、hy 0.212"
     }
-  }
+  },
+  "tier": 1
 }

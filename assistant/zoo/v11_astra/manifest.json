@@ -4,6 +4,43 @@
   "git_subject": "feat(zoo): 冻结 v11_gpt_sol 独立策略版本",
   "created_at": "2026-12-01 17:54:44",
   "note": "换牌统一v3目标与条件概率；分离墙内自摸和对手送牌质量；补齐碰牌上下文",
-  "benchmark": {},
+  "benchmark": {
+    "arena_v11_precise_3000": {
+      "deals": 3000,
+      "games": 12000,
+      "mean_score": 0.035,
+      "ci95": 0.069,
+      "rank": 2,
+      "vs_v9_det": -0.017,
+      "vs_v9_ci": 0.121,
+      "vs_v7_det": 0.025,
+      "vs_v7_ci": 0.123,
+      "vs_hy_det": 0.149,
+      "win_rate": 0.7,
+      "blowup_rate": 0.142,
+      "flush_per_game": 0.111,
+      "verdict": "与 v7/v9 不可分辨(3000 副分辨率仅 0.12)"
+    },
+    "arena_v11_10k": {
+      "deals": 10000,
+      "games": 40000,
+      "mean_score": -0.003,
+      "ci95": 0.038,
+      "rank": 3,
+      "vs_v7_det": -0.072,
+      "vs_v7_ci": 0.07,
+      "vs_v9_det": -0.072,
+      "vs_v9_ci": 0.07,
+      "vs_hy_det": 0.129,
+      "vs_hy_ci": 0.06,
+      "win_rate": 0.698,
+      "blowup_rate": 0.146,
+      "flush_per_game": 0.109,
+      "avg_win_score": 2.233,
+      "verdict": "二档：显著低于 v7/v9 各 0.072。清一色 10.9%(第一档 8.5~9.4%) 换来胡率 -2pp、重赔 +1pp"
+    }
+  },
+  "tier": "reference",
+  "tier_note": "不列为一档候选，但与现役并列参赛；清一色率显著更高，适合做\"追大牌\"方向的行为参照物",
   "source_dir": "contenders\\astra\\assistant"
 }
