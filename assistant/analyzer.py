@@ -26,7 +26,7 @@ from assistant.opp_waits import opponent_wait_tables
 from assistant.own_hand import analyze_own_hand
 from assistant.report import Finding, certain, counted, probable
 from assistant.state import AssistantState
-from assistant.tiles import label, seat_name
+from assistant.tiles import label, seat_name, tidx
 from assistant.winner_inference import (
     ENUM_LIMIT,
     STATUS_COMPLETE,
@@ -338,6 +338,14 @@ def _winner_section(state: AssistantState, winners: list[WinnerInference]) -> tu
         how = "自摸" if record.self_draw else ("抢杠胡" if record.robbing_kong else f"点炮(放炮:{seat_name(record.from_seat, state.perspective)})")
         tile_text = label(record.tile) if record.tile else "未知"
         sure = [(t, c) for t, c in enumerate(inference.certain) if c]
+        win_idx = tidx(record.tile) if record.tile else -1
+
+        def _sure_text(t: int, c: int) -> str:
+            lo, hi = inference.win_range if (inference.win_range and t == win_idx) else (c, c)
+            if hi > lo:
+                return f"{label(t)}×{lo}~{hi}"
+            return label(t) + (f"×{c}" if c > 1 else "")
+
         item: dict[str, Any] = {
             "seat": inference.seat,
             "name": who,
@@ -350,6 +358,10 @@ def _winner_section(state: AssistantState, winners: list[WinnerInference]) -> tu
                 {"tile": label(t), "code": f"{(t % 9) + 1}{SUIT_ORDER[t // 9]}", "count": int(c)} for t, c in sure
             ],
         }
+        if inference.cannot:
+            item["impossible_tiles"] = [
+                {"tile": label(t), "code": f"{(t % 9) + 1}{SUIT_ORDER[t // 9]}"} for t in inference.cannot
+            ]
         findings.append(
             certain(
                 "winners",
@@ -358,11 +370,28 @@ def _winner_section(state: AssistantState, winners: list[WinnerInference]) -> tu
             )
         )
         if sure:
+            win_basis = (
+                ["胡牌张的顺子两头都被绝张堵死,只能当将(再要 1 张)或刻子(再要 2 张),所以他暗手里一定还有它"]
+                if any(t == win_idx and inference.win_range for t, _ in sure)
+                else ["所有合法胡牌组合均必然包含这些牌(含断张顺子必含推理)"]
+            )
             findings.append(
                 certain(
                     "winners",
-                    f"{who}手里一定有:{'、'.join(label(t) + (f'×{c}' if c > 1 else '') for t, c in sure)}",
-                    ["所有合法胡牌组合均必然包含这些牌(含断张顺子必含推理)", "全局有效余牌与其他对手持有上限已同步扣除"],
+                    f"{who}手里一定有:{'、'.join(_sure_text(t, c) for t, c in sure)}",
+                    [*win_basis, "全局有效余牌与其他对手持有上限已同步扣除"],
+                )
+            )
+        if inference.cannot:
+            findings.append(
+                certain(
+                    "winners",
+                    f"{who}手里一定没有:{'、'.join(label(t) for t in inference.cannot)}",
+                    [
+                        "完整胡牌型里每张牌只能落在顺子、刻子或将里",
+                        "这几张对外都只剩 1 张:当不成将(要 2 张),更当不成刻子(要 3 张)",
+                        "顺子这两头又都被绝张堵死 —— 所以它们只可能在牌墙,或在未胡的对手手里",
+                    ],
                 )
             )
         if inference.status == STATUS_COMPLETE:
@@ -393,11 +422,14 @@ def _winner_section(state: AssistantState, winners: list[WinnerInference]) -> tu
                     )
                 )
         elif inference.status == STATUS_TOO_MANY:
+            basis = ["余牌再少一些后会自动展开", "期望持有按未现张数在他的非缺门花色里均摊估算"]
+            if sure or inference.cannot:
+                basis.insert(0, "上面那几条 一定有 / 一定没有 是逐张推的,不依赖组合枚举,依然成立")
             findings.append(
                 counted(
                     "winners",
-                    f"{who}可能的组合超过 {ENUM_LIMIT} 种,暂不展开",
-                    ["余牌再少一些后会自动展开", "期望持有按未现张数在他的非缺门花色里均摊估算"],
+                    f"{who}可能的组合超过 {ENUM_LIMIT} 种,只给确定结论不列明细",
+                    basis,
                 )
             )
         elif inference.status == STATUS_NO_CANDIDATE:

@@ -17,7 +17,7 @@ from assistant.winner_inference import (
     enumerate_hidden_hands,
     infer_winners,
 )
-from assistant_fixtures import WinRecord, make_state, pong
+from assistant_fixtures import WinRecord, kong, make_state, pong
 
 
 def _as_set(arr):
@@ -163,3 +163,38 @@ def test_joint_filter_keeps_exactly_the_candidates_with_a_compatible_partner():
 
     assert _as_set(a.candidates) == {tuple(int(v) for v in x) for x in raw_a if has_partner(x, raw_b)}
     assert _as_set(b.candidates) == {tuple(int(v) for v in y) for y in raw_b if has_partner(y, raw_a)}
+
+
+def test_win_tile_with_no_chow_path_forces_pair_or_pong_and_kills_its_neighbour():
+    """实战局面:下家碰了 7万(3 张)+ 我手里 1 张,7万 断张。
+
+    上家点炮胡 9万,9万 对外还剩 2 张。9万 的顺子两头都指望 7万 -> 断死,
+    所以它只能当将(再要 1 张)或刻子(再要 2 张):上家暗手里一定有 9万,区间 1~2。
+    8万 对外只剩 1 张,当不成将也当不成刻子,顺子同样断死 -> 上家一定没有 8万。
+    这两种结论都与组合总数无关(本例组合数超过 ENUM_LIMIT,枚举本身不展开)。
+    """
+    state = make_state(
+        ["1W", "2W", "4W", "5W", "6W", "7W", "8W", "8W", "9W", "3B", "4B", "7B", "8B"],
+        melds={1: [kong("2B"), pong("7W")]},
+        voids={0: "T", 1: "T", 2: "T", 3: "T"},
+        won={3: True},
+        hidden={1: 7},
+        wins=[WinRecord(3, "9W", False, 1)],
+        rivers={
+            0: ["4T", "1T", "5T", "6T", "1T", "7T", "7T", "9T", "1B"],
+            1: ["3T", "4T", "3T", "5T", "5T", "1B", "9W", "1W", "6T", "6T", "8T"],
+            2: ["5T", "6T", "7T", "8T", "3T", "1T", "8T", "9T", "4T", "8W"],
+            3: ["2T", "9T", "4T", "1T"],
+        },
+    )
+    counts = compute_counts(state)
+    assert counts.unseen[tidx("7W")] == 0
+    assert counts.unseen[tidx("8W")] == 1
+    assert counts.unseen[tidx("9W")] == 2
+
+    (inference,) = infer_winners(state, counts)
+    assert inference.status == STATUS_TOO_MANY  # 枚举不展开,结论照样成立
+    assert inference.certain[tidx("9W")] == 1
+    assert inference.win_range == (1, 2)
+    assert tidx("8W") in inference.cannot
+    assert inference.cannot == (tidx("8W"),)

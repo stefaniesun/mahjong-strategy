@@ -49,6 +49,8 @@ class WinnerInference:
     certain: tuple[int, ...] = (0,) * 27  # 所有可能组合里都有的最少张数(确定档)
     expected: tuple[float, ...] = (0.0,) * 27  # 每种牌的期望张数(概率档)
     hold_prob: tuple[float, ...] | None = None  # 至少持有 1 张的概率(概率档);未展开时为 None
+    cannot: tuple[int, ...] = ()  # 完整胡牌型里放不进的牌 —— 他一定没有(确定档,与组合数无关)
+    win_range: tuple[int, int] | None = None  # 胡牌张在他暗手里的张数区间(与组合数无关)
 
     @property
     def complete(self) -> bool:
@@ -225,10 +227,19 @@ def _ways(unseen, hands: np.ndarray) -> np.ndarray:
     return _COMB[u[None, :], hands].prod(axis=1)
 
 
-def _build(seat, tile, hidden_count, cands: np.ndarray, raw_weights: np.ndarray, joint: bool) -> WinnerInference:
+def _build(
+    seat,
+    tile,
+    hidden_count,
+    cands: np.ndarray,
+    raw_weights: np.ndarray,
+    joint: bool,
+    cannot: tuple[int, ...] = (),
+    win_range: tuple[int, int] | None = None,
+) -> WinnerInference:
     keep = raw_weights > 0
     if not keep.any():
-        return WinnerInference(seat, tile, hidden_count, STATUS_NO_CANDIDATE)
+        return WinnerInference(seat, tile, hidden_count, STATUS_NO_CANDIDATE, cannot=cannot, win_range=win_range)
     cands = cands[keep]
     weights = raw_weights[keep] / raw_weights[keep].sum()
     return WinnerInference(
@@ -242,6 +253,8 @@ def _build(seat, tile, hidden_count, cands: np.ndarray, raw_weights: np.ndarray,
         tuple(int(x) for x in cands.min(axis=0)),
         tuple(float(x) for x in weights @ cands),
         tuple(float(x) for x in weights @ (cands >= 1)),
+        cannot,
+        win_range,
     )
 
 
@@ -257,40 +270,87 @@ def _proportional_expected(
     return tuple(float(floor[t]) + free * count / total for t, count in enumerate(allowed))
 
 
-def _deduce_certain_from_win_tile(
+def _chow_partners(base: int, r: int, caps) -> list[tuple[int, int]]:
+    """胡牌张当顺子用时需要的另外两张,只按"外面还剩几张"判可不可得。"""
+    out: list[tuple[int, int]] = []
+    if r >= 2 and caps[base + r - 2] >= 1 and caps[base + r - 1] >= 1:
+        out.append((base + r - 2, base + r - 1))
+    if 1 <= r <= 7 and caps[base + r - 1] >= 1 and caps[base + r + 1] >= 1:
+        out.append((base + r - 1, base + r + 1))
+    if r <= 6 and caps[base + r + 1] >= 1 and caps[base + r + 2] >= 1:
+        out.append((base + r + 1, base + r + 2))
+    return out
+
+
+def _deduce_from_win_tile(
     win_index: int,
     caps: tuple[int, ...],
     void_suit: str | None,
     own_floor: np.ndarray,
-) -> np.ndarray:
-    """确定档(Tier 1)数学推导: 当胡牌张 w 的未现上限 caps[w]==0(即外面 3 张已全部现身/锁死)时，
-    胡牌者暗手里不可能再有另一张 w(不能作将、刻子或七对)，w 只能与暗手牌凑成顺子。
-    因此所有合法顺子搭子的交集，100% 必然在胡牌者暗手里(即使组合总数 > ENUM_LIMIT 也完全成立)。
+) -> tuple[np.ndarray, tuple[int, int] | None]:
+    """确定档(Tier 1)数学推导: 胡牌张必须被消化,这一步与组合总数无关, > ENUM_LIMIT 也成立。
+
+    两种情形:
+    ① 同名牌在外面已经没了(caps[w]==1) -> 他手里不可能再有 w, w 只能凑顺子,
+       那么所有合法顺子搭子的交集 100% 在他暗手里。
+    ② 反过来, w 的顺子被断死(邻牌已绝) -> w 只能当将(再要 1 张)或刻子(再要 2 张),
+       于是他暗手里一定还有 w。区间上界 = min(2, 外面剩几张),因为第 4 张只能杠不能成刻。
+
+    返回 (推导出的"最少持有"数组, 胡牌张的张数区间)。
     """
     out = own_floor.copy()
     win_suit, r = divmod(win_index, 9)
     if void_suit is not None and SUIT_ORDER[win_suit] == void_suit:
-        return out
-    if caps[win_index] > 0:
-        return out
+        return out, None
     base = win_suit * 9
-    # 枚举 w 所在的全部合法顺子所需的另外两张暗牌
-    valid_pairs: list[tuple[int, int]] = []
-    if r >= 2 and caps[base + r - 2] >= 1 and caps[base + r - 1] >= 1:
-        valid_pairs.append((base + r - 2, base + r - 1))
-    if 1 <= r <= 7 and caps[base + r - 1] >= 1 and caps[base + r + 1] >= 1:
-        valid_pairs.append((base + r - 1, base + r + 1))
-    if r <= 6 and caps[base + r + 1] >= 1 and caps[base + r + 2] >= 1:
-        valid_pairs.append((base + r + 1, base + r + 2))
-    if not valid_pairs:
-        return out
-    common = set(valid_pairs[0])
-    for pair in valid_pairs[1:]:
-        common &= set(pair)
-    for t in common:
-        if out[t] < 1:
-            out[t] = 1
-    return out
+    extra = int(caps[win_index])  # 除亮出的那张之外,外面还能进他暗手的同名牌
+    partners = _chow_partners(base, r, caps)
+    if partners:
+        if extra < 1:
+            common = set(partners[0])
+            for pair in partners[1:]:
+                common &= set(pair)
+            for t in common:
+                if out[t] < 1:
+                    out[t] = 1
+        return out, None
+    # 顺子断死:只能当将或刻子,暗手里的同名牌至少 1 张
+    if extra >= 1:
+        if out[win_index] < 1:
+            out[win_index] = 1
+        return out, (1, min(2, extra))
+    return out, None
+
+
+def _impossible_in_complete_hand(
+    caps: tuple[int, ...],
+    void_suit: str | None,
+    own_floor: np.ndarray,
+    win_index: int | None = None,
+) -> tuple[int, ...]:
+    """他一定没有的牌:完整胡牌型里每张牌只能落在顺子、刻子、将里。
+
+    一张牌对外只剩 ≤1 张 -> 当不成将(要 2 张)、更当不成刻子;顺子搭子又被邻牌绝张断死
+    -> 任何合法牌型都放不进它,所以它只可能在牌墙或未胡的对手手里。同样不依赖组合数。
+
+    胡牌张要额外算 1 张:他手上已经亮出那一张了,外面再剩 1 张就能成将。
+    """
+    out: list[int] = []
+    for s in range(3):
+        if void_suit is not None and SUIT_ORDER[s] == void_suit:
+            continue
+        base = s * 9
+        for r in range(9):
+            t = base + r
+            cap = int(caps[t]) + (1 if win_index is not None and t == win_index else 0)
+            if cap <= 0 or own_floor[t] > 0:
+                continue  # 已绝张由"已绝"另报;换牌确定的牌他确实有
+            if cap >= 2:
+                continue  # 还能当将
+            if _chow_partners(base, r, caps):
+                continue  # 还能凑顺子
+            out.append(t)
+    return tuple(out)
 
 
 def infer_winners(
@@ -314,19 +374,22 @@ def infer_winners(
         view = state.players[record.seat]
         own_floor = floor_of.get(record.seat, zero)
         if record.tile is None:
-            pending.append((record, view, STATUS_UNKNOWN_TILE, _EMPTY, own_floor, own_floor))
+            pending.append((record, view, STATUS_UNKNOWN_TILE, _EMPTY, own_floor, own_floor, None, ()))
             continue
         caps = tuple(int(x) for x in np.maximum(unseen - (total_floor - own_floor), 0))
         win_idx = tidx(record.tile)
-        deduced_floor = _deduce_certain_from_win_tile(win_idx, caps, view.void_suit, own_floor)
+        deduced_floor, win_range = _deduce_from_win_tile(win_idx, caps, view.void_suit, own_floor)
+        cannot = _impossible_in_complete_hand(caps, view.void_suit, own_floor, win_idx)
         floor_arg = tuple(int(x) for x in deduced_floor) if deduced_floor.any() else None
         status, cands = enumerate_hidden_hands(win_idx, len(view.melds), view.void_suit, caps, enum_limit, floor_arg)
-        pending.append((record, view, status, cands, own_floor, deduced_floor))
+        pending.append((record, view, status, cands, own_floor, deduced_floor, win_range, cannot))
 
     complete = [item for item in pending if item[2] == STATUS_COMPLETE]
     joint_weights: dict[int, np.ndarray] = {}
     if len(complete) == 2 and len(complete[0][3]) * len(complete[1][3]) <= joint_limit:
-        (rec_a, _, _, a_hands, a_floor, _), (rec_b, _, _, b_hands, b_floor, _) = sorted(complete, key=lambda item: len(item[3]))
+        (rec_a, _, _, a_hands, a_floor, _, _, _), (rec_b, _, _, b_hands, b_floor, _, _, _) = sorted(
+            complete, key=lambda item: len(item[3])
+        )
         # 只有"一定有"之外的部分是随机来的;仅保留至少一方可能用到的列以减少2-3倍内存带宽
         a_arr = a_hands - a_floor
         b_arr = b_hands - b_floor
@@ -349,11 +412,13 @@ def infer_winners(
         joint_weights[rec_b.seat] = wb
 
     results: list[WinnerInference] = []
-    for record, view, status, cands, own_floor, deduced_floor in pending:
+    for record, view, status, cands, own_floor, deduced_floor, win_range, cannot in pending:
         if status == STATUS_COMPLETE:
             joint = record.seat in joint_weights
             weights = joint_weights[record.seat] if joint else _ways(pool, cands - own_floor)
-            results.append(_build(record.seat, record.tile, view.hidden_count, cands, weights, joint))
+            results.append(
+                _build(record.seat, record.tile, view.hidden_count, cands, weights, joint, cannot, win_range)
+            )
         else:
             extra_deduced = np.maximum(deduced_floor - own_floor, 0)
             pool_adj = np.maximum(pool - extra_deduced, 0)
@@ -365,6 +430,8 @@ def infer_winners(
                     status,
                     certain=tuple(int(x) for x in deduced_floor),
                     expected=_proportional_expected(view.hidden_count, view.void_suit, pool_adj, deduced_floor),
+                    cannot=cannot,
+                    win_range=win_range,
                 )
             )
     return results
