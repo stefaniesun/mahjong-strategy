@@ -1,0 +1,9 @@
+{
+  "version": "v11_wb",
+  "git_commit": "f0ca163",
+  "git_subject": "docs(task): 参赛方自测预算压到 500 副，1 万副精测改为主办方专属",
+  "created_at": "2026-12-02 21:52:36",
+  "note": "宽度重定价(进张线性项) + 碰牌补自摸权稀释成本与进张腰斩护栏 + 听牌不再享防守豁免 + 清一色留牌红利温和下调",
+  "benchmark": {},
+  "source_dir": "contenders\\wb\\assistant"
+}
