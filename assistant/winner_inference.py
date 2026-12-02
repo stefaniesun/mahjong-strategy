@@ -259,10 +259,19 @@ def _build(
 
 
 def _proportional_expected(
-    hidden_count: int, void_suit: str | None, pool: np.ndarray, floor: np.ndarray
+    hidden_count: int,
+    void_suit: str | None,
+    pool: np.ndarray,
+    floor: np.ndarray,
+    cannot: tuple[int, ...] = (),
 ) -> tuple[float, ...]:
-    """组合未展开时的退路:一定有的牌照算,其余按随机部分的张数均摊(只在非缺门花色里摊)。"""
+    """组合未展开时的退路:一定有的牌照算,其余按随机部分的张数均摊(只在非缺门花色里摊)。
+
+    cannot 里的牌已经证明他手里放不进,不能再参与均摊 —— 否则余牌表会给他留一份不该有的期望。
+    """
     allowed = [0 if void_suit is not None and SUIT_ORDER[t // 9] == void_suit else float(pool[t]) for t in range(27)]
+    for t in cannot:
+        allowed[t] = 0.0
     total = sum(allowed)
     free = max(0, hidden_count - int(floor.sum()))
     if total <= 0:
@@ -429,7 +438,9 @@ def infer_winners(
                     view.hidden_count,
                     status,
                     certain=tuple(int(x) for x in deduced_floor),
-                    expected=_proportional_expected(view.hidden_count, view.void_suit, pool_adj, deduced_floor),
+                    expected=_proportional_expected(
+                        view.hidden_count, view.void_suit, pool_adj, deduced_floor, cannot
+                    ),
                     cannot=cannot,
                     win_range=win_range,
                 )

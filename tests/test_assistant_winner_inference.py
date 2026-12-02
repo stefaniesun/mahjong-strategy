@@ -198,3 +198,6 @@ def test_win_tile_with_no_chow_path_forces_pair_or_pong_and_kills_its_neighbour(
     assert inference.win_range == (1, 2)
     assert tidx("8W") in inference.cannot
     assert inference.cannot == (tidx("8W"),)
+    # 已经证明他放不进 8万,余牌表就不能再给他留一份期望
+    assert inference.expected[tidx("8W")] == 0.0
+    assert inference.expected[tidx("9W")] >= 1.0
