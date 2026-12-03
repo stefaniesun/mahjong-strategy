@@ -318,8 +318,15 @@ def estimate_dealin_prob(
             wait_p *= 1.30
             tags.append(f"对方疑似清一色门({suit_label(t_suit)})")
         elif opp_read.flush_suit is not None and opp_read.flush_suit != t_suit:
-            wait_p *= 0.62
-            tags.append("对方主弃花色")
+            # 已判明做清一色的对手, 非目标花色上的听口在物理上不存在(他的暗牌全是那一门),
+            # 0.62 这种"少弃此门"级折扣远不够: 实战 上家 2 副条碰 + 弃筒 5 张 + 弃条 0 张,
+            # 7筒 仍被算成 6.6% 危险, 靠这一笔把 18 张进张的打7筒 压成全场最差。
+            if opp_read.flush_level == "strong":
+                wait_p *= 0.15
+                tags.append("对方清一色非目标门(几乎不听)")
+            else:
+                wait_p *= 0.45
+                tags.append("对方疑似清一色非目标门")
         elif d_other - d_this >= 2:
             wait_p *= 1.28
             tags.append("对方少弃此门")
