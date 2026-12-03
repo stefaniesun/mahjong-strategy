@@ -205,6 +205,50 @@ def _void_index_of(state: AssistantState) -> int | None:
     return SUITS.index(Suit(code)) if code else None
 
 
+def _pong_risk_budget(
+    state: AssistantState,
+    fan_no: int | None,
+    fan_yes: int | None,
+    live_no: int,
+    live_yes: int,
+    disc_idx: int,
+) -> tuple[float, str]:
+    """碰牌可接受的弃牌点炮风险上限(比分, 非概率门槛)。
+
+    pong_ev 已经把点炮损失算进去了, 再多卡一道固定阈值等于二次惩罚:
+    实战里 10% 风险刚好压线, 一手「2 番金钩钓 + 进张 2→3」就被判成"假提速"。
+    这里改成按「这手牌值多少」动态放开:
+
+    - 基础 10%
+    - 番数每 +1 给 +5pp, 最多 +10pp (做大牌本来靠番数撑, 不该用小平胡的风险标准)
+    - 进张 +2 以上再给 +3pp
+    - 早盘(wall>=40) +3pp; 残局(wall<=18) 整体 ×0.6 (先保叫)
+    - 定缺优势: 缺该门的活跃对手每家 +2pp —— 他们既不会点炮, 摸到该门也只能打出来送听
+    """
+    fan_gain = max(0, int(fan_yes or 0) - int(fan_no or 0))
+    budget = 0.10 + min(0.10, 0.05 * fan_gain)
+    if live_yes >= live_no + 2:
+        budget += 0.03
+    if state.wall_count >= 40:
+        budget += 0.03
+        stage = "早盘"
+    elif state.wall_count <= ENDGAME_WALL:
+        budget *= 0.6
+        stage = "残局"
+    else:
+        stage = "中盘"
+
+    void_n = 0
+    if 0 <= disc_idx < 27:
+        disc_suit = SUITS[disc_idx // 9].value
+        void_n = sum(1 for p in state.active_opponents() if p.void_suit == disc_suit)
+        budget += 0.02 * void_n
+
+    budget = min(budget, 0.20)
+    note = f"{stage}{state.wall_count}张·番+{fan_gain}·进张{live_no}→{live_yes}·缺门对手{void_n}家"
+    return budget, note
+
+
 def advise_pong(
     state: AssistantState,
     hand: Hand,
@@ -402,13 +446,25 @@ def advise_pong(
                 f"原听口 {live_no} 张里有 {live_no - wall_no:.1f} 张压在别人手上, "
                 f"换听后墙里真能摸到的多了 {wall_yes - wall_no:.1f} 张"
             )
-        elif delta_ev >= 0.12 and disc_risk < 0.10:
-            verdict = "可碰"
-            summary = f"碰{label(tile.index)}牌质/番数占优({live_no}→{live_yes}张, 净EV {delta_ev:+.2f})"
         else:
-            verdict = "建议不碰"
-            summary = f"假提速:碰{label(tile.index)}不降向听({sh_no}→{sh_yes}), 净EV {delta_ev:+.2f} 不足以补偿缩手风险"
-            reasons.append("白白亮出副露缩小手牌腾挪与避炮空间")
+            budget, budget_note = _pong_risk_budget(state, fan_no, fan_yes, live_no, live_yes, disc_idx)
+            if delta_ev >= 0.12 and disc_risk < budget:
+                verdict = "可碰"
+                summary = (
+                    f"碰{label(tile.index)}牌质/番数占优({live_no}→{live_yes}张, 净EV {delta_ev:+.2f}, "
+                    f"弃牌风险 {disc_risk:.0%} ≤ 预算 {budget:.0%})"
+                )
+                if (fan_yes or 0) > (fan_no or 0):
+                    reasons.append(
+                        f"番数 {fan_no or 0}→{fan_yes} 提升, 风险预算随番数放开到 {budget:.0%}({budget_note})"
+                    )
+                else:
+                    reasons.append(f"风险预算 {budget:.0%}({budget_note}), EV 已扣点炮损失, 不再卡固定 10%")
+            else:
+                verdict = "建议不碰"
+                summary = f"假提速:碰{label(tile.index)}不降向听({sh_no}→{sh_yes}), 净EV {delta_ev:+.2f} 不足以补偿缩手风险"
+                reasons.append(f"弃牌风险 {disc_risk:.0%} 超预算 {budget:.0%}({budget_note})")
+                reasons.append("白白亮出副露缩小手牌腾挪与避炮空间")
 
     return {
         "tile": label(tile.index),
