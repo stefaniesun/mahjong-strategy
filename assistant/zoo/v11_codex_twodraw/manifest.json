@@ -1,0 +1,9 @@
+{
+  "version": "v11_codex_twodraw",
+  "git_commit": "cbb7326",
+  "git_subject": "feat(zoo): 冻结 v11_wb 参选版本 —— 宽度重定价 + 碰牌自摸权定价 + 听牌撤回防守豁免",
+  "created_at": "2026-12-03 00:31:30",
+  "note": "同向听比较连续两摸的进张路径，已听时对墙内自摸与对手送胡分别计价",
+  "benchmark": {},
+  "source_dir": "contenders\\codex_twodraw\\assistant"
+}
