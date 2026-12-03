@@ -1748,6 +1748,56 @@
       border: 1px solid rgba(147, 197, 253, .45);
     }
 
+    /* ---------- 可拖动浮层容器(墙内必在 / 花色推理) ---------- */
+    .dockwrap {
+      position: fixed;
+      left: 0;
+      top: 0;
+      z-index: 24;
+    }
+
+    .dockwrap[hidden] {
+      display: none;
+    }
+
+    .dockwrap.dragging {
+      z-index: 27;
+    }
+
+    .dockwrap.dragging > *,
+    .dockwrap > .suit-hud .sh-top {
+      cursor: grabbing;
+    }
+
+    .dockwrap > .suit-hud,
+    .dockwrap > .wall-cert {
+      position: static;
+      right: auto;
+      top: auto;
+      margin: 0;
+      cursor: grab;
+      touch-action: none;
+      user-select: none;
+    }
+
+    .dockwrap > .suit-hud {
+      width: 266px;
+    }
+
+    .dockwrap > .suit-hud.collapsed {
+      width: auto;
+    }
+
+    .dockwrap > .suit-hud .sh-top {
+      cursor: grab;
+    }
+
+    .dockwrap > .suit-hud .sh-tab,
+    .dockwrap > .suit-hud .sh-toggle,
+    .dockwrap > .suit-hud .sh-pill {
+      cursor: pointer;
+    }
+
     /* ---------- 主桌残局/花色推理浮卡 ---------- */
     .suit-hud {
       position: absolute;
@@ -2890,6 +2940,8 @@
     </div>
   </div>
   <div id="owDock" class="owdock" hidden></div>
+  <div id="wallCertDock" class="dockwrap" hidden></div>
+  <div id="suitHudDock" class="dockwrap" hidden></div>
   <div id="layer"></div>
 
   <script>
@@ -3171,6 +3223,120 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
       window.addEventListener('resize', placeOwDock);
     })();
 
+    // ---------- 主桌浮层: 墙内必在 / 花色推理 —— 可拖动, 位置自动记住 ----------
+    // 两者原本画在 #felt 里, 每次重绘都会被重建、位置被打回原位。
+    // 改成常驻 body 的容器(只换内容), 拖动坐标存 localStorage, 重绘不再复位。
+    const DOCK_KEY = 'mj.floatdock.v1';
+    let dockPos = (() => {
+      try { return JSON.parse(localStorage.getItem(DOCK_KEY) || 'null') || {}; } catch (e) { return {}; }
+    })();
+
+    function dockSave() {
+      try { localStorage.setItem(DOCK_KEY, JSON.stringify(dockPos)); } catch (e) { }
+    }
+
+    function dockClamp(el, x, y) {
+      const w = el.offsetWidth || 160, h = el.offsetHeight || 40;
+      return {
+        x: Math.min(Math.max(4, x), Math.max(4, innerWidth - w - 4)),
+        y: Math.min(Math.max(4, y), Math.max(4, innerHeight - h - 4)),
+      };
+    }
+
+    function placeDock(el, key, def) {
+      if (!el || el.hidden) return;
+      const p = dockPos[key] || {};
+      const base = (Number.isFinite(p.x) && Number.isFinite(p.y)) ? p : def();
+      const c = dockClamp(el, base.x, base.y);
+      el.style.left = c.x + 'px';
+      el.style.top = c.y + 'px';
+    }
+
+    function bindDockDrag(el, key, def, handleSel) {
+      if (!el || el.dataset.dragBound) return;
+      el.dataset.dragBound = '1';
+      let drag = null;
+      el.addEventListener('pointerdown', ev => {
+        if (ev.target.closest('button, .sh-tab, .sh-pill')) return;
+        if (handleSel && !ev.target.closest(handleSel)) return;
+        if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+        const r = el.getBoundingClientRect();
+        drag = { dx: ev.clientX - r.left, dy: ev.clientY - r.top, sx: ev.clientX, sy: ev.clientY, active: false };
+        try { el.setPointerCapture(ev.pointerId); } catch (e) { }
+      });
+      window.addEventListener('pointermove', ev => {
+        if (!drag) return;
+        if (!drag.active) {
+          if (Math.abs(ev.clientX - drag.sx) + Math.abs(ev.clientY - drag.sy) < 4) return;
+          drag.active = true;               // 超过 4px 才算拖动, 免得误伤点击
+          el.classList.add('dragging');
+        }
+        const c = dockClamp(el, ev.clientX - drag.dx, ev.clientY - drag.dy);
+        el.style.left = c.x + 'px';
+        el.style.top = c.y + 'px';
+        dockPos[key] = c;
+      });
+      window.addEventListener('pointerup', () => {
+        if (!drag) return;
+        if (drag.active) dockSave();
+        drag = null;
+        el.classList.remove('dragging');
+      });
+      el.addEventListener('dblclick', ev => {
+        if (ev.target.closest('button, .sh-tab, .sh-pill')) return;
+        if (handleSel && !ev.target.closest(handleSel)) return;
+        delete dockPos[key];
+        dockSave();
+        placeDock(el, key, def);
+      });
+    }
+
+    function wallCertDefaultPos() {
+      const el = document.getElementById('wallCertDock');
+      const w = el?.offsetWidth || 220, h = el?.offsetHeight || 30;
+      const c = document.querySelector('#felt .compass');
+      if (!c) return { x: (innerWidth - w) / 2, y: 170 };
+      const r = c.getBoundingClientRect();
+      return { x: r.left + r.width / 2 - w / 2, y: r.top - h - 10 };
+    }
+
+    function suitHudDefaultPos() {
+      const el = document.getElementById('suitHudDock');
+      const w = el?.offsetWidth || 266;
+      const f = document.getElementById('felt');
+      const r = f ? f.getBoundingClientRect() : { right: innerWidth, top: 60 };
+      return { x: r.right - 118 - w, y: r.top + 196 };
+    }
+
+    function renderWallCertDock() {
+      const el = document.getElementById('wallCertDock');
+      if (!el) return;
+      const html = wallCertHtml();
+      if (!html) { el.hidden = true; el.innerHTML = ''; return; }
+      el.hidden = false;
+      el.innerHTML = html;
+      placeDock(el, 'wallcert', wallCertDefaultPos);
+    }
+
+    function renderSuitHudDock() {
+      const el = document.getElementById('suitHudDock');
+      if (!el) return;
+      const html = suitHudHtml();
+      if (!html) { el.hidden = true; el.innerHTML = ''; return; }
+      el.hidden = false;
+      el.innerHTML = html;
+      placeDock(el, 'suit', suitHudDefaultPos);
+    }
+
+    (function bindFloatDocks() {
+      bindDockDrag(document.getElementById('wallCertDock'), 'wallcert', wallCertDefaultPos, null);
+      bindDockDrag(document.getElementById('suitHudDock'), 'suit', suitHudDefaultPos, '.sh-top');
+      window.addEventListener('resize', () => {
+        placeDock(document.getElementById('wallCertDock'), 'wallcert', wallCertDefaultPos);
+        placeDock(document.getElementById('suitHudDock'), 'suit', suitHudDefaultPos);
+      });
+    })();
+
     function renderTable() {
       const v = view;
       const s = v.seats;
@@ -3196,7 +3362,6 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
     <div class="river r-top">${riverHtml(top, 'top')}</div>
     <div class="river r-left">${riverHtml(left, 'left')}</div>
     <div class="compass">${dirs}<div class="mid"><div class="wall">${v.wall}</div><div class="lbl">余牌 · ${phaseText}</div></div></div>
-    ${wallCertHtml()}
     <div class="river r-right">${riverHtml(right, 'right')}</div>
     <div class="river r-bot">${riverHtml(me, 'bottom')}</div>
   </div>
@@ -3204,10 +3369,11 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
     <div class="myrow"><div class="hand" id="hand">${myHandHtml()}</div>${me.won && me.win && me.win.tile ? `<div class="win-mine">${tileHtml(me.win.tile, 'hand won-tile')}</div>` : ''}<div class="melds">${meldsHtml(me, 'bottom')}</div></div>
   </div>
   <div class="ticker" id="ticker">${v.events.slice(-6).map(e => `<div>${esc(e.text)}</div>`).join('')}</div>
-  <div id="suitHudWrap">${suitHudHtml()}</div>
   <div id="tenpaiDockWrap">${tenpaiDockHtml()}</div>
   ${actionsHtml()}`;
       document.getElementById('felt').innerHTML = html;
+      renderWallCertDock();
+      renderSuitHudDock();
       bindHand();
       renderOwDock();
     }
@@ -3216,13 +3382,11 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
     let suitHudSelected = null;
     function setSuitHudTab(s) {
       suitHudSelected = s;
-      const w = document.getElementById('suitHudWrap');
-      if (w) w.innerHTML = suitHudHtml();
+      renderSuitHudDock();
     }
     function toggleSuitHud() {
       suitHudCollapsed = !suitHudCollapsed;
-      const w = document.getElementById('suitHudWrap');
-      if (w) w.innerHTML = suitHudHtml();
+      renderSuitHudDock();
     }
 
     function activeWaitCodes() {
