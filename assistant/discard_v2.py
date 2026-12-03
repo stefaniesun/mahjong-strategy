@@ -63,6 +63,11 @@ class DiscardV2Config:
     # 两边都补上 p x 分 + (1-p) x 对手胡走代价, 判据才变成"谁先胡"的比较。
     flush_push_opp_win_cost: float = 2.0   # 这手被别人胡走时自己的期望损失(分)
     flush_push_min_p_tenpai: float = 0.50  # 做成清一色听牌的概率地板(复盘: <0.5 的档位全是负收益)
+    # ---- 实战复盘: 清一色红利必须看局势(同抢家数 + 该门存量) ----
+    # 原来只看"我手里几张主花色"和墙剩多少, 不看这门有几家在抢、牌面已经现了多少。
+    # 结果 13 张主花色 + 4 家同抢 + 该门已现一半, 仍按满池给满额红利。
+    # 1.0 = 全额折价; 0.0 = 关闭(回退旧行为, 供 A/B 对照)。
+    w_flush_situation: float = 1.0
 
 
 DEFAULT_DISCARD_V2_CONFIG = DiscardV2Config()
@@ -152,6 +157,72 @@ def _seven_pairs_shanten_after(counts: list[int], void_idx: int | None) -> int:
     return 6 - sp_pairs + max(0, 7 - sp_slots)
 
 
+_SUIT_CN = ("万", "条", "筒")
+
+
+def _flush_situation(
+    state: AssistantState,
+    dom_suit: int,
+    my_dom: int,
+    unseen: Sequence[int] | None,
+    reads: dict[int, "OpponentRead"] | None,
+    config: DiscardV2Config,
+) -> tuple[float, str]:
+    """清一色的局势折价: **这门有几家在抢** x **这门还剩多少张可摸**。
+
+    为什么要它
+    ----------
+    `_flush_potential_bonus` 原来只看"我手里有几张主花色"和牌墙剩多少,
+    `p_flush_tenpai` 的标定池是"4x9 张除我手上全在池里"——等于假设这门一张没现、
+    也没人跟我抢。实战里 4 家都不缺这门、牌面已经打出十几张时, 这个假设差得很远。
+
+    两个因子
+    --------
+    竞争: 定缺下每家用两门。同缺这门的对手会持续打该色(喂我), 不算竞争;
+          在打别的清一色的对手, 这门同样被他当废张打掉, 也不算竞争。
+          真正跟我抢的只有"既没缺这门、也没在做别的清一色"的家数。
+    存量: 该门剩余未现张数 / (36 - 我手上该门张数)。标定池就是这个分母,
+          比值 = 真实可摸比例。牌面已现越多, 比值越低。
+
+    返回 (折价系数, 说明文字)。系数为 1.0 表示不打折。
+    """
+    if config.w_flush_situation <= 0.0:
+        return 1.0, ""
+    code = SUITS[dom_suit].value
+    reads = reads or {}
+    comp = 0
+    for p in state.active_opponents():
+        rd = reads.get(p.seat)
+        if p.void_suit == code:  # 缺这门 -> 只会打出来喂我
+            continue
+        if rd is not None and rd.flush_level == "strong" and rd.flush_suit and rd.flush_suit != code:
+            continue  # 在打别的清一色 -> 这门也是他的废张
+        comp += 1
+    f_comp = (1.10, 0.95, 0.78, 0.62)[min(3, comp)]
+
+    f_live = 1.0
+    note = ""
+    if unseen is not None:
+        cap = max(1, 36 - my_dom)  # 标定池口径: 该门 36 张除我手上全在池里
+        live = sum(int(unseen[dom_suit * 9 + r]) for r in range(9))
+        ratio = min(1.0, max(0.0, live / cap))
+        f_live = min(1.0, max(0.40, ratio))
+        note = f"{_SUIT_CN[dom_suit]}门剩{live}/{cap}张"
+
+    raw = min(1.0, f_comp * f_live)
+    # 差几张才成型决定折价强度: 只差 1 张就听牌的, 该门再缺也还得摸那一张, 折价很轻;
+    # 差 3~4 张的要连续摸进好几张, 牌面已现多少就是决定性的。
+    need = max(0, 14 - my_dom)
+    k = min(1.0, max(0.0, (need - 1) / 3.0))
+    factor = 1.0 - config.w_flush_situation * k * (1.0 - raw)
+    factor = max(0.30, factor)
+    if factor >= 0.995:
+        return 1.0, ""
+    txt = f"清一色局势×{factor:.2f}(同抢{comp}家"
+    txt += f"·{note})" if note else ")"
+    return factor, txt
+
+
 def _flush_potential_bonus(
     counts13: list[int],
     melds: Sequence[Meld],
@@ -159,8 +230,13 @@ def _flush_potential_bonus(
     sh: int,
     state: AssistantState,
     config: DiscardV2Config,
+    situation: float = 1.0,
 ) -> float:
-    """评估 10+ 张主花色手牌的清一色/清对对大番潜力(兼顾张数、同花色可碰对子、对手缺该门与剩余牌墙)。"""
+    """评估 10+ 张主花色手牌的清一色/清对对大番潜力(兼顾张数、同花色可碰对子、对手缺该门与剩余牌墙)。
+
+    `situation` 是 `_flush_situation` 给出的局势折价(同抢家数 x 该门存量),
+    由调用方算好传入: 一处算, 三处(线性红利/窄口让路/博大判别)用同一把尺子。
+    """
     if sh > 2:
         return 0.0
     suit_totals = [sum(counts13[s * 9 : (s + 1) * 9]) for s in range(3)]
@@ -191,7 +267,7 @@ def _flush_potential_bonus(
             + 0.16 * min(2, opp_void_dom)
             + (0.12 if len(melds) >= 1 else 0.0)
         )
-    return bonus
+    return bonus * situation
 
 
 def _fast_tenpai_fan_mult(
@@ -462,6 +538,7 @@ def _flush_push_override(
     base_score: int,
     dom_suit: int,
     suit_totals: list[int],
+    situation: float = 1.0,
 ) -> dict | None:
     """方案 A: 用线性期望得分比较"现在听小胡"与"退一步做清一色"。
 
@@ -494,7 +571,7 @@ def _flush_push_override(
     n_dom = suit_totals[dom_suit]
     if n_dom < config.flush_push_min_dom:
         return None
-    p_tenpai = p_flush_tenpai(n_dom, 1, draws)
+    p_tenpai = p_flush_tenpai(n_dom, 1, draws) * situation
     if p_tenpai <= 0.0:
         return None
 
@@ -549,7 +626,9 @@ def _flush_push_override(
     bump = min(0.80, max(0.0, math.log1p(e_big) - math.log1p(e_small)))
     pick["ev_push"] = True
     pick["ev_push_note"] = (
-        f"为清一色退1向听: 主花色{n_dom}张·剩{draws}巡 -> 听牌率{p_tenpai:.0%} x "
+        f"为清一色退1向听: 主花色{n_dom}张·剩{draws}巡"
+        + (f"·局势×{situation:.2f}" if situation < 0.95 else "")
+        + f" -> 听牌率{p_tenpai:.0%} x "
         f"胡出{config.p_win_after_flush_tenpai:.0%} x {config.flush_push_score}分 = {e_big:.2f} 分, "
         f"小胡 {p_small:.0%} x {score_small:.0f}分 = {e_small:.2f} 分 (×{ratio:.1f})"
     )
@@ -632,6 +711,12 @@ def score_discard_candidates_v2(
         suit_totals[SUITS.index(m.tiles[0].suit)] += 3
     dom_suit = max(range(3), key=lambda s: suit_totals[s])
     has_flush_pot = (suit_totals[dom_suit] >= 10) and (dom_suit != void_idx)
+    # 清一色的局势折价(同抢家数 x 该门存量): 一处算, 下面三处共用
+    flush_sit, flush_sit_note = (
+        _flush_situation(state, dom_suit, suit_totals[dom_suit], counts.unseen, reads, config)
+        if has_flush_pot
+        else (1.0, "")
+    )
 
     # 预计算原始 7 对向听
     init_7p = _seven_pairs_shanten_after(list(hand.counts), void_idx) if len(hand.melds) == 0 else 99
@@ -737,7 +822,9 @@ def score_discard_candidates_v2(
             shape_term = 0.0
         elif sh >= 1:
             if has_flush_pot and (idx // 9) != dom_suit and sh <= 2:
-                fan_pot += _flush_potential_bonus(base_counts, hand.melds, void_idx, sh, state, config)
+                fan_pot += _flush_potential_bonus(
+                    base_counts, hand.melds, void_idx, sh, state, config, situation=flush_sit
+                )
                 # 当唯一听牌选择只是 0 番窄口(<=3张)而本手已有 12+ 张主花色 1 向听冲纯清一色时, 不应被 1 分小平胡锁死
                 if (
                     best_sh == 0
@@ -748,6 +835,8 @@ def score_discard_candidates_v2(
                     and state.wall_count >= 22
                 ):
                     wall_sc_fl = min(1.0, max(0.0, (state.wall_count - 16) / 24.0))
+                    # 这一支不吃局势折价: 它是"0番2张窄口 vs 12张纯一色"的专项判别,
+                    # 系数由 250 副模拟标定过(+3.98 vs +3.47), 用先验去覆盖标定不合适。
                     fan_pot += 0.90 * wall_sc_fl
             if init_7p <= 1 and len(hand.melds) == 0:
                 after_7p = _seven_pairs_shanten_after(base_counts, void_idx)
@@ -817,6 +906,8 @@ def score_discard_candidates_v2(
             reasons.append("好型听口")
         if fan_pot >= 0.3:
             reasons.append("保留大番路线")
+            if flush_sit < 0.95 and flush_sit_note:
+                reasons.append(flush_sit_note)
         if d_row and d_row.get("safe_all"):
             reasons.append("100%安全")
         elif exp_dealin_loss >= 0.25:
@@ -834,7 +925,7 @@ def score_discard_candidates_v2(
         scored.append(item)
 
     scored.sort(key=lambda item: (-item["ev_score"], item["shanten_after"], -item["live"], item["index"]))
-    _flush_push_override(scored, state, hand, config, base_score, dom_suit, suit_totals)
+    _flush_push_override(scored, state, hand, config, base_score, dom_suit, suit_totals, flush_sit)
     return scored
 
 
@@ -919,7 +1010,10 @@ def evaluate_hand_ev_state(
     for m in hand.melds:
         suit_totals[SUITS.index(m.tiles[0].suit)] += 3
     dom_suit = max(range(3), key=lambda s: suit_totals[s])
-    fan_pot = _flush_potential_bonus(base_counts, hand.melds, void_idx, sh, state, config)
+    flush_sit, _ = _flush_situation(state, dom_suit, suit_totals[dom_suit], counts.unseen, reads, config)
+    fan_pot = _flush_potential_bonus(
+        base_counts, hand.melds, void_idx, sh, state, config, situation=flush_sit
+    )
     sp_sh = _seven_pairs_shanten_after(base_counts, void_idx) if fixed_melds == 0 else 99
     if fixed_melds == 0 and sp_sh <= 1:
         has_7p_root = any(cnt == 4 for i, cnt in enumerate(base_counts) if void_idx is None or i // 9 != void_idx)

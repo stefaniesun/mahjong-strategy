@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 
 import pytest
 
@@ -235,3 +236,37 @@ def test_discard_v2_breaks_weak_0fan_2out_tenpai_for_12_tile_pure_flush():
     assert rep.own_info["discard_v2_pick"] == "1万"
     ev_opts = {c["tile"]: c for c in rep.own_info["discard_v2_options"]}
     assert ev_opts["1万"]["ev_score"] > ev_opts["2条"]["ev_score"]
+
+
+def test_flush_situation_discounts_contested_and_depleted_suit():
+    """清一色的红利必须看局势: 同抢的家数 + 这门已经现了多少。
+
+    复盘用例: 1万2万 7万8万 333筒 77筒 89筒 + 碰1筒, 缺条。
+    主花色筒 10 张(含副露), 但 4 家都不缺筒、牌面已现 8 张筒 —— 旧口径照给满额 0.95,
+    等于假设"这门一张没现、也没人跟我抢"。
+    """
+    from assistant.counting import compute_counts
+    from assistant.discard_v2 import DEFAULT_DISCARD_V2_CONFIG, _flush_situation
+    from assistant.known_holdings import swap_floors
+    from assistant.opponent_read import read_all_opponents
+
+    own = "1W 2W 7W 8W 3B 3B 3B 7B 7B 8B 9B".split()
+
+    def sit(rivers, config=DEFAULT_DISCARD_V2_CONFIG):
+        st = make_state(own, melds={0: [pong("1B")]}, voids={0: "T", 1: "W", 2: "T", 3: "W"}, rivers=rivers)
+        counts = compute_counts(st)
+        reads = read_all_opponents(st, swap_floors(st))
+        return _flush_situation(st, 2, 10, counts.unseen, reads, config)
+
+    fresh, _ = sit({})
+    spent, note = sit({1: ["4B", "6B", "9B", "8B", "5B"], 2: ["3B"], 3: ["2B", "9B", "7B"]})
+    assert fresh > spent, "该门已现越多, 折价应该越低"
+    assert spent < 0.75
+    assert "筒门剩" in note
+
+    # 关掉(0.0)就是旧行为, 一点不打折 —— 供 A/B 对照
+    off, off_note = sit(
+        {1: ["4B", "6B", "9B", "8B", "5B"], 2: ["3B"], 3: ["2B", "9B", "7B"]},
+        config=replace(DEFAULT_DISCARD_V2_CONFIG, w_flush_situation=0.0),
+    )
+    assert off == 1.0 and off_note == ""
