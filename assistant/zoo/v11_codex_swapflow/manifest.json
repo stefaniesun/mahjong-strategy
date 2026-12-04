@@ -1,0 +1,9 @@
+{
+  "version": "v11_codex_swapflow",
+  "git_commit": "cbb7326",
+  "git_subject": "feat(zoo): 冻结 v11_wb 参选版本 —— 宽度重定价 + 碰牌自摸权定价 + 听牌撤回防守豁免",
+  "created_at": "2026-12-02 23:48:30",
+  "note": "按实体牌与形状倾向估计换入，弃牌计入直杠风险",
+  "benchmark": {},
+  "source_dir": "contenders\\codex_swapflow\\assistant"
+}
