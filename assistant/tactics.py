@@ -362,6 +362,20 @@ def advise_pong(
         tempo_adj = -0.65
     delta_ev = pong_ev - pass_ev + tempo_adj
 
+    # 单行道(清一色)解除七对硬守:
+    # 守门清七对最多 3 番(七对 2 + 清一色 2, 封顶), 碰后清一色 2 番、再碰成刻即 3 番, 番数只差一档;
+    # 但碰后进张可能是守七对的 2 倍以上(实例: 明对 5筒碰后 23 进张 vs 守七对 9 进张), 胡出率差距压过番差。
+    # 带根(4 张)是真高番且七对仍快, 不放; 七对已听(sp_no == 0)也不放。
+    flush_route_release = (
+        breaks_seven_pairs
+        and sp_no == 1
+        and not has_root
+        and tile_suit_idx == dom_suit
+        and suit_totals[dom_suit] >= 11
+        and live_yes >= live_no + 8
+        and state.wall_count >= 18
+    )
+
     reasons: list[str] = [
         f"不碰:向听 {sh_no}, 有效进张 {live_no} 张 (EV {pass_ev:+.2f})",
         f"碰后打{label(disc_idx)}:向听 {sh_yes}, 有效进张 {live_yes} 张 (EV {pong_ev:+.2f}, 净差 {delta_ev:+.2f})"
@@ -390,10 +404,21 @@ def advise_pong(
                 hollow_note = f" — 注意:已胡估扣 {tot_win:.1f} 张, 牌墙仅剩约 {tot_wall:.2f} 张(疑空听,以保叫为主)"
             reasons.append(f"碰后听口:{w_txt}{hollow_note}")
 
-    if breaks_seven_pairs:
+    if breaks_seven_pairs and not flush_route_release:
         verdict = "建议不碰"
         summary = f"碰{label(tile.index)}会破坏高番七对路线" + ("(已听七对)" if sp_no == 0 else "(带根/清七对 1 向听)")
         reasons.append("已听七对或接近 3 番+ 龙七对/清七对, 保留门清七对更优")
+    elif flush_route_release:
+        suit_cn = {"W": "万", "T": "条", "B": "筒"}[SUITS[dom_suit].value]
+        verdict = "建议碰"
+        summary = (
+            f"单行道{label(tile.index)}照碰:主花色 {suit_totals[dom_suit]} 张成势, "
+            f"进张 {live_no}→{live_yes} 张(净EV {delta_ev:+.2f})"
+        )
+        reasons.append(
+            f"守七对最多 3 番(七对2+清一色2 封顶), 碰后清一色 2 番、再碰/摸成刻即 3 番; "
+            f"而进张 {live_no}→{live_yes} 张、听口更宽, 胡出率的提升大于这 1 番差距"
+        )
     elif breaks_flush:
         verdict = "建议不碰"
         summary = f"碰{label(tile.index)}会破坏清一色路线(主花色已有 {suit_totals[dom_suit]} 张)"
