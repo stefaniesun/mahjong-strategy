@@ -10,6 +10,7 @@ from state.hand_analysis import shanten, useful_tiles
 from state.protocol import ObservationStatus, ObservedValue, S2ProtocolState
 
 ENCODER_VERSION = "s2.v4.encoder.v4"
+ENCODER_V5_VERSION = "s2.v4.encoder.v5"
 
 _TILE_COUNT = 27
 # Sichuan hands have a maximum useful shanten range of eight.
@@ -47,6 +48,13 @@ _SECTION_SPECS: tuple[tuple[str, int, str], ...] = (
     ("candidate_discard_features", 83, "27 tiles x availability, post-discard shanten / 8, useful remaining copies / 40, unknown flag, confidence"),
 )
 
+_V5_EXTRA_SECTION_SPECS: tuple[tuple[str, int, str], ...] = (
+    ("winner_inference_features", 56, "27 winner certain counts / 4, 27 winner DP expected counts / 4, unknown flag, confidence"),
+    ("wall_and_opp_inference", 56, "27 IPF wall expected counts / 4, 27 wall certain counts / 4, unknown flag, confidence"),
+    ("endgame_and_run_features", 56, "27 endgame max opp exact wait prob, 27 run capability flags, unknown flag, confidence"),
+    ("swap_floor_features", 29, "27 swap floor locked counts / 4, unknown flag, confidence"),
+)
+
 
 
 @dataclass(frozen=True)
@@ -75,7 +83,9 @@ class EncodedState:
         raise KeyError(name)
 
 
-def encode_state(state: S2ProtocolState) -> EncodedState:
+def encode_state(state: S2ProtocolState, *, version: str = ENCODER_VERSION) -> EncodedState:
+    if version not in (ENCODER_VERSION, ENCODER_V5_VERSION):
+        raise ValueError(f"unsupported encoder version: {version!r}")
     values: list[float] = []
     values.extend(_categorical_observed(state.phase, _PHASE_ORDER))
     values.extend(_categorical_observed(state.current_player_relative, (0, 1, 2, 3)))
@@ -99,12 +109,42 @@ def encode_state(state: S2ProtocolState) -> EncodedState:
     hand_context = _own_hand_context(state)
     values.extend(_own_hand_shanten(hand_context))
     values.extend(_candidate_discard_features(hand_context))
+    if version == ENCODER_V5_VERSION:
+        from state.encoder_assistant import extract_assistant_features
+
+        af = extract_assistant_features(state)
+        unk = 0.0 if af.available else 1.0
+        conf = af.confidence if af.available else 0.0
+        values.extend(af.winner_certain)
+        values.extend(af.winner_expected)
+        values.extend((unk, conf))
+        values.extend(af.wall_expected)
+        values.extend(af.wall_certain)
+        values.extend((unk, conf))
+        values.extend(af.opp_max_wait_prob)
+        values.extend(af.run_capable)
+        values.extend((unk, conf))
+        values.extend(af.swap_floor)
+        values.extend((unk, conf))
+        return EncodedState(
+            values=tuple(float(value) for value in values),
+            sections=_sections(include_v5=True),
+            version=ENCODER_V5_VERSION,
+        )
     return EncodedState(values=tuple(float(value) for value in values), sections=_sections())
+
+
+def encode_state_v5(state: S2ProtocolState) -> EncodedState:
+    return encode_state(state, version=ENCODER_V5_VERSION)
 
 
 
 def encoding_table() -> list[dict[str, Any]]:
     return [section.__dict__.copy() for section in _sections()]
+
+
+def encoding_table_v5() -> list[dict[str, Any]]:
+    return [section.__dict__.copy() for section in _sections(include_v5=True)]
 
 
 def encoding_size() -> int:
@@ -116,10 +156,15 @@ def encoding_size() -> int:
     return sum(section.size for section in _sections())
 
 
-def _sections() -> tuple[EncodingSection, ...]:
+def encoding_size_v5() -> int:
+    return sum(section.size for section in _sections(include_v5=True))
+
+
+def _sections(include_v5: bool = False) -> tuple[EncodingSection, ...]:
     offset = 0
     sections: list[EncodingSection] = []
-    for name, size, description in _SECTION_SPECS:
+    specs = _SECTION_SPECS + _V5_EXTRA_SECTION_SPECS if include_v5 else _SECTION_SPECS
+    for name, size, description in specs:
         sections.append(EncodingSection(name=name, offset=offset, end=offset + size, size=size, description=description))
         offset += size
     return tuple(sections)
