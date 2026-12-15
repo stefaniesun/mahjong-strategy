@@ -8,7 +8,13 @@ from typing import Any
 
 
 from state.action_space import action_space_size, action_to_index
-from state.encoder import EncodedState, encode_state
+from state.encoder import (
+    ENCODER_V5_VERSION,
+    ENCODER_VERSION,
+    EncodedState,
+    encode_state,
+    encode_state_v5,
+)
 from state.observation_degradation import DegradationPipeline, MaskExchange, MaskField, MidGameSnapshot, VisionNoise
 from state.protocol import Beliefs, ObservedValue, S2ProtocolState
 from state.tile_belief import TileBelief, with_prior_beliefs
@@ -18,10 +24,26 @@ from selfplay.data_recorder import DecisionRecord, load_jsonl
 from learning.datasets.splits import SplitRecords, split_records_by_game
 
 
+def resolve_encoder_version(encoder_version: str | None) -> str:
+    if encoder_version is None or encoder_version in ("v4", ENCODER_VERSION):
+        return ENCODER_VERSION
+    if encoder_version in ("v5", ENCODER_V5_VERSION):
+        return ENCODER_V5_VERSION
+    raise ValueError(f"unsupported encoder_version: {encoder_version}")
+
+
+def encode_state_for_version(state: S2ProtocolState, encoder_version: str = ENCODER_VERSION) -> EncodedState:
+    resolved = resolve_encoder_version(encoder_version)
+    if resolved == ENCODER_V5_VERSION:
+        return encode_state_v5(state)
+    return encode_state(state)
+
+
 @dataclass(frozen=True)
 class DatasetBuildConfig:
     seed: int = 0
     degradation_profile: str = "perfect"
+    encoder_version: str = ENCODER_VERSION
 
 
 @dataclass(frozen=True)
@@ -70,7 +92,7 @@ def build_belief_sample(record: DecisionRecord, config: DatasetBuildConfig | Non
         step=record.step,
         player=record.player,
         phase=record.phase,
-        encoded=encode_state(belief_input),
+        encoded=encode_state_for_version(belief_input, cfg.encoder_version),
         labels=dict(record.labels),
         degradation_profile=cfg.degradation_profile,
     )
@@ -98,7 +120,7 @@ def build_policy_sample(
         step=record.step,
         player=record.player,
         phase=record.phase,
-        encoded=encode_state(with_beliefs),
+        encoded=encode_state_for_version(with_beliefs, cfg.encoder_version),
         action_index=action_index,
         legal_mask=mask,
         degradation_profile=cfg.degradation_profile,

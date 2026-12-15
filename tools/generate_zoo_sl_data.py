@@ -51,18 +51,16 @@ from state.adapters.from_engine import from_engine
 from state.tile_belief import generate_belief_labels
 
 DEFAULT_TEACHERS = (
-    "v6_human_tactics_det",
-    "v6_human_tactics_det",
-    "v5_unified_ev_det",
-    "v5_unified_ev_det",
-    "v4_waitq_tactics_det",
-)  # 40% v6 + 40% v5 + 20% v4
+    "v7_winchoice_det",
+    "v9_flush_push_cal_det",
+)  # 50% v7 + 50% v9 (Tier 1)
 DEFAULT_OPPONENTS = (
+    "v7_winchoice_rand",
+    "v9_flush_push_cal_rand",
+    "v11_astra_rand",
     "v6_human_tactics_rand",
     "v5_unified_ev_rand",
-    "v4_waitq_tactics_rand",
     "v3_goodwait_read_rand",
-    "v2_ev_base_det",
     "s3_plus",
 )
 
@@ -348,7 +346,7 @@ def generate_dataset(
 def main() -> None:
     parser = argparse.ArgumentParser(description="用多代版本库(v3+v4 老师池)采集 S4 v6 监督学习数据 (s2.v4 格式)")
     parser.add_argument("--games", type=int, default=30000, help="总对局数(每局采 2 个顶级老师座位, 约 50 条决策/局)")
-    parser.add_argument("--seed-start", type=int, default=600_000, help="起始随机种子")
+    parser.add_argument("--seed-start", type=int, default=700_000, help="起始随机种子")
     parser.add_argument("--shard-games", type=int, default=500, help="每个 .jsonl.gz 分片包含的对局数")
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 2), help="并发进程数")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/s4_v6_zoo_data"), help="输出目录")

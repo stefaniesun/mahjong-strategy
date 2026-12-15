@@ -39,6 +39,8 @@ from learning.datasets.dataset_builder import (
     _mask_from_actions,
     _record_state,
     build_belief_sample,
+    encode_state_for_version,
+    resolve_encoder_version,
 )
 from learning.eval.eval_belief import evaluate_belief_model, evaluate_prior_belief_records
 from learning.eval.eval_policy import evaluate_policy_samples
@@ -48,7 +50,7 @@ from learning.training.train_belief import BeliefBatch, belief_batch_from_sample
 from learning.training.train_policy import TrainPolicyConfig, policy_batch_from_samples
 from selfplay.data_recorder import DecisionRecord
 from state.action_space import action_space_size, action_to_index
-from state.encoder import ENCODER_VERSION, encode_state
+from state.encoder import ENCODER_V5_VERSION, ENCODER_VERSION
 from state.tile_belief import LearnedBelief
 
 
@@ -76,6 +78,7 @@ class TrainingConfig:
     pipeline: str = "cached"  # cached | stream
     cache_dir: Path | None = None
     extra_data_dirs: tuple[str, ...] = ()  # 附加数据集根目录(含 shards/ 与 manifest.json),如 DAgger
+    encoder_version: str = ENCODER_VERSION
 
 
 def _resolve_device(name: str) -> torch.device:
@@ -96,11 +99,13 @@ def _split_name(game_id: str, seed: int) -> str:
     return "train" if bucket < 90 else "val" if bucket < 95 else "test"
 
 
-def _profile_config(record: DecisionRecord, seed: int, epoch: int) -> DatasetBuildConfig:
+def _profile_config(
+    record: DecisionRecord, seed: int, epoch: int, encoder_version: str = ENCODER_VERSION
+) -> DatasetBuildConfig:
     rng = random.Random(_stable_int("profile", seed, epoch, record.game_id, record.step, record.player))
     profile = rng.choices(PROFILES, weights=PROFILE_WEIGHTS, k=1)[0]
     degradation_seed = _stable_int("degradation", seed, epoch, record.game_id) % (2**31)
-    return DatasetBuildConfig(seed=degradation_seed, degradation_profile=profile)
+    return DatasetBuildConfig(seed=degradation_seed, degradation_profile=profile, encoder_version=encoder_version)
 
 
 def _load_one_manifest(data_dir: Path, manifest_path: Path) -> tuple[list[Path], dict[str, Any]]:
@@ -172,19 +177,25 @@ def _batched(items: Iterator[DecisionRecord], size: int) -> Iterator[list[Decisi
         yield batch
 
 
-def _belief_samples(records: Sequence[DecisionRecord], seed: int, epoch: int) -> list[BeliefSample]:
-    return [build_belief_sample(record, _profile_config(record, seed, epoch)) for record in records]
+def _belief_samples(
+    records: Sequence[DecisionRecord], seed: int, epoch: int, encoder_version: str = ENCODER_VERSION
+) -> list[BeliefSample]:
+    return [build_belief_sample(record, _profile_config(record, seed, epoch, encoder_version)) for record in records]
 
 
 def _policy_samples(
-    records: Sequence[DecisionRecord], belief: LearnedBelief, seed: int, epoch: int
+    records: Sequence[DecisionRecord],
+    belief: LearnedBelief,
+    seed: int,
+    epoch: int,
+    encoder_version: str = ENCODER_VERSION,
 ) -> list[PolicySample]:
-    configs = [_profile_config(record, seed, epoch) for record in records]
+    configs = [_profile_config(record, seed, epoch, encoder_version) for record in records]
     states = [_degrade(_record_state(record), config, record) for record, config in zip(records, configs)]
     predictions = belief.infer_batch(states)
     samples: list[PolicySample] = []
     for record, config, state, beliefs in zip(records, configs, states, predictions):
-        encoded = encode_state(replace(state, beliefs=beliefs))
+        encoded = encode_state_for_version(replace(state, beliefs=beliefs), encoder_version)
         action = _clean_action(record.action)
         legal_actions = [_clean_action(item) for item in record.legal_actions]
         mask = _mask_from_actions(record.legal_actions)
@@ -246,15 +257,15 @@ def _shard_train_records(path: Path, seed: int) -> Iterator[DecisionRecord]:
                     yield record
 
 
-def _encode_shard_belief(args: tuple[str, int, int, str]) -> tuple[str, int]:
-    shard_path, seed, epoch, cache_file = args
+def _encode_shard_belief(args: tuple[str, int, int, str, str]) -> tuple[str, int]:
+    shard_path, seed, epoch, cache_file, encoder_version = args
     chunks: list[dict[str, np.ndarray]] = []
     buffer: list[DecisionRecord] = []
 
     def flush() -> None:
         if not buffer:
             return
-        batch = belief_batch_from_samples(_belief_samples(buffer, seed, epoch))
+        batch = belief_batch_from_samples(_belief_samples(buffer, seed, epoch, encoder_version))
         chunks.append(
             {
                 "features": batch.features.numpy(),
@@ -281,8 +292,8 @@ def _encode_shard_belief(args: tuple[str, int, int, str]) -> tuple[str, int]:
     return cache_file, int(merged["features"].shape[0]) if merged else 0
 
 
-def _encode_shard_policy(args: tuple[str, int, int, str]) -> tuple[str, int]:
-    shard_path, seed, epoch, cache_file = args
+def _encode_shard_policy(args: tuple[str, int, int, str, str]) -> tuple[str, int]:
+    shard_path, seed, epoch, cache_file, encoder_version = args
     assert _WORKER_BELIEF is not None, "policy worker requires belief model"
     chunks: list[dict[str, np.ndarray]] = []
     buffer: list[DecisionRecord] = []
@@ -290,7 +301,7 @@ def _encode_shard_policy(args: tuple[str, int, int, str]) -> tuple[str, int]:
     def flush() -> None:
         if not buffer:
             return
-        samples = _policy_samples(buffer, _WORKER_BELIEF, seed, epoch)
+        samples = _policy_samples(buffer, _WORKER_BELIEF, seed, epoch, encoder_version)
         chunks.append(
             {
                 "features": np.asarray([s.encoded.values for s in samples], dtype=np.float32),
@@ -326,10 +337,11 @@ def _build_epoch_cache(
     cache_dir: Path,
     kind: str,
     belief_payload_path: str | None = None,
+    encoder_version: str = ENCODER_VERSION,
 ) -> list[Path]:
     cache_dir.mkdir(parents=True, exist_ok=True)
     tasks = [
-        (str(path), seed, epoch, str(cache_dir / f"{kind}_e{epoch}_{index:03d}.npz"))
+        (str(path), seed, epoch, str(cache_dir / f"{kind}_e{epoch}_{index:03d}.npz"), encoder_version)
         for index, path in enumerate(paths)
     ]
     worker_fn = _encode_shard_belief if kind == "belief" else _encode_shard_policy
@@ -424,19 +436,19 @@ def _train_belief(
     paths: Sequence[Path], config: TrainingConfig, device: torch.device, checkpoint_dir: Path, cache_dir: Path
 ) -> tuple[BeliefNet, list[dict[str, Any]]]:
     first_record = next(_iter_split(paths, "train", config.seed))
-    input_size = len(_belief_samples([first_record], config.seed, 0)[0].encoded.values)
+    input_size = len(_belief_samples([first_record], config.seed, 0, config.encoder_version)[0].encoded.values)
     model_config = BeliefNetConfig(input_size, config.hidden_size, config.residual_blocks, config.dropout)
     model = BeliefNet(model_config).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
     history: list[dict[str, Any]] = []
     for epoch in range(config.belief_epochs):
         if config.pipeline == "cached":
-            cache_files = _build_epoch_cache(paths, config.seed, epoch, config.workers, cache_dir, "belief")
+            cache_files = _build_epoch_cache(paths, config.seed, epoch, config.workers, cache_dir, "belief", encoder_version=config.encoder_version)
             batch_iter: Iterator[BeliefBatch] = _belief_batches_from_cache(cache_files, config.batch_size)
         else:
             cache_files = []
             batch_iter = (
-                belief_batch_from_samples(_belief_samples(records, config.seed, epoch))
+                belief_batch_from_samples(_belief_samples(records, config.seed, epoch, config.encoder_version))
                 for records in _batched(_iter_split(paths, "train", config.seed), config.batch_size)
             )
         model.train()
@@ -472,7 +484,7 @@ def _train_belief(
         history.append(metrics)
         torch.save(
             {
-                "model_config": asdict(model.config), "encoder_version": ENCODER_VERSION,
+                "model_config": asdict(model.config), "encoder_version": config.encoder_version,
                 "state_dict": model.state_dict(), "training_config": _config_dict(config),
                 "metrics": metrics, "history": history,
             }, checkpoint_dir / "belief_s4_latest.pt"
@@ -486,7 +498,7 @@ def _train_policy(
 ) -> tuple[PolicyNet, list[dict[str, Any]]]:
     belief = LearnedBelief(model=belief_model)
     first_records = [next(_iter_split(paths, "train", config.seed))]
-    first_sample = _policy_samples(first_records, belief, config.seed, 0)[0]
+    first_sample = _policy_samples(first_records, belief, config.seed, 0, config.encoder_version)[0]
     model_config = PolicyNetConfig(len(first_sample.encoded.values), action_space_size(), config.hidden_size, config.residual_blocks, config.dropout)
     model = PolicyNet(model_config).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
@@ -510,7 +522,7 @@ def _train_policy(
 
         if config.pipeline == "cached":
             cache_files = _build_epoch_cache(
-                paths, config.seed, epoch, config.workers, cache_dir, "policy", belief_payload_path
+                paths, config.seed, epoch, config.workers, cache_dir, "policy", belief_payload_path, config.encoder_version
             )
             group_iter = _policy_groups_from_cache(cache_files, config.inference_batch_size)
         else:
@@ -518,7 +530,7 @@ def _train_policy(
 
             def _stream_groups() -> Iterator[dict[str, np.ndarray]]:
                 for records in _batched(_iter_split(paths, "train", config.seed), config.inference_batch_size):
-                    samples = _policy_samples(records, belief, config.seed, epoch)
+                    samples = _policy_samples(records, belief, config.seed, epoch, config.encoder_version)
                     yield {
                         "features": np.asarray([s.encoded.values for s in samples], dtype=np.float32),
                         "action_targets": np.asarray([s.action_index for s in samples], dtype=np.int64),
@@ -568,7 +580,7 @@ def _train_policy(
         history.append(metrics)
         torch.save(
             {
-                "model_config": asdict(model.config), "encoder_version": ENCODER_VERSION,
+                "model_config": asdict(model.config), "encoder_version": config.encoder_version,
                 "state_dict": model.state_dict(), "training_config": _config_dict(config),
                 "metrics": metrics, "history": history, "belief_metadata": {"source": "learned", "checkpoint": "belief_s4.pt"},
             }, checkpoint_dir / "policy_s4_latest.pt"
@@ -590,6 +602,7 @@ def _config_dict(config: TrainingConfig) -> dict[str, Any]:
 
 
 def run(config: TrainingConfig) -> dict[str, Any]:
+    config = replace(config, encoder_version=resolve_encoder_version(config.encoder_version))
     if config.workers <= 0:
         config = replace(config, workers=max(1, (os.cpu_count() or 2) - 2))
     cache_dir = config.cache_dir or (config.output_dir / "cache")
@@ -603,13 +616,13 @@ def run(config: TrainingConfig) -> dict[str, Any]:
 
     belief_model, belief_history = _train_belief(paths, config, device, checkpoint_dir, cache_dir)
     validation_records = _collect_records(paths, "val", config.seed, config.eval_samples)
-    validation_samples = _belief_samples(validation_records, config.seed, config.belief_epochs)
+    validation_samples = _belief_samples(validation_records, config.seed, config.belief_epochs, config.encoder_version)
     belief_eval = evaluate_belief_model(belief_model, validation_samples)
-    prior_eval = evaluate_prior_belief_records(validation_records, DatasetBuildConfig(seed=config.seed, degradation_profile="light_noise"))
+    prior_eval = evaluate_prior_belief_records(validation_records, DatasetBuildConfig(seed=config.seed, degradation_profile="light_noise", encoder_version=config.encoder_version))
     belief_checkpoint = checkpoint_dir / "belief_s4.pt"
     torch.save(
         {
-            "model_config": asdict(belief_model.config), "encoder_version": ENCODER_VERSION,
+            "model_config": asdict(belief_model.config), "encoder_version": config.encoder_version,
             "state_dict": belief_model.state_dict(), "training_config": _config_dict(config),
             "history": belief_history, "eval": asdict(belief_eval), "prior_eval": asdict(prior_eval),
             "data_fingerprint": manifest["dataset_fingerprint"], "execution_device": device.type,
@@ -618,12 +631,12 @@ def run(config: TrainingConfig) -> dict[str, Any]:
 
     policy_model, policy_history = _train_policy(paths, config, device, belief_model, checkpoint_dir, cache_dir)
     test_records = _collect_records(paths, "test", config.seed, config.eval_samples)
-    policy_samples = _policy_samples(test_records, LearnedBelief(model=belief_model), config.seed, config.policy_epochs)
+    policy_samples = _policy_samples(test_records, LearnedBelief(model=belief_model), config.seed, config.policy_epochs, config.encoder_version)
     policy_eval = evaluate_policy_samples(policy_model, policy_samples)
     policy_checkpoint = checkpoint_dir / "policy_s4.pt"
     torch.save(
         {
-            "model_config": asdict(policy_model.config), "encoder_version": ENCODER_VERSION,
+            "model_config": asdict(policy_model.config), "encoder_version": config.encoder_version,
             "state_dict": policy_model.state_dict(), "training_config": _config_dict(config),
             "history": policy_history, "eval": asdict(policy_eval),
             "belief_metadata": {"source": "learned", "checkpoint": belief_checkpoint.name},
@@ -685,8 +698,15 @@ def _parse_args() -> TrainingConfig:
         "--extra-data-dir", action="append", default=[], dest="extra_data_dirs",
         help="附加数据集根目录(含 shards/ 与 manifest.json),可多次指定,如 DAgger 数据",
     )
+    parser.add_argument(
+        "--encoder-version",
+        choices=("v4", "v5", ENCODER_VERSION, ENCODER_V5_VERSION),
+        default=ENCODER_VERSION,
+        help="特征编码版本: v4 (893维) 或 v5 (1090维,含算牌器推理特征)",
+    )
     args = vars(parser.parse_args())
     args["extra_data_dirs"] = tuple(args["extra_data_dirs"])
+    args["encoder_version"] = resolve_encoder_version(args["encoder_version"])
     return TrainingConfig(**args)
 
 
