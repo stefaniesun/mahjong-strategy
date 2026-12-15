@@ -20,7 +20,7 @@ from assistant.counting import TileCounts
 from assistant.danger import Floors, _p_none, holding_caps, random_pool, wait_shapes
 from assistant.opponent_read import OpponentRead, estimate_dealin_prob
 from assistant.state import AssistantState
-from assistant.tiles import label, seat_name, suit_of
+from assistant.tiles import label, seat_name, suit_of, tidx
 from assistant.winner_inference import WinnerInference
 
 TOP_N = 5
@@ -147,6 +147,8 @@ def opponent_wait_tables(
                     for r in top
                 ],
                 "n_possible": len(rows),
+                "cannot_win": [label(x) for x in sorted({tidx(t) for t in view.cannot_win_since_tedashi})][:8],
+                "passed": [label(x) for x in sorted({tidx(t) for t in view.passed_since_tedashi if t not in view.cannot_win_since_tedashi})][:6],
             }
         )
     return out

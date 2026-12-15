@@ -424,13 +424,22 @@ def _winner_section(state: AssistantState, winners: list[WinnerInference]) -> tu
                     )
                 )
         elif inference.status == STATUS_TOO_MANY:
-            basis = ["余牌再少一些后会自动展开", "期望持有按未现张数在他的非缺门花色里均摊估算"]
+            if inference.hold_prob is not None:
+                hold = sorted(
+                    ((t, p) for t, p in enumerate(inference.hold_prob) if 0.05 <= p < 0.999),
+                    key=lambda x: -x[1],
+                )[:8]
+                if hold:
+                    item["hold_prob"] = [{"tile": label(t), "prob": round(p, 3)} for t, p in hold]
+                basis = ["组合过多暂不逐一列举,已通过分花色动态规划(DP)线性算出精确持牌率与期望张数"]
+            else:
+                basis = ["余牌再少一些后会自动展开", "期望持有按未现张数在他的非缺门花色里均摊估算"]
             if sure or inference.cannot:
                 basis.insert(0, "上面那几条 一定有 / 一定没有 是逐张推的,不依赖组合枚举,依然成立")
             findings.append(
                 counted(
                     "winners",
-                    f"{who}可能的组合超过 {ENUM_LIMIT} 种,只给确定结论不列明细",
+                    f"{who}可能的组合超过 {ENUM_LIMIT} 种," + ("已用分花色DP算精确持牌率" if inference.hold_prob is not None else "只给确定结论不列明细"),
                     basis,
                 )
             )

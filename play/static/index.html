@@ -3160,8 +3160,9 @@
         }).join('');
         const more = e.waits.length > 4 ? `<span class="owd-more">+${e.waits.length - 4}</span>` : '';
         const all = e.waits.map(w => `${w.tile} ${Math.round(w.prob * 100)}%`).join('、');
+        const negLine = (e.cannot_win && e.cannot_win.length) ? `\n同手未变不能胡: ${e.cannot_win.join('、')}` : '';
         const tip = `${e.name}: 听牌概率约 ${Math.round(r.tp * 100)}%(暗牌 ${e.hidden} 张 · 副露 ${e.n_melds} 组)
-在等: ${all}
+在等: ${all}${negLine}
 ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗估: 暗牌太多无法精确枚举, 按副露数/牌河/余张估计'}
 各家加起来约等于口数(一手听牌平均只等 1.2 口)`;
         return `<div class="owd-row" title="${esc(tip)}"><span class="owd-seat s${r.i}">${OW_SEAT_CN[r.i]}</span><span class="owd-tp ${r.tp >= 0.8 ? 'hot' : ''}">${Math.round(r.tp * 100)}%</span><span class="owd-src ${e.source === 'enum' ? 'enum' : ''}">${e.source === 'enum' ? '精算' : '粗估'}</span><span class="owd-tiles">${items}${more}</span></div>`;
@@ -4087,9 +4088,12 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
       const rows = rep.danger_rows || [];
       if (!rows.length) return card('③', '安全度与读牌', '<div class="empty">场上没有在场对手需要防守</div>');
       const reads = rep.opponent_reads || [];
+      const owBySeat = new Map((rep.opp_waits || []).map(o => [o.seat, o]));
       const readBar = reads.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">${reads.map(r => {
         const threat = r.threats && r.threats.length ? ` · <span class="err">${esc(r.threats.join('/'))}</span>` : '';
-        return `<span class="flag" title="${esc((r.basis || []).join('；'))}"><b>${esc(r.name)}</b> 听≈${pct(r.tenpai_prob)}${threat}</span>`;
+        const ow = owBySeat.get(r.seat);
+        const neg = (ow && ow.cannot_win && ow.cannot_win.length) ? ` · <span class="muted">不胡:${esc(ow.cannot_win.slice(0, 4).join(' '))}</span>` : '';
+        return `<span class="flag" title="${esc((r.basis || []).join('；'))}"><b>${esc(r.name)}</b> 听≈${pct(r.tenpai_prob)}${threat}${neg}</span>`;
       }).join('')}</div>` : '';
       const enums = rep.endgame_enums || [];
       const enumBar = enums.length ? enums.map(em => {
@@ -4124,7 +4128,11 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
           extra = `<div>可能组合 <b>${w.candidate_count}</b> 种${w.joint ? '(已与另一名胡牌者联合约束)' : ''}</div>
         <details><summary class="muted" style="cursor:pointer;font-size:12px">按权重列出前 ${w.candidates.length} 种</summary><table class="t"><tbody>${w.candidates.map(c => `<tr><td>${esc(c.hand)}</td><td class="p3">${pct(c.weight)}</td></tr>`).join('')}</tbody></table></details>`;
           if (w.hold_prob) extra += `<div class="p3" style="font-size:12px">${w.hold_prob.map(h => `有${esc(h.tile)} ${pct(h.prob)}`).join(' · ')}</div>`;
-        } else if (w.status === 'too_many') extra = '<div class="muted">可能组合太多,暂不展开(余牌少了会自动展开)</div>';
+        } else if (w.status === 'too_many') {
+          extra = '<div class="muted">组合较多,已用分花色 DP 精确计算期望与持牌率</div>';
+          if (w.hold_prob && w.hold_prob.length) extra += `<div class="p3" style="font-size:12px;margin-top:2px">${w.hold_prob.map(h => `有${esc(h.tile)} ${pct(h.prob)}`).join(' · ')}</div>`;
+          if (w.impossible_tiles && w.impossible_tiles.length) extra += `<div class="muted" style="font-size:11px;margin-top:2px">100%没有: ${w.impossible_tiles.map(t => miniL(t.tile)).join(' ')}</div>`;
+        }
         else if (w.status === 'no_candidate') extra = '<div class="err">找不到能胡的组合,牌面信息可能有误</div>';
         else extra = '<div class="muted">胡牌张未亮出,无法反推</div>';
         return `<div class="winner-card"><b>${esc(w.name)}</b> ${esc(w.how)} ${w.tile ? miniL(w.tile) : ''} · 扣着 ${w.hidden_count} 张${sureBanner}${extra}</div>`;

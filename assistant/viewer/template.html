@@ -518,6 +518,12 @@
         const threat = r.threats && r.threats.length ? ` · <b class="error">${esc(r.threats.join('/'))}</b>` : '';
         return `<span class="chip" title="${esc((r.basis || []).join('；'))}"><b>${esc(r.name)}</b> 听牌≈${pct(r.tenpai_prob)}${threat}</span>`;
       }).join('')}</div>` : '';
+      const enums = rep.endgame_enums || [];
+      const enumBar = enums.length ? enums.map(em => {
+        const fl = em.flush_suit_label ? ` · <b>清${esc(em.flush_suit_label)}概率≈${Math.round(em.flush_prob * 100)}%</b>` : '';
+        const tw = (em.top_waits || []).slice(0, 5).map(w => `${esc(w.tile)}(${Math.round(w.dealin_prob * 100)}%)`).join('、');
+        return `<div style="background:var(--t3-bg);border:1px solid var(--t3);border-radius:8px;padding:6px 10px;margin-bottom:8px;font-size:12px"><div>🎯 <b>${esc(em.name)}残局精确枚举</b>（余${em.hidden_count}暗 · ${em.tenpai_hand_count}听型${fl}）</div><div class="muted" style="font-size:11px;margin-top:2px">${esc(em.supply_note)}</div>${tw ? `<div style="margin-top:2px;font-size:12px">最危听口：<b>${tw}</b></div>` : ''}</div>`;
+      }).join('') : '';
       const names = rows[0].per_opponent.map(e => e.name);
       const body = rows.map(r => `<tr><td>${tile(r.tile)}</td>${r.per_opponent.map(e => {
         if (e.safe) return `<td class="safe" title="${e.reason === 'void' ? '对方定缺这门' : e.reason === 'holds_void' ? '他还拿着你换给他的缺门牌,打出之前不能胡' : '所有等待形状都被堵死'}">100% 安全</td>`;
@@ -529,7 +535,7 @@
       }).join('')}<td class="${r.safe_all ? 'safe' : (r.total_dealin_prob >= 0.12 ? 'error' : 'p3')}">${r.safe_all ? '安全' : (r.total_dealin_prob * 100).toFixed(1) + '%'}</td></tr>`).join('');
       const certainOnly = (rep.sections.danger || []).filter(f => f.tier === 1);
       const rest = (rep.sections.danger || []).filter(f => f.tier !== 1);
-      return `<div class="panel"><h2>安全度与对手读牌 <small>对每家在场对手的校准点炮率;鼠标停在格子上看详情</small></h2>${readBar}
+      return `<div class="panel"><h2>安全度与对手读牌 <small>对每家在场对手的校准点炮率;鼠标停在格子上看详情</small></h2>${readBar}${enumBar}
     <div class="scroll"><table><thead><tr><th>你的牌</th>${names.map(n => `<th>${esc(n)}</th>`).join('')}<th>综合风险</th></tr></thead><tbody>${body}</tbody></table></div>
     <div class="assume">百分比为大样本标定的点炮风险概率(融合听牌进度、现物/双筋、花色偏向与已知换牌搭子);100%安全为确定档零误判。</div>
     ${findingsBlock(certainOnly, '确定结论')}${findingsBlock(rest, '计数与概率结论')}</div>`;
@@ -546,7 +552,9 @@
         <details><summary class="muted">按权重列出前 ${w.candidates.length} 种</summary><table><tbody>${w.candidates.map(c => `<tr><td style="text-align:left">${esc(c.hand)}</td><td class="p3">${pct(c.weight)}</td></tr>`).join('')}</tbody></table></details>`;
           if (w.hold_prob) extra += `<div class="p3" style="font-size:13px">${w.hold_prob.map(h => `有${esc(h.tile)} ${pct(h.prob)}`).join(' · ')}</div>`;
         } else if (w.status === 'too_many') {
-          extra = '<div class="muted">可能组合太多,暂不展开(余牌少了会自动展开)</div>';
+          extra = '<div class="muted">组合较多,已用分花色 DP 精确计算期望与持牌率</div>';
+          if (w.hold_prob && w.hold_prob.length) extra += `<div class="p3" style="font-size:13px">${w.hold_prob.map(h => `有${esc(h.tile)} ${pct(h.prob)}`).join(' · ')}</div>`;
+          if (w.impossible_tiles && w.impossible_tiles.length) extra += `<div class="muted" style="font-size:12px">100%没有: ${w.impossible_tiles.map(t => tile(t.tile)).join(' ')}</div>`;
         } else if (w.status === 'no_candidate') {
           extra = '<div class="error">找不到任何能胡的组合,牌面信息可能有误</div>';
         } else {
@@ -566,7 +574,13 @@
         grid += `<div class="suit tile ${suitClass(s)}">${s}</div>`;
         for (let r = 0; r < 9; r++) {
           const row = rows[si * 9 + r];
-          grid += `<div class="cell ${row.unseen === 0 ? 'zero' : ''}" title="已现:${esc(row.seen_from || '无')}"><b>${row.unseen === 0 ? '绝' : row.unseen}</b><span class="wall">墙≈${row.wall_expected}</span></div>`;
+          const eff = row.effective_unseen !== undefined ? row.effective_unseen : row.unseen;
+          const locked = row.locked || 0;
+          const wc = row.wall_certain || 0;
+          const iso = eff > 0 && row.run_capable === false;
+          const tag = wc ? `<span class="badge t1" style="margin:2px 0 0;font-size:10px">墙必${wc}</span>` : (iso ? `<span class="badge t3" style="margin:2px 0 0;font-size:10px">断链</span>` : (locked ? `<span class="badge t2" style="margin:2px 0 0;font-size:10px">扣${locked}</span>` : ''));
+          const tip = `已现:${row.seen_from || '无'} | 牌面未现 ${row.unseen} (锁${locked}, 有效${eff}) | 墙≈${row.wall_expected} 已胡≈${row.winner_expected} 在场≈${row.active_opp_expected}`;
+          grid += `<div class="cell ${eff === 0 ? 'zero' : ''}" title="${esc(tip)}"><b>${eff === 0 ? (locked ? '扣完' : '绝') : eff}</b><span class="wall">墙≈${row.wall_expected}</span>${tag}</div>`;
         }
       });
       grid += '</div>';
