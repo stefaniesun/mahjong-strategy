@@ -245,7 +245,7 @@ def _worker_init(belief_payload_path: str | None) -> None:
         model = BeliefNet(BeliefNetConfig(**payload["model_config"]))
         model.load_state_dict(payload["state_dict"])
         model.eval()
-        _WORKER_BELIEF = LearnedBelief(model=model)
+        _WORKER_BELIEF = LearnedBelief(model=model, encoder_version=payload.get("encoder_version"))
 
 
 def _shard_train_records(path: Path, seed: int) -> Iterator[DecisionRecord]:
@@ -496,7 +496,7 @@ def _train_policy(
     paths: Sequence[Path], config: TrainingConfig, device: torch.device, belief_model: BeliefNet,
     checkpoint_dir: Path, cache_dir: Path,
 ) -> tuple[PolicyNet, list[dict[str, Any]]]:
-    belief = LearnedBelief(model=belief_model)
+    belief = LearnedBelief(model=belief_model, encoder_version=config.encoder_version)
     first_records = [next(_iter_split(paths, "train", config.seed))]
     first_sample = _policy_samples(first_records, belief, config.seed, 0, config.encoder_version)[0]
     model_config = PolicyNetConfig(len(first_sample.encoded.values), action_space_size(), config.hidden_size, config.residual_blocks, config.dropout)
@@ -509,7 +509,11 @@ def _train_policy(
         belief_payload_path = str(cache_dir / "belief_for_workers.pt")
         cache_dir.mkdir(parents=True, exist_ok=True)
         torch.save(
-            {"model_config": asdict(belief_model.config), "state_dict": {k: v.cpu() for k, v in belief_model.state_dict().items()}},
+            {
+                "model_config": asdict(belief_model.config),
+                "encoder_version": config.encoder_version,
+                "state_dict": {k: v.cpu() for k, v in belief_model.state_dict().items()},
+            },
             belief_payload_path,
         )
 
@@ -631,7 +635,13 @@ def run(config: TrainingConfig) -> dict[str, Any]:
 
     policy_model, policy_history = _train_policy(paths, config, device, belief_model, checkpoint_dir, cache_dir)
     test_records = _collect_records(paths, "test", config.seed, config.eval_samples)
-    policy_samples = _policy_samples(test_records, LearnedBelief(model=belief_model), config.seed, config.policy_epochs, config.encoder_version)
+    policy_samples = _policy_samples(
+        test_records,
+        LearnedBelief(model=belief_model, encoder_version=config.encoder_version),
+        config.seed,
+        config.policy_epochs,
+        config.encoder_version,
+    )
     policy_eval = evaluate_policy_samples(policy_model, policy_samples)
     policy_checkpoint = checkpoint_dir / "policy_s4.pt"
     torch.save(

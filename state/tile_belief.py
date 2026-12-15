@@ -46,12 +46,17 @@ class LearnedBelief(TileBelief):
     model: Any | None = None
     source: str = "learned"
     confidence: float = 0.8
+    encoder_version: str | None = None
 
     def __post_init__(self) -> None:
         if self.model is None and self.model_path is not None:
-            object.__setattr__(self, "model", self._load_model(self.model_path))
+            model, version = self._load_model(self.model_path)
+            object.__setattr__(self, "model", model)
+            object.__setattr__(self, "encoder_version", version)
         if self.model is None:
             raise ValueError("LearnedBelief requires a model or model_path")
+        resolved = self._resolve_encoder_version(self.model, self.encoder_version)
+        object.__setattr__(self, "encoder_version", resolved)
         self.model.eval()
 
     def infer(self, state: S2ProtocolState) -> Beliefs:
@@ -65,7 +70,11 @@ class LearnedBelief(TileBelief):
 
         inputs = [_without_beliefs(state) for state in states]
         device = next(self.model.parameters()).device
-        features = torch.tensor([encode_state(state).values for state in inputs], dtype=torch.float32, device=device)
+        features = torch.tensor(
+            [encode_state(state, version=self.encoder_version).values for state in inputs],
+            dtype=torch.float32,
+            device=device,
+        )
         with torch.no_grad():
             output = self.model(features)
 
@@ -104,20 +113,47 @@ class LearnedBelief(TileBelief):
         )
 
     @staticmethod
-    def _load_model(model_path: str):
+    def _encoder_sizes() -> dict[str, int]:
+        from state.encoder import ENCODER_V5_VERSION, ENCODER_VERSION, encoding_size, encoding_size_v5
+
+        return {ENCODER_VERSION: encoding_size(), ENCODER_V5_VERSION: encoding_size_v5()}
+
+    @classmethod
+    def _resolve_encoder_version(cls, model: Any, expected: str | None) -> str:
+        sizes = cls._encoder_sizes()
+        input_size = getattr(getattr(model, "config", None), "input_size", None)
+        if expected is not None:
+            if expected not in sizes:
+                raise ValueError(
+                    f"unsupported encoder version {expected!r}; supported versions: {sorted(sizes)}"
+                )
+            if input_size != sizes[expected]:
+                raise ValueError(
+                    f"belief model input_size={input_size!r} does not match encoder version {expected!r} "
+                    f"(expected input_size={sizes[expected]})"
+                )
+            return expected
+        for version, size in sizes.items():
+            if input_size == size:
+                return version
+        raise ValueError(
+            f"belief model input_size={input_size!r} does not match any supported encoder version "
+            f"{sizes}"
+        )
+
+    @staticmethod
+    def _load_model(model_path: str) -> tuple[Any, str]:
         import torch
         from learning.models.belief_net import BeliefNet, BeliefNetConfig
 
-        from state.encoder import ENCODER_VERSION, encoding_size
-
+        sizes = LearnedBelief._encoder_sizes()
         checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
         if not isinstance(checkpoint, dict):
             raise ValueError("belief checkpoint must be a mapping")
         checkpoint_version = checkpoint.get("encoder_version")
-
-        if checkpoint_version != ENCODER_VERSION:
+        if checkpoint_version not in sizes:
             raise ValueError(
-                f"checkpoint encoder version {checkpoint_version!r} is incompatible with {ENCODER_VERSION!r}"
+                f"checkpoint encoder version {checkpoint_version!r} is incompatible with supported versions {sorted(sizes)}"
             )
         config_data = checkpoint.get("model_config") or checkpoint.get("config")
 
@@ -126,15 +162,15 @@ class LearnedBelief(TileBelief):
         if not isinstance(config_data, dict):
             raise ValueError("belief checkpoint model_config must be a mapping")
         checkpoint_input_size = config_data.get("input_size")
-        current_input_size = encoding_size()
-        if checkpoint_input_size != current_input_size:
+        expected_input_size = sizes[checkpoint_version]
+        if checkpoint_input_size != expected_input_size:
             raise ValueError(
                 f"belief checkpoint input_size={checkpoint_input_size!r} does not "
-                f"match current encoder input_size={current_input_size}"
+                f"match current encoder input_size={expected_input_size} for encoder version {checkpoint_version!r}"
             )
         model = BeliefNet(BeliefNetConfig(**config_data))
         model.load_state_dict(checkpoint.get("state_dict") or checkpoint.get("model_state_dict"))
-        return model
+        return model, str(checkpoint_version)
 
 
 

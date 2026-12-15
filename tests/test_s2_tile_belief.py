@@ -261,3 +261,63 @@ def test_tile_location_labels_reject_fewer_than_four_physical_copies():
         generate_belief_labels(state, protocol_state)
 
 
+
+
+def test_learned_belief_supports_v5_encoder_model_and_checkpoint(tmp_path):
+    torch = pytest.importorskip("torch")
+    from learning.models.belief_net import BeliefNet, BeliefNetConfig, set_torch_seed
+    from state.encoder import ENCODER_V5_VERSION, encoding_size_v5
+
+    first_state = from_engine(_base_engine_state(), player_id=0)
+    second_state = from_engine(_base_engine_state(), player_id=1)
+    config = BeliefNetConfig(input_size=encoding_size_v5(), hidden_size=32, residual_blocks=1)
+    set_torch_seed(103)
+    model = BeliefNet(config)
+
+    learned = LearnedBelief(model=model)
+    assert learned.encoder_version == ENCODER_V5_VERSION
+    reports = learned.infer_batch([first_state, second_state])
+    assert len(reports) == 2
+    assert all(report.source.value == "learned" for report in reports)
+    single = learned.infer(first_state)
+    assert reports[0].opponent_tenpai_beliefs.value == pytest.approx(single.opponent_tenpai_beliefs.value)
+    for tile, locations in single.tile_location_beliefs.value.items():
+        assert sum(locations.values()) == pytest.approx(1.0)
+
+    checkpoint = tmp_path / "belief_v5.pt"
+    torch.save(
+        {
+            "model_config": config.__dict__,
+            "encoder_version": ENCODER_V5_VERSION,
+            "state_dict": model.state_dict(),
+        },
+        checkpoint,
+    )
+    loaded = LearnedBelief(model_path=str(checkpoint))
+    assert loaded.encoder_version == ENCODER_V5_VERSION
+    assert loaded.infer(first_state).opponent_tenpai_beliefs.value == pytest.approx(single.opponent_tenpai_beliefs.value)
+
+
+def test_learned_belief_rejects_mismatched_encoder_version(tmp_path):
+    torch = pytest.importorskip("torch")
+    from learning.models.belief_net import BeliefNet, BeliefNetConfig
+    from state.encoder import ENCODER_V5_VERSION, encoding_size
+
+    v4_config = BeliefNetConfig(input_size=encoding_size(), hidden_size=32, residual_blocks=1)
+    v4_model = BeliefNet(v4_config)
+
+    with pytest.raises(ValueError, match="input_size"):
+        LearnedBelief(model=v4_model, encoder_version=ENCODER_V5_VERSION)
+
+    # checkpoint 声称 v5 但 model_config 仍是 v4 的 893 维: 必须拒绝
+    bad = tmp_path / "bad_v5.pt"
+    torch.save(
+        {
+            "model_config": v4_config.__dict__,
+            "encoder_version": ENCODER_V5_VERSION,
+            "state_dict": v4_model.state_dict(),
+        },
+        bad,
+    )
+    with pytest.raises(ValueError, match="input_size"):
+        LearnedBelief(model_path=str(bad))
