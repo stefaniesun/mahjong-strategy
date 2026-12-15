@@ -281,6 +281,7 @@ def analyze_own_hand(
     floors: dict[int, tuple[int, ...]] | None = None,
     danger_rows: list[dict] | None = None,
     opp_reads: dict[int, OpponentRead] | None = None,
+    endgame_enums: dict | None = None,
 ) -> tuple[dict, list[Finding]]:
     hand = build_own_hand(state)
     void = own_void(state)
@@ -291,7 +292,7 @@ def analyze_own_hand(
     eff_unseen = _effective_unseen(counts, winners)
     winners_locked_any = eff_unseen != counts.unseen
     pool, pool_total = random_pool(counts, winners or [], floors)
-    wall_exp, winner_exp, active_opp_exp = estimate_wall_expected(state, counts, winners or [], floors)
+    wall_exp, winner_exp, active_opp_exp = estimate_wall_expected(state, counts, winners or [], floors, opp_reads=opp_reads, endgame_enums=endgame_enums)
     risk_by_tile = {row["tile"]: row for row in (danger_rows or [])}
     info: dict = {"concealed": hand.size, "melds": fixed_melds, "my_draws_left": draws, "total_unseen": counts.total_unseen}
 

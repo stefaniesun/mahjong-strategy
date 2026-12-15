@@ -201,3 +201,54 @@ def test_win_tile_with_no_chow_path_forces_pair_or_pong_and_kills_its_neighbour(
     # 已经证明他放不进 8万,余牌表就不能再给他留一份期望
     assert inference.expected[tidx("8W")] == 0.0
     assert inference.expected[tidx("9W")] >= 1.0
+
+
+def test_dp_marginals_match_full_enumeration_when_too_many():
+    # 设置一个组合数超过小 limit(触发 STATUS_TOO_MANY) 但仍可全量枚举验证的局面
+    state = make_state(
+        ["1B", "1B", "2B", "2B", "3B", "3B", "4B", "4B", "5B", "5B", "6B", "6B", "7B"],
+        melds={1: [pong("9W")]},
+        voids={1: "B"},
+        won={1: True},
+        hidden={1: 10},
+        wins=[WinRecord(1, "5W", False, 2)],
+        rivers={2: ["5W"]},
+    )
+    counts = compute_counts(state)
+    # limit=50 强制走 DP 路径
+    (dp_inf,) = infer_winners(state, counts, enum_limit=50)
+    assert dp_inf.status == STATUS_TOO_MANY
+    assert dp_inf.hold_prob is not None
+    # limit=10**7 走完整枚举路径作为真值对照
+    (full_inf,) = infer_winners(state, counts, enum_limit=10**7)
+    assert full_inf.status == STATUS_COMPLETE
+    for t in range(27):
+        assert dp_inf.certain[t] == full_inf.certain[t]
+        assert abs(dp_inf.expected[t] - full_inf.expected[t]) < 1e-4
+        assert abs(dp_inf.hold_prob[t] - full_inf.hold_prob[t]) < 1e-4
+
+
+def test_fixed_point_propagation_between_two_winners():
+    # 甲碰3组胡1W(9W绝张、2W3W仅余1张等, 锁定某些牌), 乙依赖这些牌做 caps 收缩
+    state = make_state(
+        ["1B", "1B", "2B", "2B", "3B", "3B", "4B", "4B", "5B", "5B", "6B", "6B", "7B"],
+        melds={1: [pong("9W"), pong("8W"), pong("7W")], 3: [pong("9T"), pong("8T"), pong("7T")]},
+        voids={1: "B", 3: "B"},
+        won={1: True, 3: True},
+        hidden={1: 4, 3: 4},
+        wins=[WinRecord(1, "1W", False, 2), WinRecord(3, "4W", False, 2)],
+        rivers={
+            2: [
+                "1W", "4W", "5W", "5W", "5W", "5W", "6W", "6W", "6W", "6W",
+                "1T", "1T", "1T", "1T", "2T", "2T", "2T", "2T",
+                "3T", "3T", "3T", "3T", "4T", "4T", "4T", "4T",
+                "5T", "5T", "5T", "5T", "6T", "6T", "6T", "6T",
+            ]
+        },
+    )
+    counts = compute_counts(state)
+    infs = {inf.seat: inf for inf in infer_winners(state, counts)}
+    # 1W 对外仅余 3 张, 2W/3W 无5W可连, 双方暗手均合法且守恒
+    for s, inf in infs.items():
+        assert inf.complete
+        assert sum(inf.expected) <= 4.0 + 1e-6

@@ -98,6 +98,8 @@ def estimate_wall_expected(
     counts: TileCounts,
     winners: list[WinnerInference],
     floors: Floors | None = None,
+    opp_reads: dict[int, OpponentRead] | None = None,
+    endgame_enums: dict | None = None,
 ) -> tuple[list[float], list[float], list[float]]:
     """结合已胡者反推、换牌已知底牌与在场对手定缺清门进度，用比例迭代(IPF)精确估算 27 种牌的去向。
 
@@ -140,6 +142,8 @@ def estimate_wall_expected(
     row_priors: list[list[float]] = [[1.0] * 27]
     has_void_bias = False
 
+    reads = opp_reads or {}
+    enums = endgame_enums or {}
     for p in state.active_opponents():
         free_h = max(0, counts.hidden.get(p.seat, 0) - opp_floor_sum.get(p.seat, 0))
         if free_h <= 0:
@@ -154,10 +158,43 @@ def estimate_wall_expected(
                 alpha_void = 0.08
             elif len(p.discards) >= 1:
                 alpha_void = 0.35
+
+        read = reads.get(p.seat)
+        enum = enums.get(p.seat)
+        priors_p = [1.0] * 27
+        for t in range(27):
+            sc = suit_of(t)
+            if vs is not None and sc == vs:
+                priors_p[t] = alpha_void
+                continue
+            w = 1.0
+            if enum is not None and enum.flush_suit is not None and enum.flush_prob >= 0.65:
+                w *= 1.65 if sc == enum.flush_suit else 0.25
+            elif read is not None:
+                if read.flush_suit == sc and read.flush_level == "strong":
+                    w *= 1.55
+                elif read.flush_suit == sc and read.flush_level == "watch":
+                    w *= 1.25
+                elif read.flush_suit is not None and read.flush_suit != sc:
+                    w *= 0.40 if read.flush_level == "strong" else 0.70
+                else:
+                    d_this = read.nv_disc_by_suit.get(sc, 0)
+                    d_other = read.non_void_discards - d_this
+                    if d_other - d_this >= 2:
+                        w *= 1.20
+                    elif d_this - d_other >= 2:
+                        w *= 0.78
+                if t in read.recent3_set:
+                    w *= 0.55
+                elif t in read.disc_set:
+                    w *= 0.75
+            priors_p[t] = w
+            if abs(w - 1.0) > 1e-6:
+                has_void_bias = True
         if alpha_void < 1.0:
             has_void_bias = True
         row_targets.append(float(free_h))
-        row_priors.append([alpha_void if (vs is not None and suit_of(t) == vs) else 1.0 for t in range(27)])
+        row_priors.append(priors_p)
 
     if len(row_targets) == 1:
         # 场上已无其他在场对手的自由暗牌 -> 剩余 pool 全在牌墙

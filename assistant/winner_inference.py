@@ -5,6 +5,8 @@
 就是他手里可能的全部组合(计数档)。每个组合按"这些牌还剩几张"加权,得到每种牌在他手里的概率(概率档)。
 
 枚举按花色拆开:面子和对子都不跨花色,每门花色内的组合数很小且可缓存,再用 numpy 做跨花色的笛卡尔积。
+当总组合数超过 ENUM_LIMIT 时,不展开完整矩阵,而是通过分花色动态规划(DP)线性计算精确边缘期望、
+持牌概率与交集必然持有张数。
 """
 from __future__ import annotations
 
@@ -18,7 +20,7 @@ from assistant.counting import TileCounts
 from assistant.state import AssistantState
 from assistant.tiles import SUIT_ORDER, tidx
 
-ENUM_LIMIT = 20_000  # 单人可能组合超过这个数就不展开(信息量也很低)
+ENUM_LIMIT = 20_000  # 单人可能组合超过这个数就不展开(改用分花色 DP 算精确边缘分布)
 JOINT_LIMIT = 400_000  # 两名胡牌者联合过滤的组合对上限
 
 STATUS_COMPLETE = "complete"
@@ -145,6 +147,53 @@ def _cartesian(allowed: list[int], arrays: list[np.ndarray]) -> np.ndarray:
     return out
 
 
+def _build_suit_groups(
+    win_index: int,
+    fixed_melds: int,
+    void_suit: str | None,
+    unseen: tuple[int, ...],
+    floor: tuple[int, ...] | None = None,
+) -> tuple[list[int], list[list[np.ndarray]]] | None:
+    """构建按花色拆分的合法配置组列表(不展开笛卡尔积)。返回 (allowed_suits, groups) 或 None(无合法组合)。"""
+    allowed = [s for s in range(3) if void_suit is None or SUIT_ORDER[s] != void_suit]
+    win_suit, _ = divmod(win_index, 9)
+    if win_suit not in allowed or not 0 <= fixed_melds <= 4:
+        return None
+    caps = list(unseen)
+    caps[win_index] += 1  # 完整暗牌 = H + 亮出的胡牌张
+    need = list(floor) if floor is not None else [0] * 27
+    need[win_index] += 1  # 胡牌张所在花色必须含这张
+    if any(need[t] for s in range(3) if s not in allowed for t in range(s * 9, (s + 1) * 9)):
+        return None  # 一定有的牌落在他的缺门里,不可能胡
+
+    suit_caps = {s: tuple(caps[s * 9 : (s + 1) * 9]) for s in allowed}
+    suit_need = {s: np.asarray(need[s * 9 : (s + 1) * 9], dtype=np.int64) for s in allowed}
+
+    def suit_lists(raw):
+        lists = []
+        for s, configs in zip(allowed, raw):
+            low = suit_need[s]
+            if low.any() and len(configs):
+                configs = configs[(configs >= low).all(axis=1)]
+            if not len(configs):
+                return None
+            lists.append(configs)
+        return lists
+
+    groups: list[list[np.ndarray]] = []
+    for meld_split in _compositions(4 - fixed_melds, len(allowed)):
+        for pair_pos in range(len(allowed)):
+            lists = suit_lists([_suit_standard_array(suit_caps[s], meld_split[j], j == pair_pos) for j, s in enumerate(allowed)])
+            if lists is not None:
+                groups.append(lists)
+    if fixed_melds == 0:
+        for pair_split in _compositions(7, len(allowed)):
+            lists = suit_lists([_suit_pair_array(suit_caps[s], pair_split[j]) for j, s in enumerate(allowed)])
+            if lists is not None:
+                groups.append(lists)
+    return allowed, groups
+
+
 @lru_cache(maxsize=256)
 def _enumerate_hidden_hands_cached(
     win_index: int,
@@ -219,6 +268,101 @@ def enumerate_hidden_hands(
     allowed_caps = tuple((s, tuple(caps[s * 9 : (s + 1) * 9])) for s in allowed)
     allowed_need = tuple((s, tuple(need[s * 9 : (s + 1) * 9])) for s in allowed)
     return _enumerate_hidden_hands_cached(win_index, fixed_melds, void_suit, allowed_caps, limit, allowed_need)
+
+
+def _dp_suit_marginals(
+    win_index: int,
+    fixed_melds: int,
+    void_suit: str | None,
+    caps: tuple[int, ...],
+    pool: np.ndarray,
+    own_floor: np.ndarray,
+    deduced_floor: np.ndarray,
+) -> tuple[tuple[int, ...], tuple[float, ...], tuple[float, ...]] | None:
+    """分花色动态规划:在不展开跨花色笛卡尔积的情况下,线性时间计算精确边缘期望、持牌概率与交集下限。"""
+    floor_arg = tuple(int(x) for x in deduced_floor) if deduced_floor.any() else None
+    built = _build_suit_groups(win_index, fixed_melds, void_suit, caps, floor_arg)
+    if built is None:
+        return None
+    allowed, groups = built
+    if not groups:
+        return None
+
+    win_suit, win_rank = divmod(win_index, 9)
+    pool_by_suit = {s: pool[s * 9 : (s + 1) * 9] for s in allowed}
+    floor_by_suit = {s: own_floor[s * 9 : (s + 1) * 9] for s in allowed}
+
+    # 按单门配置数组 id 缓存该门的 (Z, E_vec, H_vec, min_vec), 避免跨组重复算同一数组
+    suit_stats_cache: dict[tuple[int, int], tuple[float, np.ndarray, np.ndarray, np.ndarray] | None] = {}
+
+    def eval_suit(s: int, arr: np.ndarray) -> tuple[float, np.ndarray, np.ndarray, np.ndarray] | None:
+        key = (s, id(arr))
+        cached = suit_stats_cache.get(key)
+        if cached is not None or key in suit_stats_cache:
+            return cached
+        # 转成暗手张数(扣除亮出的胡牌张)
+        if s == win_suit:
+            hidden_arr = arr.copy()
+            hidden_arr[:, win_rank] -= 1
+        else:
+            hidden_arr = arr
+        need_arr = np.maximum(hidden_arr - floor_by_suit[s][None, :], 0)
+        u_s = pool_by_suit[s]
+        # 若某张牌需求超过 pool, C(u, k) 会是 0
+        if (need_arr > u_s[None, :]).any(axis=1).all():
+            suit_stats_cache[key] = None
+            return None
+        valid_mask = ~(need_arr > u_s[None, :]).any(axis=1)
+        valid_hidden = hidden_arr[valid_mask]
+        valid_need = need_arr[valid_mask]
+        w = _COMB[u_s[None, :], valid_need].prod(axis=1)
+        nz = w > 0
+        if not nz.any():
+            suit_stats_cache[key] = None
+            return None
+        w = w[nz]
+        valid_hidden = valid_hidden[nz]
+        z = float(w.sum())
+        e_vec = w @ valid_hidden
+        h_vec = w @ (valid_hidden >= 1)
+        m_vec = valid_hidden.min(axis=0)
+        res = (z, e_vec, h_vec, m_vec)
+        suit_stats_cache[key] = res
+        return res
+
+    total_z = 0.0
+    total_e = np.zeros(27, dtype=np.float64)
+    total_h = np.zeros(27, dtype=np.float64)
+    certain_min = np.full(27, 4, dtype=np.int64)
+    has_valid_group = False
+
+    for lists in groups:
+        stats = [eval_suit(s, arr) for s, arr in zip(allowed, lists)]
+        if any(st is None for st in stats):
+            continue
+        has_valid_group = True
+        zs = [st[0] for st in stats]  # type: ignore[index]
+        z_group = math.prod(zs)
+        total_z += z_group
+        for j, (s, st) in enumerate(zip(allowed, stats)):
+            _, e_vec, h_vec, m_vec = st  # type: ignore[misc]
+            other_z = math.prod(zs[k] for k in range(len(allowed)) if k != j)
+            sl = slice(s * 9, (s + 1) * 9)
+            total_e[sl] += e_vec * other_z
+            total_h[sl] += h_vec * other_z
+            certain_min[sl] = np.minimum(certain_min[sl], m_vec)
+
+    if not has_valid_group or total_z <= 0.0:
+        return None
+
+    for s in range(3):
+        if s not in allowed:
+            certain_min[s * 9 : (s + 1) * 9] = 0
+
+    certain_out = tuple(max(int(deduced_floor[t]), int(certain_min[t])) for t in range(27))
+    expected_out = tuple(float(x / total_z) for x in total_e)
+    hold_out = tuple(min(1.0, max(0.0, float(x / total_z))) for x in total_h)
+    return certain_out, expected_out, hold_out
 
 
 def _ways(unseen, hands: np.ndarray) -> np.ndarray:
@@ -373,25 +517,49 @@ def infer_winners(
     unseen = np.asarray(counts.unseen, dtype=np.int64)
     floors = floors or {}
     zero = np.zeros(27, dtype=np.int64)
-    floor_of = {seat: np.asarray(f, dtype=np.int64) for seat, f in floors.items()}
-    total_floor = sum(floor_of.values(), zero)
-    pool = np.maximum(unseen - total_floor, 0)  # 随机分布的部分
+    base_floor_of = {seat: np.asarray(f, dtype=np.int64) for seat, f in floors.items()}
+
+    # 确定档不动点传播: 多名已胡者中, 一人新锁定的必然持有牌会收紧其他人的 caps, 可能触发进一步收缩
+    winner_seats = [r.seat for r in state.wins if r.seat != state.perspective]
+    cur_certain_of: dict[int, np.ndarray] = {s: base_floor_of.get(s, zero).copy() for s in winner_seats}
+    active_opp_floor = sum((f for s, f in base_floor_of.items() if s not in winner_seats), zero)
+
     pending = []
-    for record in state.wins:
-        if record.seat == state.perspective:
-            continue
-        view = state.players[record.seat]
-        own_floor = floor_of.get(record.seat, zero)
-        if record.tile is None:
-            pending.append((record, view, STATUS_UNKNOWN_TILE, _EMPTY, own_floor, own_floor, None, ()))
-            continue
-        caps = tuple(int(x) for x in np.maximum(unseen - (total_floor - own_floor), 0))
-        win_idx = tidx(record.tile)
-        deduced_floor, win_range = _deduce_from_win_tile(win_idx, caps, view.void_suit, own_floor)
-        cannot = _impossible_in_complete_hand(caps, view.void_suit, own_floor, win_idx)
-        floor_arg = tuple(int(x) for x in deduced_floor) if deduced_floor.any() else None
-        status, cands = enumerate_hidden_hands(win_idx, len(view.melds), view.void_suit, caps, enum_limit, floor_arg)
-        pending.append((record, view, status, cands, own_floor, deduced_floor, win_range, cannot))
+    for _pass in range(4):
+        pending = []
+        changed = False
+        total_locked = active_opp_floor + sum(cur_certain_of.values(), zero)
+        for record in state.wins:
+            if record.seat == state.perspective:
+                continue
+            view = state.players[record.seat]
+            own_floor = base_floor_of.get(record.seat, zero)
+            known_self = cur_certain_of[record.seat]
+            if record.tile is None:
+                pending.append((record, view, STATUS_UNKNOWN_TILE, _EMPTY, own_floor, known_self, None, ()))
+                continue
+            other_locked = total_locked - known_self
+            caps = tuple(int(x) for x in np.maximum(unseen - other_locked, 0))
+            win_idx = tidx(record.tile)
+            deduced_floor, win_range = _deduce_from_win_tile(win_idx, caps, view.void_suit, known_self)
+            cannot = _impossible_in_complete_hand(caps, view.void_suit, known_self, win_idx)
+            floor_arg = tuple(int(x) for x in deduced_floor) if deduced_floor.any() else None
+            status, cands = enumerate_hidden_hands(win_idx, len(view.melds), view.void_suit, caps, enum_limit, floor_arg)
+            if status == STATUS_COMPLETE and len(cands) > 0:
+                # 若完整枚举得出更紧的确定下限, 更新 cur_certain_of 供下一轮传播
+                tighter = np.maximum(deduced_floor, cands.min(axis=0))
+            else:
+                tighter = deduced_floor
+            if (tighter > known_self).any():
+                cur_certain_of[record.seat] = tighter
+                changed = True
+            pending.append((record, view, status, cands, own_floor, deduced_floor, win_range, cannot))
+        if not changed or len(winner_seats) <= 1:
+            break
+
+    # 使用收敛后的锁定牌计算随机池
+    total_floor = sum(base_floor_of.values(), zero)
+    pool = np.maximum(unseen - total_floor, 0)
 
     complete = [item for item in pending if item[2] == STATUS_COMPLETE]
     joint_weights: dict[int, np.ndarray] = {}
@@ -428,6 +596,55 @@ def infer_winners(
             results.append(
                 _build(record.seat, record.tile, view.hidden_count, cands, weights, joint, cannot, win_range)
             )
+        elif status == STATUS_TOO_MANY and record.tile is not None:
+            # 组合超过 ENUM_LIMIT 时用分花色 DP 算精确边缘期望、持牌概率与交集必然持有张数
+            other_certain = sum(
+                (cur_certain_of[s] for s in winner_seats if s != record.seat),
+                active_opp_floor,
+            )
+            dp_caps = tuple(int(x) for x in np.maximum(unseen - other_certain, 0))
+            dp_pool = np.maximum(unseen - other_certain - own_floor, 0)
+            dp_res = _dp_suit_marginals(
+                tidx(record.tile),
+                len(view.melds),
+                view.void_suit,
+                dp_caps,
+                dp_pool,
+                own_floor,
+                deduced_floor,
+            )
+            if dp_res is not None:
+                dp_certain, dp_expected, dp_hold = dp_res
+                results.append(
+                    WinnerInference(
+                        record.seat,
+                        record.tile,
+                        view.hidden_count,
+                        STATUS_TOO_MANY,
+                        certain=dp_certain,
+                        expected=dp_expected,
+                        hold_prob=dp_hold,
+                        cannot=cannot,
+                        win_range=win_range,
+                    )
+                )
+            else:
+                extra_deduced = np.maximum(deduced_floor - own_floor, 0)
+                pool_adj = np.maximum(pool - extra_deduced, 0)
+                results.append(
+                    WinnerInference(
+                        record.seat,
+                        record.tile,
+                        view.hidden_count,
+                        status,
+                        certain=tuple(int(x) for x in deduced_floor),
+                        expected=_proportional_expected(
+                            view.hidden_count, view.void_suit, pool_adj, deduced_floor, cannot
+                        ),
+                        cannot=cannot,
+                        win_range=win_range,
+                    )
+                )
         else:
             extra_deduced = np.maximum(deduced_floor - own_floor, 0)
             pool_adj = np.maximum(pool - extra_deduced, 0)

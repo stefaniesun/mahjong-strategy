@@ -101,12 +101,14 @@ def _remaining_section(
     counts: TileCounts,
     winners: list[WinnerInference],
     floors: dict | None = None,
+    opp_reads: dict[int, OpponentRead] | None = None,
+    endgame_enums: dict | None = None,
 ) -> tuple[list[dict], list[dict], list[Finding]]:
     from assistant.tiles import SUIT_ORDER, suit_label
 
     breakdown = seen_breakdown(state)
     pool, pool_total = random_pool(counts, winners, floors)
-    wall_exp, winner_exp, active_opp_exp = estimate_wall_expected(state, counts, winners, floors)
+    wall_exp, winner_exp, active_opp_exp = estimate_wall_expected(state, counts, winners, floors, opp_reads=opp_reads, endgame_enums=endgame_enums)
     certain_locked = [sum(inf.certain[t] for inf in winners) for t in range(27)]
     # 换牌已知: 你换给某家的牌, 只要没从他手里出来(打出/碰杠/被抢杠), 就一定还捏在他暗手里。
     # 这是张数守恒的严格下限, 和"已胡者100%锁定"一样确定, 所以同样要从未定位张数里扣掉。
@@ -481,7 +483,7 @@ def analyze(state: AssistantState) -> Report:
             state, counts, winners, floors, reads=opp_reads, enums=endgame_enums
         )
         report.winner_items, sections["winners"] = _winner_section(state, winners)
-        report.remaining_rows, report.suit_inference, sections["remaining"] = _remaining_section(state, counts, winners, floors)
+        report.remaining_rows, report.suit_inference, sections["remaining"] = _remaining_section(state, counts, winners, floors, opp_reads=opp_reads, endgame_enums=endgame_enums)
         if not state.me.won and state.own_hand:
             report.danger_rows, danger_findings = analyze_danger(
                 state, counts, winners, floors, opponent_reads=opp_reads, endgame_enums=endgame_enums
@@ -505,7 +507,7 @@ def analyze(state: AssistantState) -> Report:
                     )
             sections["danger"] = read_findings + danger_findings
             report.own_info, sections["own_hand"] = analyze_own_hand(
-                state, counts, winners=winners, floors=floors, danger_rows=report.danger_rows, opp_reads=opp_reads
+                state, counts, winners=winners, floors=floors, danger_rows=report.danger_rows, opp_reads=opp_reads, endgame_enums=endgame_enums
             )
         sections["alerts"] = build_alerts(
             state,

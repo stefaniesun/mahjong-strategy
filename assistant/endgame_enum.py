@@ -146,8 +146,9 @@ def _enumerate_single_opponent(
                 other_floor[t] += fl[t]
     avail_pool = [max(0.0, counts.unseen[t] - winner_exp[t] - other_floor[t] - own_floor_arr[t]) for t in range(27)]
 
-    # 行为过滤集合: 刚打出的最后一张 / 现物与手牌未变放过牌
+    # 行为过滤集合: 刚打出的最后一张 / 物理不能胡 / 现物与手牌未变放过牌
     last_disc_idx = tidx(opp.discards[-1]) if opp.discards else None
+    cannot_win_set = {tidx(t) for t in opp.cannot_win_since_tedashi}
     passed_set = {tidx(t) for t in opp.passed_since_tedashi}
     river_set = {tidx(t) for t in opp.river}
 
@@ -184,7 +185,9 @@ def _enumerate_single_opponent(
             if not all((w // 9) == flush_suit_idx for w in wait_list):
                 is_pure_flush = False
 
-        if last_disc_idx is not None and ((w_mask >> last_disc_idx) & 1):
+        if cannot_win_set and any(w in cannot_win_set for w in wait_list):
+            wt *= 0.002 if all(w in cannot_win_set for w in wait_list) else 0.008  # 物理上不能胡这张牌
+        elif last_disc_idx is not None and ((w_mask >> last_disc_idx) & 1):
             wt *= 0.04  # 刚打出的牌极少恰好是自己正在听的牌
         elif all((w in passed_set or w in river_set) for w in wait_list):
             wt *= 0.05  # 全部听口均为现物或过庄放过牌

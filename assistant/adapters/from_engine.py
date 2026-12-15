@@ -59,6 +59,7 @@ def build_state(
                 hidden_count=hidden,
                 discard_tsumogiri=tuple(recorder.discard_tsumogiri[seat]),
                 passed_since_tedashi=tuple(sorted(recorder.passed_since_tedashi[seat])),
+                cannot_win_since_tedashi=tuple(sorted(recorder.cannot_win_since_tedashi[seat])),
             )
         )
 
