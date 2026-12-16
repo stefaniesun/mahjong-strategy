@@ -1,0 +1,39 @@
+[cache] epoch 1: 60 shards, 2095496 samples, 2481.9s
+epoch 01/15 | train_nf=0.6678 | val_nf=0.7139 | val_vloss=0.1273 | lr=5.00e-04 | 2545.25s
+[cache] epoch 2: 60 shards, 2095496 samples, 2490.1s
+epoch 02/15 | train_nf=0.7504 | val_nf=0.7607 | val_vloss=0.1208 | lr=4.91e-04 | 2553.24s
+[cache] epoch 3: 60 shards, 2095496 samples, 2512.0s
+epoch 03/15 | train_nf=0.7858 | val_nf=0.7801 | val_vloss=0.1205 | lr=4.70e-04 | 2576.94s
+[cache] epoch 4: 60 shards, 2095496 samples, 2503.4s
+epoch 04/15 | train_nf=0.8065 | val_nf=0.7839 | val_vloss=0.1228 | lr=4.39e-04 | 2566.89s
+[cache] epoch 5: 60 shards, 2095496 samples, 2511.5s
+epoch 05/15 | train_nf=0.8240 | val_nf=0.7912 | val_vloss=0.1232 | lr=3.98e-04 | 2574.58s
+[cache] epoch 6: 60 shards, 2095496 samples, 2514.3s
+epoch 06/15 | train_nf=0.8413 | val_nf=0.7982 | val_vloss=0.1240 | lr=3.51e-04 | 2577.91s
+[cache] epoch 7: 60 shards, 2095496 samples, 2476.9s
+epoch 07/15 | train_nf=0.8583 | val_nf=0.8002 | val_vloss=0.1213 | lr=2.99e-04 | 2539.45s
+[cache] epoch 8: 60 shards, 2095496 samples, 2501.6s
+epoch 08/15 | train_nf=0.8754 | val_nf=0.8034 | val_vloss=0.1228 | lr=2.45e-04 | 2566.94s
+[cache] epoch 9: 60 shards, 2095496 samples, 2497.7s
+epoch 09/15 | train_nf=0.8927 | val_nf=0.8054 | val_vloss=0.1236 | lr=1.91e-04 | 2564.1s
+[cache] epoch 10: 60 shards, 2095496 samples, 2491.5s
+epoch 10/15 | train_nf=0.9092 | val_nf=0.8091 | val_vloss=0.1218 | lr=1.40e-04 | 2560.05s
+[cache] epoch 11: 60 shards, 2095496 samples, 2492.8s
+epoch 11/15 | train_nf=0.9233 | val_nf=0.8074 | val_vloss=0.1216 | lr=9.54e-05 | 2561.53s
+[cache] epoch 12: 60 shards, 2095496 samples, 2502.3s
+epoch 12/15 | train_nf=0.9353 | val_nf=0.8088 | val_vloss=0.1205 | lr=5.83e-05 | 2572.97s
+[cache] epoch 13: 60 shards, 2095496 samples, 2496.9s
+epoch 13/15 | train_nf=0.9432 | val_nf=0.8101 | val_vloss=0.1199 | lr=3.09e-05 | 2568.94s
+[cache] epoch 14: 60 shards, 2095496 samples, 2495.9s
+epoch 14/15 | train_nf=0.9466 | val_nf=0.8126 | val_vloss=0.1192 | lr=1.46e-05 | 2568.11s
+[cache] epoch 15: 60 shards, 2095496 samples, 2480.7s
+epoch 15/15 | train_nf=0.9483 | val_nf=0.8116 | val_vloss=0.1188 | lr=1.00e-05 | 2552.78s
+{
+  "samples": 30000.0,
+  "total_loss": 1.0282935791651409,
+  "policy_loss": 0.5573379691759746,
+  "value_loss": 0.12877973678509394,
+  "aux_loss": 1.462535519917806,
+  "top1_accuracy": 0.9263666666666667,
+  "non_forced_accuracy": 0.814463295817235
+}
