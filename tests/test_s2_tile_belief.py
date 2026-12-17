@@ -321,3 +321,32 @@ def test_learned_belief_rejects_mismatched_encoder_version(tmp_path):
     )
     with pytest.raises(ValueError, match="input_size"):
         LearnedBelief(model_path=str(bad))
+
+
+def test_oracle_tile_locations_handles_multi_robber_pending_rob_kong():
+    from engine.hand import Hand
+    from engine.meld import Meld, MeldKind
+    from engine.state import GameState, PendingRobKong, WinRecord
+    from engine.tiles import Suit, full_wall, parse_tile
+    from state.tile_belief import generate_belief_labels
+
+    # 多家抢杠胡中间态: 座位2已抢杠胡5W, 座位0(当前决策者)待响应抢杠胡, 座位1手牌里5W尚未移除
+    t5 = parse_tile("5W")
+    wall = [t for t in full_wall() if t != t5]
+    hands = [Hand() for _ in range(4)]
+    hands[1].melds.append(Meld(MeldKind.PONG, (t5, t5, t5), exposed=True, from_player=0))
+    hands[1].add(t5)
+    gs = GameState(
+        hands=hands,
+        wall=wall,
+        phase="play",
+        void_suits=[Suit.BING] * 4,
+        won=[False, False, True, False],
+        win_records=[None, None, WinRecord(tile=t5, kind="rob_kong", from_player=1), None],
+        pending_rob_kong=PendingRobKong(kong_player=1, tile=t5, winners=[0], robbers=[2]),
+    )
+    ps = from_engine(gs, player_id=0)
+    labels = generate_belief_labels(gs, ps)
+    loc = labels["tile_locations"]
+    assert loc["mask"][t5.index] is False
+    assert loc["counts"][t5.index] == [0, 0, 0, 0]

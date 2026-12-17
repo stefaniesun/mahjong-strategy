@@ -63,4 +63,10 @@ def hidden_hand_tiles(engine_state: GameState, player: int) -> list[Tile]:
     revealed = revealed_win_tile(engine_state, player)
     if revealed is not None and engine_state.win_records[player].kind == "self_draw":
         tiles.remove(revealed)  # 自摸的那张还在引擎手牌里;抢杠胡、点炮胡的胡牌张不在
+    pending_rob = engine_state.pending_rob_kong
+    if pending_rob is not None and pending_rob.kong_player == player and pending_rob.robbers:
+        # 多家抢杠胡中间态:首名抢杠者已通过 revealed_win_tile 亮出这张补杠牌,
+        # 引擎要等全部抢杠者响应完毕才从杠者手牌移除,此处扣除避免同一张牌被双算为 visible+hidden
+        if pending_rob.tile in tiles:
+            tiles.remove(pending_rob.tile)
     return tiles
