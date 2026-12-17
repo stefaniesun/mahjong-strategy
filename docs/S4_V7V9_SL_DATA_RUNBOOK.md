@@ -43,15 +43,18 @@ python tools/generate_s4v2_dagger_data.py \
 
 ```bash
 python tools/train_s4_v2.py \
+  --arch tile_centric \
   --data-dir outputs/s4_v7v9_zoo_data/shards \
   --manifest outputs/s4_v7v9_zoo_data/manifest.json \
   --extra-data-dir outputs/s4_v2_dagger_r1 \
-  --output-dir cloud_outputs/s4_v2_v6_dagger \
+  --output-dir cloud_outputs/s4_v2_tile_v6_dagger \
   --cache-dir /tmp/s4_v2_v6_cache \
   --encoder-version v6 \
   --profile-mode clean \
-  --hidden-size 512 \
-  --residual-blocks 6 \
+  --d-model 256 \
+  --conv-blocks 3 \
+  --transformer-layers 3 \
+  --num-heads 8 \
   --epochs 15 \
   --device auto \
   --pipeline cached \

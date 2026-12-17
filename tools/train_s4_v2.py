@@ -46,6 +46,7 @@ from learning.datasets.dataset_builder import (
 )
 from learning.models.belief_net import set_torch_seed
 from learning.models.multitask_net import MultiTaskNet, MultiTaskNetConfig
+from learning.models.tile_centric_net import TileCentricNet, TileCentricNetConfig
 from learning.training.train_belief import belief_batch_from_samples
 from selfplay.data_recorder import DecisionRecord
 from state.action_space import action_space_size, action_to_index
@@ -65,12 +66,17 @@ class S4V2Config:
     data_dir: Path
     manifest: Path
     output_dir: Path
+    arch: str = "tile_centric"
     encoder_version: str = ENCODER_V6_VERSION
     profile_mode: str = "clean"
     seed: int = 20261215
     batch_size: int = 512
     hidden_size: int = 512
     residual_blocks: int = 6
+    d_model: int = 256
+    conv_blocks: int = 3
+    transformer_layers: int = 3
+    num_heads: int = 8
     dropout: float = 0.05
     learning_rate: float = 5e-4
     min_learning_rate: float = 1e-5
@@ -436,15 +442,30 @@ def run(config: S4V2Config) -> dict[str, Any]:
     probe = _encode_records_to_arrays([first_record], config.seed, 0, config.profile_mode, config.encoder_version)
     input_size = int(probe["features"].shape[1])
 
-    model_config = MultiTaskNetConfig(
-        input_size=input_size,
-        action_size=action_space_size(),
-        hidden_size=config.hidden_size,
-        residual_blocks=config.residual_blocks,
-        dropout=config.dropout,
-        encoder_version=config.encoder_version,
-    )
-    model = MultiTaskNet(model_config).to(device)
+    if config.arch == "tile_centric":
+        arch_tag = "tile_centric_s4_v2"
+        model_config = TileCentricNetConfig(
+            input_size=input_size,
+            action_size=action_space_size(),
+            d_model=config.d_model,
+            conv_blocks=config.conv_blocks,
+            transformer_layers=config.transformer_layers,
+            num_heads=config.num_heads,
+            dropout=config.dropout,
+            encoder_version=config.encoder_version,
+        )
+        model = TileCentricNet(model_config).to(device)
+    else:
+        arch_tag = "multitask_s4_v2"
+        model_config = MultiTaskNetConfig(
+            input_size=input_size,
+            action_size=action_space_size(),
+            hidden_size=config.hidden_size,
+            residual_blocks=config.residual_blocks,
+            dropout=config.dropout,
+            encoder_version=config.encoder_version,
+        )
+        model = MultiTaskNet(model_config).to(device)
     if config.resume_from is not None:
         ckpt = torch.load(config.resume_from, map_location=device)
         model.load_state_dict(ckpt["state_dict"])
@@ -542,7 +563,7 @@ def run(config: S4V2Config) -> dict[str, Any]:
         )
 
         payload = {
-            "architecture": "multitask_s4_v2",
+            "architecture": arch_tag,
             "model_config": asdict(model.config),
             "encoder_version": config.encoder_version,
             "score_scale": SCORE_SCALE,
@@ -566,7 +587,7 @@ def run(config: S4V2Config) -> dict[str, Any]:
     if not config.keep_cache:
         shutil.rmtree(cache_dir, ignore_errors=True)
     report = {
-        "architecture": "multitask_s4_v2",
+        "architecture": arch_tag,
         "encoder_version": config.encoder_version,
         "profile_mode": config.profile_mode,
         "config": _config_dict(config),
@@ -610,12 +631,17 @@ def _parse_args() -> S4V2Config:
     parser.add_argument("--data-dir", type=Path, default=Path("outputs/s4_v7v9_zoo_data/shards"))
     parser.add_argument("--manifest", type=Path, default=Path("outputs/s4_v7v9_zoo_data/manifest.json"))
     parser.add_argument("--output-dir", type=Path, default=Path("cloud_outputs/s4_v2_v7v9"))
+    parser.add_argument("--arch", choices=("tile_centric", "mlp"), default="tile_centric", help="模型骨架: tile_centric (Suit-CNN + Tile-Transformer) 或 mlp")
     parser.add_argument("--encoder-version", choices=("v4", "v5", "v6", ENCODER_VERSION, ENCODER_V5_VERSION, ENCODER_V6_VERSION), default=ENCODER_V6_VERSION)
     parser.add_argument("--profile-mode", choices=tuple(PROFILE_MODES.keys()), default="clean")
     parser.add_argument("--seed", type=int, default=20261215)
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--hidden-size", type=int, default=512)
     parser.add_argument("--residual-blocks", type=int, default=6)
+    parser.add_argument("--d-model", type=int, default=256)
+    parser.add_argument("--conv-blocks", type=int, default=3)
+    parser.add_argument("--transformer-layers", type=int, default=3)
+    parser.add_argument("--num-heads", type=int, default=8)
     parser.add_argument("--dropout", type=float, default=0.05)
     parser.add_argument("--learning-rate", type=float, default=5e-4)
     parser.add_argument("--min-learning-rate", type=float, default=1e-5)

@@ -47,7 +47,7 @@ from learning.datasets.dataset_builder import (
     encode_state_for_version,
     resolve_encoder_version,
 )
-from learning.models.multitask_net import MultiTaskNet, MultiTaskNetConfig
+from learning.models.tile_centric_net import build_s4_v2_model_from_checkpoint
 from play.session import next_actor
 from policies.decision_boundary import choose_policy_action
 from policies.rule_policy import RulePolicy
@@ -70,12 +70,10 @@ class _StudentMultiTaskRunner:
 
     def __init__(self, ckpt_path: str) -> None:
         ckpt = torch.load(ckpt_path, map_location="cpu")
-        if ckpt.get("architecture") != "multitask_s4_v2":
-            raise ValueError(f"unsupported student checkpoint architecture: {ckpt.get('architecture')!r}")
-        cfg = MultiTaskNetConfig(**ckpt["model_config"])
-        self.encoder_version = resolve_encoder_version(ckpt.get("encoder_version") or cfg.encoder_version)
-        self.model = MultiTaskNet(cfg)
-        self.model.load_state_dict(ckpt["state_dict"])
+        self.model = build_s4_v2_model_from_checkpoint(ckpt)
+        self.encoder_version = resolve_encoder_version(
+            ckpt.get("encoder_version") or getattr(self.model.config, "encoder_version", None)
+        )
         self.model.eval()
 
     @torch.no_grad()
