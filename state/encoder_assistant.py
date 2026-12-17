@@ -10,10 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from assistant.counting import compute_counts, conservation_errors, run_capability
-from assistant.danger import estimate_wall_expected
+from assistant.danger import estimate_wall_expected, holding_caps, wait_shapes
 from assistant.endgame_enum import enumerate_endgame_opponents
 from assistant.known_holdings import swap_floors
-from assistant.opponent_read import read_all_opponents
+from assistant.opponent_read import estimate_dealin_prob, read_all_opponents
 from assistant.state import AssistantState, MeldView, PlayerView, SwapInfo, WinRecord
 from assistant.tiles import SUIT_ORDER
 from assistant.winner_inference import infer_winners
@@ -29,6 +29,9 @@ _PHASE_MAP = {
 }
 
 
+_OPP_THREAT_WIDTH = 11  # per relative opponent (3 opponents -> 33 dims)
+
+
 @dataclass(frozen=True)
 class AssistantEncoderFeatures:
     winner_certain: tuple[float, ...]  # 27
@@ -38,6 +41,12 @@ class AssistantEncoderFeatures:
     opp_max_wait_prob: tuple[float, ...]  # 27
     run_capable: tuple[float, ...]  # 27
     swap_floor: tuple[float, ...]  # 27
+    # v6 mid-game defense & opponent threat features
+    tile_safe_all: tuple[float, ...]  # 27 (1.0 if 100% safe against all active opponents)
+    tile_max_dealin_prob: tuple[float, ...]  # 27 (max calibrated deal-in prob across active opps)
+    tile_total_dealin_prob: tuple[float, ...]  # 27 (1 - prod(1 - p_i), captures multi-ron/重赔 risk)
+    opp_threats: tuple[float, ...]  # 33 (3 relative opps x 11 threat/tenpai/flush features)
+    active_opp_ratio: float  # active opponents / 3.0
     available: bool
     confidence: float
 
@@ -52,6 +61,11 @@ def _empty_features(confidence: float = 0.0) -> AssistantEncoderFeatures:
         opp_max_wait_prob=zeros,
         run_capable=zeros,
         swap_floor=zeros,
+        tile_safe_all=zeros,
+        tile_max_dealin_prob=zeros,
+        tile_total_dealin_prob=zeros,
+        opp_threats=(0.0,) * (3 * _OPP_THREAT_WIDTH),
+        active_opp_ratio=0.0,
         available=False,
         confidence=confidence,
     )
@@ -240,6 +254,73 @@ def extract_assistant_features(state: S2ProtocolState) -> AssistantEncoderFeatur
             if em.exact_wait_prob[t] > opp_max_wait[t]:
                 opp_max_wait[t] = float(em.exact_wait_prob[t])
 
+    # v6 中盘防守与对手威胁特征 (每张牌 100% 安全 / 最大点炮率 / 联合多响风险 + 三家听牌/清一色/碰碰胡预警)
+    active_opps = [p for p in ast.players if p.seat != ast.perspective and not p.won]
+    caps_by_seat = {p.seat: holding_caps(ast, counts, winners, p, floors) for p in active_opps}
+
+    tile_safe_all = [1.0] * _TILE_COUNT
+    tile_max_dealin = [0.0] * _TILE_COUNT
+    tile_no_dealin_prod = [1.0] * _TILE_COUNT
+
+    for p in active_opps:
+        seat = p.seat
+        oread = opp_reads.get(seat)
+        if oread is None or oread.holds_known_void:
+            continue
+        caps = caps_by_seat[seat]
+        em = enums.get(seat)
+        for t in range(_TILE_COUNT):
+            # 100% 安全判定: 缺门 / 已知手握缺门牌 / 全部等待形状上限为 0
+            if p.void_suit is not None and SUIT_ORDER[t // 9] == p.void_suit:
+                continue
+            possible_shape = False
+            for _, req in wait_shapes(t):
+                if all(caps[r] > 0 for r in req):
+                    possible_shape = True
+                    break
+            if not possible_shape:
+                continue
+
+            # 该张牌对 seat 非 100% 安全
+            tile_safe_all[t] = 0.0
+            if em is not None:
+                p_deal = float(em.exact_wait_prob[t])
+            else:
+                p_deal, _ = estimate_dealin_prob(t, oread, counts, [])
+            p_deal = min(1.0, max(0.0, p_deal))
+            if p_deal > tile_max_dealin[t]:
+                tile_max_dealin[t] = p_deal
+            tile_no_dealin_prod[t] *= (1.0 - p_deal)
+
+    tile_total_dealin = [min(1.0, max(0.0, 1.0 - prod)) for prod in tile_no_dealin_prod]
+
+    opp_threats: list[float] = []
+    for rel in (1, 2, 3):
+        seat = (ast.perspective + rel) % 4
+        p = ast.players[seat]
+        oread = opp_reads.get(seat)
+        if p.won or oread is None:
+            opp_threats.extend([0.0] * _OPP_THREAT_WIDTH)
+            continue
+        fl_w = (1.0 if oread.flush_level == "strong" else 0.5) if oread.flush_suit == "W" else 0.0
+        fl_t = (1.0 if oread.flush_level == "strong" else 0.5) if oread.flush_suit == "T" else 0.0
+        fl_b = (1.0 if oread.flush_level == "strong" else 0.5) if oread.flush_suit == "B" else 0.0
+        opp_threats.extend(
+            [
+                1.0,
+                min(1.0, max(0.0, float(oread.tenpai_prob))),
+                1.0 if oread.holds_known_void else 0.0,
+                fl_w,
+                fl_t,
+                fl_b,
+                1.0 if oread.toitoi_alert else 0.0,
+                1.0 if oread.early_mid_alert else 0.0,
+                min(1.0, float(oread.n_melds) / 4.0),
+                min(1.0, float(oread.n_kongs) / 4.0),
+                min(1.0, float(oread.trailing_tsumogiri) / 6.0),
+            ]
+        )
+
     def _norm4(arr) -> tuple[float, ...]:
         return tuple(min(1.0, max(0.0, float(x) / 4.0)) for x in arr)
 
@@ -251,6 +332,11 @@ def extract_assistant_features(state: S2ProtocolState) -> AssistantEncoderFeatur
         opp_max_wait_prob=tuple(min(1.0, max(0.0, x)) for x in opp_max_wait),
         run_capable=tuple(1.0 if flag else 0.0 for flag in can_run),
         swap_floor=_norm4(swap_locked),
+        tile_safe_all=tuple(tile_safe_all),
+        tile_max_dealin_prob=tuple(tile_max_dealin),
+        tile_total_dealin_prob=tuple(tile_total_dealin),
+        opp_threats=tuple(opp_threats),
+        active_opp_ratio=min(1.0, len(active_opps) / 3.0),
         available=True,
         confidence=max(0.0, min(1.0, conf)),
     )

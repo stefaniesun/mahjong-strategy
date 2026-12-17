@@ -11,6 +11,7 @@ from state.protocol import ObservationStatus, ObservedValue, S2ProtocolState
 
 ENCODER_VERSION = "s2.v4.encoder.v4"
 ENCODER_V5_VERSION = "s2.v4.encoder.v5"
+ENCODER_V6_VERSION = "s2.v4.encoder.v6"
 
 _TILE_COUNT = 27
 # Sichuan hands have a maximum useful shanten range of eight.
@@ -55,6 +56,11 @@ _V5_EXTRA_SECTION_SPECS: tuple[tuple[str, int, str], ...] = (
     ("swap_floor_features", 29, "27 swap floor locked counts / 4, unknown flag, confidence"),
 )
 
+_V6_EXTRA_SECTION_SPECS: tuple[tuple[str, int, str], ...] = (
+    ("tile_defense_features", 83, "27 100%-safe flags, 27 max deal-in prob, 27 combined multi-ron prob, unknown flag, confidence"),
+    ("opponent_threat_features", 36, "3 relative opps x 11 threat/tenpai/flush/toitoi/meld features, active opp ratio, unknown flag, confidence"),
+)
+
 
 
 @dataclass(frozen=True)
@@ -84,7 +90,7 @@ class EncodedState:
 
 
 def encode_state(state: S2ProtocolState, *, version: str = ENCODER_VERSION) -> EncodedState:
-    if version not in (ENCODER_VERSION, ENCODER_V5_VERSION):
+    if version not in (ENCODER_VERSION, ENCODER_V5_VERSION, ENCODER_V6_VERSION):
         raise ValueError(f"unsupported encoder version: {version!r}")
     values: list[float] = []
     values.extend(_categorical_observed(state.phase, _PHASE_ORDER))
@@ -109,7 +115,7 @@ def encode_state(state: S2ProtocolState, *, version: str = ENCODER_VERSION) -> E
     hand_context = _own_hand_context(state)
     values.extend(_own_hand_shanten(hand_context))
     values.extend(_candidate_discard_features(hand_context))
-    if version == ENCODER_V5_VERSION:
+    if version in (ENCODER_V5_VERSION, ENCODER_V6_VERSION):
         from state.encoder_assistant import extract_assistant_features
 
         af = extract_assistant_features(state)
@@ -126,6 +132,19 @@ def encode_state(state: S2ProtocolState, *, version: str = ENCODER_VERSION) -> E
         values.extend((unk, conf))
         values.extend(af.swap_floor)
         values.extend((unk, conf))
+        if version == ENCODER_V6_VERSION:
+            values.extend(af.tile_safe_all)
+            values.extend(af.tile_max_dealin_prob)
+            values.extend(af.tile_total_dealin_prob)
+            values.extend((unk, conf))
+            values.extend(af.opp_threats)
+            values.append(af.active_opp_ratio)
+            values.extend((unk, conf))
+            return EncodedState(
+                values=tuple(float(value) for value in values),
+                sections=_sections(include_v5=True, include_v6=True),
+                version=ENCODER_V6_VERSION,
+            )
         return EncodedState(
             values=tuple(float(value) for value in values),
             sections=_sections(include_v5=True),
@@ -138,6 +157,9 @@ def encode_state_v5(state: S2ProtocolState) -> EncodedState:
     return encode_state(state, version=ENCODER_V5_VERSION)
 
 
+def encode_state_v6(state: S2ProtocolState) -> EncodedState:
+    return encode_state(state, version=ENCODER_V6_VERSION)
+
 
 def encoding_table() -> list[dict[str, Any]]:
     return [section.__dict__.copy() for section in _sections()]
@@ -145,6 +167,10 @@ def encoding_table() -> list[dict[str, Any]]:
 
 def encoding_table_v5() -> list[dict[str, Any]]:
     return [section.__dict__.copy() for section in _sections(include_v5=True)]
+
+
+def encoding_table_v6() -> list[dict[str, Any]]:
+    return [section.__dict__.copy() for section in _sections(include_v5=True, include_v6=True)]
 
 
 def encoding_size() -> int:
@@ -160,10 +186,18 @@ def encoding_size_v5() -> int:
     return sum(section.size for section in _sections(include_v5=True))
 
 
-def _sections(include_v5: bool = False) -> tuple[EncodingSection, ...]:
+def encoding_size_v6() -> int:
+    return sum(section.size for section in _sections(include_v5=True, include_v6=True))
+
+
+def _sections(include_v5: bool = False, include_v6: bool = False) -> tuple[EncodingSection, ...]:
     offset = 0
     sections: list[EncodingSection] = []
-    specs = _SECTION_SPECS + _V5_EXTRA_SECTION_SPECS if include_v5 else _SECTION_SPECS
+    specs = _SECTION_SPECS
+    if include_v5 or include_v6:
+        specs = specs + _V5_EXTRA_SECTION_SPECS
+    if include_v6:
+        specs = specs + _V6_EXTRA_SECTION_SPECS
     for name, size, description in specs:
         sections.append(EncodingSection(name=name, offset=offset, end=offset + size, size=size, description=description))
         offset += size

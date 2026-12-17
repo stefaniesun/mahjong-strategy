@@ -1,30 +1,16 @@
-# S4 v2 数据生成与训练执行手册（Assistant + v7/v9 + encoder.v5）
+# S4 v2 数据生成、防守特征升级（v6）与 DAgger 纠错手册
 
-本手册是当前唯一的 SL 采数与 S4 v2 训练操作指南，配套规格见 `strategy_S4_supervised_spec.md` 与 `strategy_S5_rl_spec.md`。
+本手册记录当前 S4 v2 监督学习底座的完整采数、训练、缓存加速与 DAgger 纠错流程。
 
-## 1. 数据设计原则
+## 1. 特征版本升级：`s2.v4.encoder.v6`（1209 维）
 
-1. **决策纯度优先（2 Teacher + 2 Opponent 混编）**
-   - 每局随机分配 **2 个导师座位 + 2 个陪练对手座位**（四方位庄闲均衡轮换）。
-   - 只记录导师座位的决策、单局最终结算分（`final_scores`，用于预热 `ValueHead`）与上帝视角 Belief 标签（`labels`，用于辅助头监督）。
-2. **默认阵容（已固化在 `tools/generate_zoo_sl_data.py`）**
-   - 导师池：`v7_winchoice_det`（50%）+ `v9_flush_push_cal_det`（50%）。
-   - 陪练池：`v7_winchoice_rand`、`v9_flush_push_cal_rand`、`v11_astra_rand`、`v6_human_tactics_rand`、`v5_unified_ev_rand`、`v3_goodwait_read_rand`、`s3_plus`。
-3. **原始协议与特征版本解耦**
-   - 落盘为 `s2.v4` 原始协议 `.jsonl.gz` 分片，不含编码向量；未来算牌器或特征编码升级时，同一批棋谱可直接复用，无需重跑 30,000 局。
+在 `encoder.v5`（1090 维，算牌器余牌/赢家 DP/IPF 牌墙/换三张/残局听牌）基础上，新增 **119 维中盘防守与对手威胁特征**：
+- **`tile_defense_features`（83 维）**：27 张牌是否对全部在场对手 100% 安全、27 张牌最大单家校准点炮率（现物/双筋/Kabe壁/清一色/过胡）、27 张牌联合多响风险 `1 - prod(1 - p_i)`（直击重赔）。
+- **`opponent_threat_features`（36 维）**：三家对手各自的在场状态、听牌概率 `tenpai_prob`、已知手握缺门牌、三门清一色威胁、碰碰胡预警、早巡切中张预警、副露数、杠数、连续摸切数及在场对手比例。
 
-## 2. Step 1：8 局采数冒烟自检
+## 2. Step 1：30,000 局基础 SL 数据（已完成可直接复用）
 
-```bash
-python tools/generate_zoo_sl_data.py \
-  --games 8 \
-  --shard-games 4 \
-  --workers 4 \
-  --seed-start 700000 \
-  --out-dir outputs/s4_v7v9_smoke
-```
-
-## 3. Step 2：30,000 局全量采数（约 150 万~230 万条样本）
+原始分片存的是 `s2.v4` 协议状态，切换 `v5 -> v6` **无需重跑 30,000 局**：
 
 ```bash
 python tools/generate_zoo_sl_data.py \
@@ -35,60 +21,48 @@ python tools/generate_zoo_sl_data.py \
   --resume
 ```
 
-中断后重新运行同一命令即可通过 `--resume` 自动续跑未完成分片。
+## 3. Step 2：用当前 `s4_v2` 跑 10,000 局 DAgger（单一 `v7_winchoice_det` 纠错）
 
-## 4. Step 3：训练 S4 v2 单主干多任务底座（`tools/train_s4_v2.py`）
-
-先用 8 局冒烟数据验证端到端训练链路：
+让当前 `s4_v2` 上桌对抗 `v7/v9/v11`，由 `v7_winchoice_det` 在学生真实走偏的局面上给出唯一标准答案：
 
 ```bash
-python tools/train_s4_v2.py \
-  --data-dir outputs/s4_v7v9_smoke/shards \
-  --manifest outputs/s4_v7v9_smoke/manifest.json \
-  --output-dir cloud_outputs/s4_v2_smoke \
-  --encoder-version v5 \
-  --profile-mode clean \
-  --epochs 2 \
-  --eval-samples 200 \
-  --pipeline stream
+python tools/generate_s4v2_dagger_data.py \
+  --student-ckpt <当前best_s4_v2.pt路径> \
+  --teacher v7_winchoice_det \
+  --opponents v7_winchoice_det,v9_flush_push_cal_det,v11_astra_det \
+  --games 10000 \
+  --shard-games 500 \
+  --seed-start 900000 \
+  --out-dir outputs/s4_v2_dagger_r1 \
+  --resume
 ```
 
-正式全量训练（512×6 Pre-LN ResNet + Policy/Value/AuxBelief 三头 + AdamW + Warmup Cosine LR）：
+## 4. Step 3：用 `encoder.v6` + `--reuse-cache` 混合重训 S4 v2（大幅提速）
+
+加上 `--reuse-cache` 后，第 1 轮完成分片编码落盘，后续 14 轮直接复用缓存，15 轮总耗时从 ~10.7 小时压缩到 ~1 小时：
 
 ```bash
 python tools/train_s4_v2.py \
   --data-dir outputs/s4_v7v9_zoo_data/shards \
   --manifest outputs/s4_v7v9_zoo_data/manifest.json \
-  --output-dir cloud_outputs/s4_v2_v7v9 \
-  --encoder-version v5 \
+  --extra-data-dir outputs/s4_v2_dagger_r1 \
+  --output-dir cloud_outputs/s4_v2_v6_dagger \
+  --cache-dir /tmp/s4_v2_v6_cache \
+  --encoder-version v6 \
   --profile-mode clean \
   --hidden-size 512 \
   --residual-blocks 6 \
   --epochs 15 \
   --device auto \
-  --pipeline cached
+  --pipeline cached \
+  --reuse-cache
 ```
 
-产出：
-- `cloud_outputs/s4_v2_v7v9/checkpoints/best_s4_v2.pt`（按验证集 `non_forced_accuracy` 选优，含 `PolicyHead` + `ValueHead` + `AuxBeliefHead`）
-- `cloud_outputs/s4_v2_v7v9/reports/s4_v2_report.md`
+如需保留缓存以便后续调参秒开复训，额外加上 `--keep-cache`。
 
-如需实景 OCR 抗噪分支，从 `best_s4_v2.pt` 轻量微调即可：
+## 5. Step 4：竞技场复测与 S5 v2 准入
 
-```bash
-python tools/train_s4_v2.py \
-  --data-dir outputs/s4_v7v9_zoo_data/shards \
-  --manifest outputs/s4_v7v9_zoo_data/manifest.json \
-  --output-dir cloud_outputs/s4_v2_v7v9_vision \
-  --encoder-version v5 \
-  --profile-mode vision_robust \
-  --resume-from cloud_outputs/s4_v2_v7v9/checkpoints/best_s4_v2.pt \
-  --epochs 3 \
-  --learning-rate 1e-4 \
-  --device auto \
-  --pipeline cached
-```
-
-## 5. Step 4：衔接 S5 v2 PPO
-
-验证 `best_s4_v2.pt` 在千局对战中逼近 `v7/v9` 后，直接加载其 `PolicyHead` 与预热好的 `ValueHead`，按 `strategy_S5_rl_spec.md` 启动 S5 v2 PPO 自我博弈强化学习。
+用同样 600 副牌 × 4 座轮转（2,400 场）对比 `v7/v9/v11`，重点观察：
+- 场均点炮是否从 `0.467` 压回 `~0.40` 区间；
+- 重赔率是否从 `16.1%` 压回 `~10~12%`；
+- 场均净分逼近 `v7/v9` 后，再加载 `best_s4_v2.pt` 的 Policy + Value 双头进入 S5 v2 PPO。

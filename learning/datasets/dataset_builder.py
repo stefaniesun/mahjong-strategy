@@ -10,10 +10,12 @@ from typing import Any
 from state.action_space import action_space_size, action_to_index
 from state.encoder import (
     ENCODER_V5_VERSION,
+    ENCODER_V6_VERSION,
     ENCODER_VERSION,
     EncodedState,
     encode_state,
     encode_state_v5,
+    encode_state_v6,
 )
 from state.observation_degradation import DegradationPipeline, MaskExchange, MaskField, MidGameSnapshot, VisionNoise
 from state.protocol import Beliefs, ObservedValue, S2ProtocolState
@@ -29,11 +31,15 @@ def resolve_encoder_version(encoder_version: str | None) -> str:
         return ENCODER_VERSION
     if encoder_version in ("v5", ENCODER_V5_VERSION):
         return ENCODER_V5_VERSION
+    if encoder_version in ("v6", ENCODER_V6_VERSION):
+        return ENCODER_V6_VERSION
     raise ValueError(f"unsupported encoder_version: {encoder_version}")
 
 
 def encode_state_for_version(state: S2ProtocolState, encoder_version: str = ENCODER_VERSION) -> EncodedState:
     resolved = resolve_encoder_version(encoder_version)
+    if resolved == ENCODER_V6_VERSION:
+        return encode_state_v6(state)
     if resolved == ENCODER_V5_VERSION:
         return encode_state_v5(state)
     return encode_state(state)

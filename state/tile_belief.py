@@ -66,13 +66,17 @@ class LearnedBelief(TileBelief):
         if not states:
             return []
         import torch
-        from state.encoder import encode_state, encode_state_v5, encoding_size_v5
+        from state.encoder import encode_state, encode_state_v5, encode_state_v6, encoding_size_v5, encoding_size_v6
 
         inputs = [_without_beliefs(state) for state in states]
         device = next(self.model.parameters()).device
         model_input_size = getattr(getattr(self.model, "config", None), "input_size", None)
-        use_v5 = model_input_size == encoding_size_v5()
-        encoder_fn = encode_state_v5 if use_v5 else lambda state: encode_state(state, version=self.encoder_version)
+        if model_input_size == encoding_size_v6():
+            encoder_fn = encode_state_v6
+        elif model_input_size == encoding_size_v5():
+            encoder_fn = encode_state_v5
+        else:
+            encoder_fn = lambda state: encode_state(state, version=self.encoder_version)
         features = torch.tensor([encoder_fn(state).values for state in inputs], dtype=torch.float32, device=device)
         with torch.no_grad():
             output = self.model(features)
@@ -145,7 +149,9 @@ class LearnedBelief(TileBelief):
         import torch
         from learning.models.belief_net import BeliefNet, BeliefNetConfig
 
-        sizes = LearnedBelief._encoder_sizes()
+        from state.encoder import ENCODER_V6_VERSION, encoding_size_v6
+
+        sizes = {**LearnedBelief._encoder_sizes(), ENCODER_V6_VERSION: encoding_size_v6()}
         checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
         if not isinstance(checkpoint, dict):
             raise ValueError("belief checkpoint must be a mapping")

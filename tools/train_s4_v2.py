@@ -49,7 +49,7 @@ from learning.models.multitask_net import MultiTaskNet, MultiTaskNetConfig
 from learning.training.train_belief import belief_batch_from_samples
 from selfplay.data_recorder import DecisionRecord
 from state.action_space import action_space_size, action_to_index
-from state.encoder import ENCODER_V5_VERSION, ENCODER_VERSION
+from state.encoder import ENCODER_V5_VERSION, ENCODER_V6_VERSION, ENCODER_VERSION
 
 PROFILE_MODES: dict[str, tuple[tuple[str, ...], tuple[float, ...]]] = {
     "clean": (("perfect", "light_noise"), (0.85, 0.15)),
@@ -65,7 +65,7 @@ class S4V2Config:
     data_dir: Path
     manifest: Path
     output_dir: Path
-    encoder_version: str = ENCODER_V5_VERSION
+    encoder_version: str = ENCODER_V6_VERSION
     profile_mode: str = "clean"
     seed: int = 20261215
     batch_size: int = 512
@@ -85,6 +85,8 @@ class S4V2Config:
     workers: int = 0
     pipeline: str = "cached"
     cache_dir: Path | None = None
+    reuse_cache: bool = False
+    keep_cache: bool = False
     resume_from: Path | None = None
     extra_data_dirs: tuple[str, ...] = ()
 
@@ -280,23 +282,29 @@ def _build_epoch_cache(
     paths: Sequence[Path], config: S4V2Config, epoch: int, cache_dir: Path
 ) -> list[Path]:
     cache_dir.mkdir(parents=True, exist_ok=True)
+    tag = "shared" if config.reuse_cache else f"e{epoch}"
+    out_files = [cache_dir / f"s4v2_{tag}_{idx:03d}.npz" for idx in range(len(paths))]
+    if config.reuse_cache and all(f.is_file() and f.stat().st_size > 0 for f in out_files):
+        print(f"[cache] epoch {epoch + 1}: reusing {len(out_files)} cached shards from {cache_dir}", flush=True)
+        return out_files
     tasks = [
         (
             str(path),
             config.seed,
-            epoch,
-            str(cache_dir / f"s4v2_e{epoch}_{idx:03d}.npz"),
+            0 if config.reuse_cache else epoch,
+            str(out_files[idx]),
             config.profile_mode,
             config.encoder_version,
         )
         for idx, path in enumerate(paths)
+        if not (config.reuse_cache and out_files[idx].is_file() and out_files[idx].stat().st_size > 0)
     ]
     started = time.perf_counter()
     with mp.Pool(processes=config.workers, initializer=_worker_init) as pool:
         results = list(pool.imap(_encode_shard_worker, tasks, chunksize=1))
     total = sum(count for _, count in results)
-    print(f"[cache] epoch {epoch + 1}: {len(results)} shards, {total} samples, {time.perf_counter() - started:.1f}s", flush=True)
-    return [Path(file) for file, _ in results]
+    print(f"[cache] epoch {epoch + 1}: built {len(results)} shards, {total} samples, {time.perf_counter() - started:.1f}s", flush=True)
+    return out_files
 
 
 def _delete_cache(files: Sequence[Path]) -> None:
@@ -507,7 +515,8 @@ def run(config: S4V2Config) -> dict[str, Any]:
                 for k in ("correct", "nf_correct", "nf_count"):
                     agg[k] += stats[k]
 
-        _delete_cache(cache_files)
+        if not config.reuse_cache:
+            _delete_cache(cache_files)
         val_metrics = _evaluate(model, val_arrays, config.batch_size, device, config)
         train_metrics = {
             "epoch": epoch + 1,
@@ -554,7 +563,8 @@ def run(config: S4V2Config) -> dict[str, Any]:
     test_arrays = _encode_records_to_arrays(test_records, config.seed, 1000, config.profile_mode, config.encoder_version)
     test_metrics = _evaluate(model, test_arrays, config.batch_size, device, config)
 
-    shutil.rmtree(cache_dir, ignore_errors=True)
+    if not config.keep_cache:
+        shutil.rmtree(cache_dir, ignore_errors=True)
     report = {
         "architecture": "multitask_s4_v2",
         "encoder_version": config.encoder_version,
@@ -600,7 +610,7 @@ def _parse_args() -> S4V2Config:
     parser.add_argument("--data-dir", type=Path, default=Path("outputs/s4_v7v9_zoo_data/shards"))
     parser.add_argument("--manifest", type=Path, default=Path("outputs/s4_v7v9_zoo_data/manifest.json"))
     parser.add_argument("--output-dir", type=Path, default=Path("cloud_outputs/s4_v2_v7v9"))
-    parser.add_argument("--encoder-version", choices=("v4", "v5", ENCODER_VERSION, ENCODER_V5_VERSION), default=ENCODER_V5_VERSION)
+    parser.add_argument("--encoder-version", choices=("v4", "v5", "v6", ENCODER_VERSION, ENCODER_V5_VERSION, ENCODER_V6_VERSION), default=ENCODER_V6_VERSION)
     parser.add_argument("--profile-mode", choices=tuple(PROFILE_MODES.keys()), default="clean")
     parser.add_argument("--seed", type=int, default=20261215)
     parser.add_argument("--batch-size", type=int, default=512)
@@ -620,6 +630,8 @@ def _parse_args() -> S4V2Config:
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--pipeline", choices=("cached", "stream"), default="cached")
     parser.add_argument("--cache-dir", type=Path, default=None)
+    parser.add_argument("--reuse-cache", action="store_true", help="第 1 轮编码落盘后复用分片缓存, 避免每轮重复跑 CPU 算牌编码")
+    parser.add_argument("--keep-cache", action="store_true", help="训练结束后保留 cache_dir 供后续复训/调参复用")
     parser.add_argument("--resume-from", type=Path, default=None)
     parser.add_argument("--extra-data-dir", action="append", default=[], dest="extra_data_dirs")
     args = vars(parser.parse_args())
