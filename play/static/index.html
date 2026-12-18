@@ -2197,8 +2197,35 @@
       line-height: 1.45;
     }
 
+    .coach-tip {
+      margin-top: 8px;
+      padding: 6px 9px;
+      border-radius: 9px;
+      background: rgba(255, 255, 255, .58);
+      border-left: 3px solid #c58f1a;
+      color: #4f3d1d;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .risk-pill {
+      display: inline-block;
+      margin-left: 4px;
+      padding: 0 5px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 700;
+      vertical-align: middle;
+    }
+
+    .risk-pill.safe { background: rgba(21, 128, 61, .14); color: #15803d; }
+    .risk-pill.low { background: rgba(15, 118, 110, .14); color: #0f766e; }
+    .risk-pill.mid { background: rgba(180, 83, 9, .14); color: #b45309; }
+    .risk-pill.high { background: rgba(185, 28, 28, .14); color: #b91c1c; }
+
     .quick-actions {
       display: flex;
+      flex-wrap: wrap;
       gap: 6px;
       margin-top: 10px;
     }
@@ -3934,6 +3961,45 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
       if (!best || !Number.isFinite(n) || n <= 0) return 0;
       return Math.max(1, Math.round(100 * n / best));
     }
+    function shantenShort(n) {
+      const v = Number(n);
+      if (!Number.isFinite(v)) return '—';
+      if (v <= 0) return '已听牌';
+      return `差${v}步听`;
+    }
+    function riskInfo(prob, safeAll) {
+      if (safeAll) return { cls: 'safe', label: '安全', txt: '铁定不放炮' };
+      const p = Number(prob);
+      if (!Number.isFinite(p)) return { cls: '', label: '', txt: '—' };
+      if (p < 0.05) return { cls: 'low', label: '低险', txt: `${(p * 100).toFixed(1)}%` };
+      if (p < 0.12) return { cls: 'mid', label: '偏险', txt: `${(p * 100).toFixed(1)}%` };
+      return { cls: 'high', label: '高危', txt: `${(p * 100).toFixed(1)}%` };
+    }
+    function riskPillHtml(prob, safeAll) {
+      const r = riskInfo(prob, safeAll);
+      return r.label ? `<span class="risk-pill ${r.cls}">${r.label}</span>` : '';
+    }
+    function buildDiscardCoachTip(top, runnerUp, rep, info) {
+      if (info && info.flush_push) {
+        return `新手提示：这一手稍微退一步是为了冲清一色，目前大约 ${Math.round((info.flush_push_p || 0) * 100)}% 机会成型；怕点炮就改打更稳的牌。`;
+      }
+      if (rep.flags?.defense_conflict && top.tile === rep.flags.defense_conflict.safe) {
+        return `新手提示：场上点炮风险偏高，这手优先“保命防守”，打 ${top.tile} 更稳。`;
+      }
+      if (top.shanten_after <= 0 && top.live > 0) {
+        return `新手提示：打出后就进入听牌，还有 ${top.live} 张有效胡牌在外面，耐心等胡就行。`;
+      }
+      if (runnerUp && Number.isFinite(Number(top.ev_score)) && Number.isFinite(Number(runnerUp.ev_score))) {
+        const best = evBestOf([top, runnerUp]);
+        if (best > 0 && (evIdx(top.ev_score, best) - evIdx(runnerUp.ev_score, best)) <= 4) {
+          return `新手提示：打 ${top.tile} 和 ${runnerUp.tile} 得分几乎一样，按你自己的手感选顺手的就行。`;
+        }
+      }
+      if (top.dealin_prob !== undefined && top.dealin_prob >= 0.12 && !top.safe_all) {
+        return `新手提示：这张是当前相对最划算的选择，但点炮风险偏高（${(top.dealin_prob * 100).toFixed(1)}%），留意下方危险对手。`;
+      }
+      return `新手提示：优先打对牌型用处最小、又不容易放炮的牌，慢慢把向听降到“已听牌”。`;
+    }
     function renderDecisionHero(rep) {
       const d = view.decision;
       if (!d) return `<div class="decision-hero"><div class="eyebrow">当前状态</div><h3>等待牌局推进</h3><div class="reason">AI 正在行动，辅助信息会在需要你决策时更新。</div></div>`;
@@ -3945,12 +4011,16 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
         const extraQuick = o.exp_flush_rate >= 0.15
           ? `<div class="quick-action"><b>${pct(o.exp_flush_rate)}</b>清一色苗</div>`
           : `<div class="quick-action"><b>${o.gift_shape || (o.suit_left + '张')}</b>${o.gift_shape ? '送牌评估' : '该门余牌'}</div>`;
-        return `<div class="decision-hero"><div class="eyebrow">第一优先 · 换三张</div><h3>建议换出 ${minisL(o.tiles)}</h3><div class="reason">${esc(reasonTxt)}</div><div class="quick-actions"><div class="quick-action"><b>${o.exp_shanten ?? o.shanten_rest}</b>${o.exp_shanten !== undefined ? '预计向听' : '留牌向听'}</div><div class="quick-action"><b>${o.exp_void_cnt !== undefined ? o.exp_void_cnt + '张' : o.suit_left}</b>${o.exp_void_cnt !== undefined ? '预计缺门' : '该门余牌'}</div>${extraQuick}</div></div>`;
+        const shVal = o.exp_shanten ?? o.shanten_rest;
+        const swapTip = o.exp_flush_rate >= 0.15
+          ? `新手提示：把杂牌换出去后，有机会往清一色大牌方向发展。`
+          : `新手提示：优先换出最散、最容易定缺的那门花色，尽量别把成套好牌送给对手。`;
+        return `<div class="decision-hero"><div class="eyebrow">第一步 · 换三张</div><h3>建议换出 ${minisL(o.tiles)}</h3><div class="reason">${esc(reasonTxt)}</div><div class="coach-tip">${swapTip}</div><div class="quick-actions"><div class="quick-action"><b>${shantenShort(shVal)}</b>${o.exp_shanten !== undefined ? '换后预计' : '留牌进度'}</div><div class="quick-action"><b>${o.exp_void_cnt !== undefined ? o.exp_void_cnt + '张' : o.suit_left}</b>${o.exp_void_cnt !== undefined ? '预计缺门' : '该门余牌'}</div>${extraQuick}</div></div>`;
       }
       if (d.void?.length && rep.opening_info?.void_v3_options?.length) {
         const o = rep.opening_info.void_v3_options[0];
         const note = o.ctx_note ? `${o.ctx_note} · ` : '';
-        return `<div class="decision-hero"><div class="eyebrow">第一优先 · 定缺 (void_v3)</div><h3>建议定缺 ${esc(o.suit)}</h3><div class="reason">${esc(note + (rep.opening_info.void_v3_criterion || '综合向听、有效进张与换牌流向'))}</div><div class="quick-actions"><div class="quick-action"><b>${o.void_cnt}</b>手里张数</div><div class="quick-action"><b>${o.shanten}</b>其余牌向听</div><div class="quick-action"><b>${o.live}</b>有效进张</div></div></div>`;
+        return `<div class="decision-hero"><div class="eyebrow">第一步 · 定缺</div><h3>建议定缺 ${esc(o.suit)}</h3><div class="reason">${esc(note + (rep.opening_info.void_v3_criterion || '综合手里张数、成牌速度和换牌流向'))}</div><div class="coach-tip">新手提示：选“缺后最快能听牌、手里张数最少”的那门花色，开局后先把这门全打光。</div><div class="quick-actions"><div class="quick-action"><b>${o.void_cnt}张</b>手里这门</div><div class="quick-action"><b>${shantenShort(o.shanten)}</b>其余牌进度</div><div class="quick-action"><b>${o.live}张</b>有效进张</div></div></div>`;
       }
       if (d.void?.length && rep.opening_info?.void_options?.length) {
         const o = rep.opening_info.void_options.slice().sort((a, b) => a.shanten_without - b.shanten_without || a.count - b.count)[0];
@@ -3964,7 +4034,7 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
           const adv = passWinAlert.data.pass_win_advice;
           const ev = adv.ev || {};
           const nums = (ev.ev_pass !== undefined)
-            ? `<div class="quick-actions"><div class="quick-action"><b>${ev.ev_pass}</b>过牌期望分</div><div class="quick-action"><b>${ev.ev_win}</b>直接胡得分</div><div class="quick-action"><b>${Math.round((ev.p_self || 0) * 100)}%</b>自摸概率</div><div class="quick-action"><b>${ev.n_waits}</b>听口活口</div></div>`
+            ? `<div class="quick-actions"><div class="quick-action"><b>${ev.ev_pass}</b>等更大预计</div><div class="quick-action"><b>${ev.ev_win}</b>现在胡得分</div><div class="quick-action"><b>${Math.round((ev.p_self || 0) * 100)}%</b>自摸机会</div><div class="quick-action"><b>${ev.n_waits}种</b>还能胡的口</div></div>`
             : `<div class="quick-actions"><div class="quick-action"><b>${esc(winAlert.title)}</b>若求稳可直接胡</div></div>`;
           return `<div class="decision-hero"><div class="eyebrow">第一优先 · 攻守抉择（0番可胡）</div><h3><span style="color:#b45309">⚖ 建议弃0番搏大</span></h3><div class="reason">${esc(adv.summary)}</div>${nums}</div>`;
         }
@@ -4003,7 +4073,7 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
         const b0 = (t.f.basis || [])[0] || '';
         const b1 = (t.f.basis || [])[1] || '';
         const b2 = (t.f.basis || [])[2] || '';
-        return `<div class="decision-hero"><div class="eyebrow">第一优先 · 碰/杠参谋</div><h3>${headHtml}</h3><div class="reason">${esc(b0)}</div><div class="quick-actions"><div class="quick-action" style="text-align:left;padding:6px 8px"><b>${esc(b1 || t.detail)}</b></div>${b2 ? `<div class="quick-action secondary" style="text-align:left;padding:6px 8px"><b>${esc(b2)}</b></div>` : ''}</div></div>`;
+        return `<div class="decision-hero"><div class="eyebrow">当前首选 · 碰或杠</div><h3>${headHtml}</h3><div class="reason">${esc(b0)}</div><div class="quick-actions"><div class="quick-action" style="text-align:left;padding:6px 8px"><b>${esc(b1 || t.detail)}</b></div>${b2 ? `<div class="quick-action secondary" style="text-align:left;padding:6px 8px"><b>${esc(b2)}</b></div>` : ''}</div></div>`;
       };
 
       // 1) 有推荐执行的杠(明杠/暗杠/补杠)时, 最高优先展示(优先于碰与弃牌)
@@ -4022,12 +4092,13 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
           ? `${top.ev_reason}${rep.flags?.defense_conflict ? ` · 攻防:求快${rep.flags.defense_conflict.speed}/求稳${rep.flags.defense_conflict.safe}` : ''}${endgameAlert ? ' · ' + endgameAlert.title : ''}`
           : (rep.flags?.conflict ? `求快打 ${rep.flags.conflict.speed}，求番大打 ${rep.flags.conflict.fan}` : '综合进张效率、真实余牌与安全度');
         const riskTxt = top.safe_all ? '100%安全' : (top.dealin_prob !== undefined ? `${(top.dealin_prob * 100).toFixed(1)}%` : '—');
-        const idxTip = `综合指数 = 该打法 EV ÷ 首选 EV × 100（首选=100）\nEV = 按牌墙实张、他家送牌、点炮风险估出的期望得分, 单位"分/局", 越高越好\n本手首选 EV=${Number(top.ev_score).toFixed(2)}`;
-        // 方案A: 为清一色退一步时, 把"这条路有多大概率做成"直接摆出来
+        const ri = riskInfo(top.dealin_prob, top.safe_all);
+        const coachTxt = buildDiscardCoachTip(top, alternatives[0], rep, info);
+        const idxTip = `推荐分：首选记 100 分；备选分数越接近 100，说明两种打法效果越接近。\n（内部期望得分 EV=${Number(top.ev_score).toFixed(2)} 分/局，越高越划算）`;
         const pushChip = info.flush_push
-          ? `<div class="quick-action" title="${esc(info.flush_push)}"><b>${Math.round((info.flush_push_p || 0) * 100)}%</b>清一色听牌</div>`
+          ? `<div class="quick-action" title="${esc(info.flush_push)}"><b>${Math.round((info.flush_push_p || 0) * 100)}%</b>冲清一色</div>`
           : '';
-        return `<div class="decision-hero"><div class="eyebrow">第一优先 · 综合出牌 (discard_v2)</div><h3>建议打出 ${miniL(top.tile)}</h3><div class="reason">${esc(reasonTxt)}</div><div class="quick-actions">${pushChip}<div class="quick-action" title="${esc(idxTip)}"><b>${evIdx(top.ev_score, evBest)}</b>综合指数</div><div class="quick-action"><b>${top.shanten_after}</b>向听</div><div class="quick-action"><b>${top.live}</b>张有效牌</div><div class="quick-action"><b>${riskTxt}</b>点炮风险</div>${alternatives.map(a => `<div class="quick-action secondary" title="${esc(a.tile + ' EV=' + Number(a.ev_score).toFixed(2))}"><b>${miniL(a.tile)}</b>备选 ${evIdx(a.ev_score, evBest)}</div>`).join('')}</div></div>`;
+        return `<div class="decision-hero"><div class="eyebrow">当前首选 · 出牌建议</div><h3>建议打出 ${miniL(top.tile)}</h3><div class="reason">${esc(reasonTxt)}</div><div class="coach-tip">${esc(coachTxt)}</div><div class="quick-actions">${pushChip}<div class="quick-action" title="${esc(idxTip)}"><b>${evIdx(top.ev_score, evBest)}</b>推荐分</div><div class="quick-action"><b>${shantenShort(top.shanten_after)}</b>打后进度</div><div class="quick-action"><b>${top.live}张</b>有效进张</div><div class="quick-action"><b>${riskTxt}${riskPillHtml(top.dealin_prob, top.safe_all)}</b>点炮风险</div>${alternatives.map(a => `<div class="quick-action secondary" title="${esc(a.tile + ' 内部EV=' + Number(a.ev_score).toFixed(2))}"><b>${miniL(a.tile)}</b>备选 ${evIdx(a.ev_score, evBest)}</div>`).join('')}</div></div>`;
       }
       if (tactList.length) {
         return renderTactHero(tactList[0]);
@@ -4042,7 +4113,7 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
     // 听口的"性质": 断链牌对手用不上, 会被打出来; 能成顺子的活张对手会留着
     function waitNature(w) {
       if (w.run_capable === undefined) return null; // 旧后端不带这个字段就不显示
-      if (!Number(w.remaining)) return { cls: 'dead', tag: '死听', note: '牌已全部现身或扣在已胡者手里' };
+      if (!Number(w.remaining)) return { cls: 'dead', tag: '绝张', note: '这张牌已经全部见光或扣在胡牌者手里，胡不到了' };
       if (w.run_capable === false) {
         const brk = (w.break_by || []).join('、');
         return { cls: 'send', tag: '对手会打', note: `断链:${brk || '同门两侧'}已绝,对手只能做对子/刻子,摸到基本直接打` };
@@ -4060,7 +4131,7 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
         if (rep.flags.defense_conflict) flags.push(`<span class="flag">攻防:求快打${esc(rep.flags.defense_conflict.speed)},求稳打${esc(rep.flags.defense_conflict.safe)}</span>`);
         const displayList = (info.discard_v2_options && info.discard_v2_options.length) ? info.discard_v2_options : info.candidates;
         const evBest = evBestOf(displayList);
-        const idxTipRow = '综合指数 = EV ÷ 首选 EV × 100, 首选=100; 条长为同一比例';
+        const idxTipRow = '推荐分：首选=100，分数越接近100越不相上下（小字EV为预计单局得分）';
         const rows = displayList.map(c => {
           const ix = evIdx(c.ev_score, evBest);
           const evTxt = c.ev_score !== undefined ? Number(c.ev_score).toFixed(2) : '—';
@@ -4068,13 +4139,13 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
             : `<b>${ix}</b><span class="ebar"><i style="width:${Math.max(2, Math.min(100, ix))}%"></i></span><small>EV ${evTxt}</small>`;
           return `<tr data-row-tile="${fromLabel(c.tile)}" title="${esc(c.ev_reason || '')}"><td>${miniL(c.tile)}</td><td>${c.shanten_after}</td><td>${c.useful_kinds}种 <b>${c.live}</b>张${c.wall_expected_live !== undefined ? `<br><small class="muted">墙≈${c.wall_expected_live.toFixed(1)}</small>` : ''}</td>
       <td>${c.max_fan === null ? '—' : c.max_fan + '番' + (c.dead_wait ? ' <span class="err">死听</span>' : '')}</td>
-      <td class="${c.safe_all ? 'safe' : (c.dealin_prob >= 0.12 ? 'err' : 'p3')}">${c.safe_all ? '安全' : (c.dealin_prob !== undefined ? (c.dealin_prob * 100).toFixed(1) + '%' : '—')}</td>
+      <td class="${c.safe_all ? 'safe' : (c.dealin_prob >= 0.12 ? 'err' : 'p3')}">${c.safe_all ? '安全' : (c.dealin_prob !== undefined ? (c.dealin_prob * 100).toFixed(1) + '%' + riskPillHtml(c.dealin_prob, false) : '—')}</td>
       <td class="p3" title="${esc(idxTipRow)}"><div class="evix">${cell}</div></td>
       <td class="p3">${pct(c.p_next)}</td></tr>`;
         }).join('');
         body = `<div class="criterion">排序:${esc(info.criterion_ev || info.criterion)}</div>${flags.join('')}
       <table class="t"><thead><tr><th>打出</th><th>向听</th><th>进张</th><th>最大番</th><th><span class="tier t3">风险</span>点炮</th><th title="${esc(idxTipRow)}">综合<br>指数</th><th><span class="tier t3">概率</span>下摸</th></tr></thead><tbody>${rows}</tbody></table>
-      <div class="criterion" style="margin-top:6px">按求番大:${(info.order_by_fan || []).slice(0, 6).map(esc).join(' › ')}</div>`;
+      <div class="criterion" style="margin-top:6px">想做大牌可参考:${(info.order_by_fan || []).slice(0, 6).map(esc).join(' › ')}</div>`;
       } else {
         const useful = (info.useful || []).map(u => `${miniL(u.tile)}<small class="muted">${u.remaining}</small>`).join(' ');
         body = `<div>向听 <b>${info.shanten}</b> · 有效进张剩 <b>${info.live}</b> 张</div><div style="margin:4px 0">${useful || '<span class="muted">无</span>'}</div>`;
@@ -4082,7 +4153,7 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
           body += `<table class="t"><thead><tr><th>听</th><th>剩</th><th>番</th><th>点炮得</th><th>自摸每家</th><th>性质</th></tr></thead><tbody>${info.waits.map(w => { const nat = waitNature(w) || { cls: '', tag: '—', note: '' }; return `<tr title="${esc(nat.note)}"><td>${miniL(w.tile)}</td><td>${w.remaining}</td><td>${w.fan}</td><td>${w.ron_score}</td><td>${w.tsumo_each}</td><td><span class="wait-nature ${nat.cls}">${nat.tag}</span></td></tr>`; }).join('')}</tbody></table>`;
         }
       }
-      return card('②', '自己的牌', body + findingsBlock(rep.sections.own_hand, '全部结论'), info.mode === 'discard' ? '鼠标停在手牌上会高亮对应行' : '');
+      return card('②', '出牌对比', body + findingsBlock(rep.sections.own_hand, '展开更多理由'), info.mode === 'discard' ? '鼠标停在手牌上可高亮对应行' : '');
     }
     function renderDanger(rep) {
       const rows = rep.danger_rows || [];
@@ -4092,14 +4163,14 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
       const readBar = reads.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">${reads.map(r => {
         const threat = r.threats && r.threats.length ? ` · <span class="err">${esc(r.threats.join('/'))}</span>` : '';
         const ow = owBySeat.get(r.seat);
-        const neg = (ow && ow.cannot_win && ow.cannot_win.length) ? ` · <span class="muted">不胡:${esc(ow.cannot_win.slice(0, 4).join(' '))}</span>` : '';
+        const neg = (ow && ow.cannot_win && ow.cannot_win.length) ? ` · <span class="muted">刚过胡:${esc(ow.cannot_win.slice(0, 4).join(' '))}</span>` : '';
         return `<span class="flag" title="${esc((r.basis || []).join('；'))}"><b>${esc(r.name)}</b> 听≈${pct(r.tenpai_prob)}${threat}${neg}</span>`;
       }).join('')}</div>` : '';
       const enums = rep.endgame_enums || [];
       const enumBar = enums.length ? enums.map(em => {
         const fl = em.flush_suit_label ? ` · <b>清${esc(em.flush_suit_label)}概率≈${Math.round(em.flush_prob * 100)}%</b>` : '';
         const tw = (em.top_waits || []).slice(0, 5).map(w => `${esc(w.tile)}(${Math.round(w.dealin_prob * 100)}%)`).join('、');
-        return `<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:6px 8px;margin-bottom:8px;font-size:12px;color:#7f1d1d"><div>🎯 <b>${esc(em.name)}残局精确枚举</b>（余${em.hidden_count}暗 · ${em.tenpai_hand_count}听型${fl}）</div><div style="color:#475569;font-size:11px;margin-top:2px">${esc(em.supply_note)}</div>${tw ? `<div style="margin-top:2px;font-size:11px">最危听口：<b>${tw}</b></div>` : ''}</div>`;
+        return `<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:6px 8px;margin-bottom:8px;font-size:12px;color:#7f1d1d"><div>🎯 <b>牌墙见底 · ${esc(em.name)}听口推算</b>（暗牌${em.hidden_count}张 · ${em.tenpai_hand_count}种听法${fl}）</div><div style="color:#475569;font-size:11px;margin-top:2px">${esc(em.supply_note)}</div>${tw ? `<div style="margin-top:2px;font-size:11px">最危听口：<b>${tw}</b></div>` : ''}</div>`;
       }).join('') : '';
       const names = rows[0].per_opponent.map(e => e.name);
       const body = rows.map(r => `<tr data-row-tile="${fromLabel(r.tile)}"><td>${miniL(r.tile)}</td>${r.per_opponent.map(e => {
@@ -4113,7 +4184,7 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
       const certain = (rep.sections.danger || []).filter(f => f.tier === 1);
       const rest = (rep.sections.danger || []).filter(f => f.tier !== 1);
       return card('③', '安全度与读牌', `${readBar}${enumBar}<table class="t"><thead><tr><th>你的牌</th>${names.map(n => `<th>${esc(n)}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table>
-    <div class="assume">百分比为大样本标定的单家点炮风险(结合听牌进度、现物/双筋、清一色偏向与换牌搭子);100%安全为零误判。</div>
+    <div class="assume">百分比越高越容易放炮（综合了对手是否快听、有没有打过同张、花色偏向和换牌线索）；显示“100%安全”表示绝不会放炮。</div>
     ${findingsBlock(certain, '确定结论')}${findingsBlock(rest, '计数与概率结论')}`, '停在格子上看形状与读牌');
     }
     function renderWinners(rep) {
@@ -4129,7 +4200,7 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
         <details><summary class="muted" style="cursor:pointer;font-size:12px">按权重列出前 ${w.candidates.length} 种</summary><table class="t"><tbody>${w.candidates.map(c => `<tr><td>${esc(c.hand)}</td><td class="p3">${pct(c.weight)}</td></tr>`).join('')}</tbody></table></details>`;
           if (w.hold_prob) extra += `<div class="p3" style="font-size:12px">${w.hold_prob.map(h => `有${esc(h.tile)} ${pct(h.prob)}`).join(' · ')}</div>`;
         } else if (w.status === 'too_many') {
-          extra = '<div class="muted">组合较多,已用分花色 DP 精确计算期望与持牌率</div>';
+          extra = '<div class="muted">可能的手牌组合比较多，已帮你估算对方大概率捏着哪些牌</div>';
           if (w.hold_prob && w.hold_prob.length) extra += `<div class="p3" style="font-size:12px;margin-top:2px">${w.hold_prob.map(h => `有${esc(h.tile)} ${pct(h.prob)}`).join(' · ')}</div>`;
           if (w.impossible_tiles && w.impossible_tiles.length) extra += `<div class="muted" style="font-size:11px;margin-top:2px">100%没有: ${w.impossible_tiles.map(t => miniL(t.tile)).join(' ')}</div>`;
         }
@@ -4229,7 +4300,7 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
       }
       if (info && info.void_v3_options) {
         const canVoid = Boolean(view.decision && view.decision.void && view.decision.void.length);
-        body += `<div class="criterion" style="margin-top:8px">定缺(void_v3${canVoid ? ' · 点击行直接定缺' : ''}):${esc(info.void_v3_criterion || '')}</div><table class="t"><thead><tr><th>缺</th><th>张数</th><th>向听</th><th>有效进张</th><th>流向备注</th></tr></thead><tbody>${info.void_v3_options.map(o => `<tr${canVoid ? ` class="clickable" onclick="declareVoid('${o.suit_code}')"` : ''}><td><b>${esc(o.suit)}</b></td><td>${o.void_cnt}</td><td>${o.shanten}</td><td><b>${o.live}</b></td><td>${esc(o.ctx_note || '—')}</td></tr>`).join('')}</tbody></table>`;
+        body += `<div class="criterion" style="margin-top:8px">定缺建议${canVoid ? '（点击整行直接定缺）' : ''}：${esc(info.void_v3_criterion || '')}</div><table class="t"><thead><tr><th>缺</th><th>张数</th><th>向听</th><th>有效进张</th><th>流向备注</th></tr></thead><tbody>${info.void_v3_options.map(o => `<tr${canVoid ? ` class="clickable" onclick="declareVoid('${o.suit_code}')"` : ''}><td><b>${esc(o.suit)}</b></td><td>${o.void_cnt}</td><td>${o.shanten}</td><td><b>${o.live}</b></td><td>${esc(o.ctx_note || '—')}</td></tr>`).join('')}</tbody></table>`;
       } else if (info && info.void_options) {
         body += `<div class="criterion" style="margin-top:8px">定缺:${esc(info.void_criterion)}</div><table class="t"><thead><tr><th>缺</th><th>这门张数</th><th>其余牌向听</th></tr></thead><tbody>${info.void_options.map(o => `<tr><td>${esc(o.suit)}</td><td>${o.count}</td><td>${o.shanten_without}</td></tr>`).join('')}</tbody></table>`;
       }
@@ -4244,7 +4315,7 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
       if (view.finished) { el.innerHTML = '<div class="empty">本局已结束。</div>'; return; }
       if (!rep) { el.innerHTML = '<div class="empty">等待其他玩家…</div>'; return; }
       let html = renderDecisionHero(rep);
-      if (rep.errors && rep.errors.length) html += card('!', '牌面不守恒', (rep.sections.alerts || []).map(finding).join(''));
+      if (rep.errors && rep.errors.length) html += card('!', '牌数异常提醒', (rep.sections.alerts || []).map(finding).join(''));
       else {
         html += renderAlerts(rep);
         const body = renderOwn(rep) + renderDanger(rep) + renderWinners(rep) + renderWaits(rep) + renderRemaining(rep) + renderWallCertain(rep);
@@ -4304,7 +4375,7 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
       document.getElementById('layer').innerHTML = `<div class="overlay"><div class="modal mark-box" style="width:min(580px,94vw)"><h3 style="font-size:22px;margin-bottom:6px">🚩 给辅助器提实时反馈</h3>
     <div class="muted" style="margin-bottom:10px;font-size:12px">会自动保存当前完整牌面、辅助器 EV 推荐、以及后台复盘用的三家暗牌线索（保存在 feedback_inbox.jsonl），随时喊我就能按你的线索升级辅助器。</div>
     <div style="margin-bottom:8px">${tagsHtml}</div>
-    <input id="markpecpe="text" placeholder="我认为更好的选择（选填，例如：打5筒 / 不碰9条 / 换123万）" style="width:100%;padding:8px 10px;margin-bottom:8px;border-radius:8px;border:1px solid #3a4054;background:#0f1218;color:#f5efe0;font-size:13px" />
+    <input id="markExpected" type="text" placeholder="我认为更好的选择（选填，例如：打5筒 / 不碰9条 / 换123万）" style="width:100%;padding:8px 10px;margin-bottom:8px;border-radius:8px;border:1px solid #3a4054;background:#0f1218;color:#f5efe0;font-size:13px" />
     <textarea id="markNote" placeholder="你的牌理思路或吐槽（选填，例如：下家明显清一色条，这里不该拆两面 / 应该保清一色）"></textarea>
     <div class="foot"><button class="btn-act pass" onclick="document.getElementById('layer').innerHTML='';if(view&&view.finished)closeLayer()">取消</button><button class="btn-act" onclick="saveMark()">保存反馈</button></div></div></div>`;
       setTimeout(() => document.getElementById('markExpected').focus(), 50);

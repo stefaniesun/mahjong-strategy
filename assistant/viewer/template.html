@@ -434,7 +434,7 @@
     const tile = t => `<span class="tile ${suitClass(t)}">${esc(t)}</span>`;
     const tiles = list => list.map(tile).join('');
     const pct = p => (p * 100).toFixed(0) + '%';
-    const TIER = { 1: ['确定', 't1'], 2: ['计数', 't2'], 3: ['概率', 't3'] };
+    const TIER = { 1: ['铁证', 't1'], 2: ['实数', 't2'], 3: ['估算', 't3'] };
 
     function finding(f) {
       const [name] = TIER[f.tier];
@@ -499,7 +499,7 @@
         body = `<div class="criterion">排序标准:${esc(info.criterion_ev || info.criterion)}</div>${flags.join('')}
       <div class="scroll"><table><thead><tr><th>打出</th><th>打后向听</th><th>进张种类</th><th>进张剩余</th><th>听牌后最大番</th><th><span class="badge t3">概率</span>点炮风险</th><th><span class="badge t3">综合</span>EV</th><th><span class="badge t3">概率</span>下一摸进张</th><th><span class="badge t3">概率</span>流局前至少一张</th></tr></thead>
       <tbody>${rows}</tbody></table></div>
-      <div class="criterion">按"求番大"标准的顺序:${info.order_by_fan.slice(0, 6).map(esc).join(' › ')}</div>`;
+      <div class="criterion">想做大牌可参考:${info.order_by_fan.slice(0, 6).map(esc).join(' › ')}</div>`;
       } else {
         const useful = (info.useful || []).map(u => `${tile(u.tile)}<small class="muted">剩${u.remaining}</small>`).join(' ');
         body = `<div>向听 <b>${info.shanten}</b> · 有效进张实际剩余 <b>${info.live}</b> 张</div><div style="margin:4px 0">${useful || '<span class="muted">无</span>'}</div>`;
@@ -522,7 +522,7 @@
       const enumBar = enums.length ? enums.map(em => {
         const fl = em.flush_suit_label ? ` · <b>清${esc(em.flush_suit_label)}概率≈${Math.round(em.flush_prob * 100)}%</b>` : '';
         const tw = (em.top_waits || []).slice(0, 5).map(w => `${esc(w.tile)}(${Math.round(w.dealin_prob * 100)}%)`).join('、');
-        return `<div style="background:var(--t3-bg);border:1px solid var(--t3);border-radius:8px;padding:6px 10px;margin-bottom:8px;font-size:12px"><div>🎯 <b>${esc(em.name)}残局精确枚举</b>（余${em.hidden_count}暗 · ${em.tenpai_hand_count}听型${fl}）</div><div class="muted" style="font-size:11px;margin-top:2px">${esc(em.supply_note)}</div>${tw ? `<div style="margin-top:2px;font-size:12px">最危听口：<b>${tw}</b></div>` : ''}</div>`;
+        return `<div style="background:var(--t3-bg);border:1px solid var(--t3);border-radius:8px;padding:6px 10px;margin-bottom:8px;font-size:12px"><div>🎯 <b>牌墙见底 · ${esc(em.name)}听口推算</b>（暗牌${em.hidden_count}张 · ${em.tenpai_hand_count}种听法${fl}）</div><div class="muted" style="font-size:11px;margin-top:2px">${esc(em.supply_note)}</div>${tw ? `<div style="margin-top:2px;font-size:12px">最危听口：<b>${tw}</b></div>` : ''}</div>`;
       }).join('') : '';
       const names = rows[0].per_opponent.map(e => e.name);
       const body = rows.map(r => `<tr><td>${tile(r.tile)}</td>${r.per_opponent.map(e => {
@@ -537,7 +537,7 @@
       const rest = (rep.sections.danger || []).filter(f => f.tier !== 1);
       return `<div class="panel"><h2>安全度与对手读牌 <small>对每家在场对手的校准点炮率;鼠标停在格子上看详情</small></h2>${readBar}${enumBar}
     <div class="scroll"><table><thead><tr><th>你的牌</th>${names.map(n => `<th>${esc(n)}</th>`).join('')}<th>综合风险</th></tr></thead><tbody>${body}</tbody></table></div>
-    <div class="assume">百分比为大样本标定的点炮风险概率(融合听牌进度、现物/双筋、花色偏向与已知换牌搭子);100%安全为确定档零误判。</div>
+    <div class="assume">百分比越高越容易放炮（综合了对手是否快听、有没有打过同张、花色偏向和换牌线索）；显示“100%安全”表示绝不会放炮。</div>
     ${findingsBlock(certainOnly, '确定结论')}${findingsBlock(rest, '计数与概率结论')}</div>`;
     }
 
@@ -552,7 +552,7 @@
         <details><summary class="muted">按权重列出前 ${w.candidates.length} 种</summary><table><tbody>${w.candidates.map(c => `<tr><td style="text-align:left">${esc(c.hand)}</td><td class="p3">${pct(c.weight)}</td></tr>`).join('')}</tbody></table></details>`;
           if (w.hold_prob) extra += `<div class="p3" style="font-size:13px">${w.hold_prob.map(h => `有${esc(h.tile)} ${pct(h.prob)}`).join(' · ')}</div>`;
         } else if (w.status === 'too_many') {
-          extra = '<div class="muted">组合较多,已用分花色 DP 精确计算期望与持牌率</div>';
+          extra = '<div class="muted">可能的手牌组合比较多，已帮你估算对方大概率捏着哪些牌</div>';
           if (w.hold_prob && w.hold_prob.length) extra += `<div class="p3" style="font-size:13px">${w.hold_prob.map(h => `有${esc(h.tile)} ${pct(h.prob)}`).join(' · ')}</div>`;
           if (w.impossible_tiles && w.impossible_tiles.length) extra += `<div class="muted" style="font-size:12px">100%没有: ${w.impossible_tiles.map(t => tile(t.tile)).join(' ')}</div>`;
         } else if (w.status === 'no_candidate') {
@@ -601,7 +601,7 @@
           : `<table><thead><tr><th>换出</th><th>留牌向听</th><th>该门剩余</th></tr></thead><tbody>${info.swap_options.slice(0, 8).map(o => `<tr><td>${tiles(o.tiles)}</td><td>${o.shanten_rest}</td><td>${o.suit_left}</td></tr>`).join('')}</tbody></table>`);
       }
       if (info && info.void_v3_options) {
-        body += `<div class="criterion" style="margin-top:8px">定缺推荐(void_v3):${esc(info.void_v3_criterion || '')}</div><table><thead><tr><th>缺</th><th>张数</th><th>缺后向听</th><th>有效进张</th><th>综合代价</th><th>换牌流向</th></tr></thead><tbody>${info.void_v3_options.map(o => `<tr><td><b>${esc(o.suit)}</b></td><td>${o.void_cnt}</td><td>${o.shanten}</td><td><b>${o.live}</b></td><td class="p3">${o.total_cost.toFixed(2)}</td><td>${esc(o.ctx_note || '—')}</td></tr>`).join('')}</tbody></table>`;
+        body += `<div class="criterion" style="margin-top:8px">定缺建议：${esc(info.void_v3_criterion || '')}</div><table><thead><tr><th>缺</th><th>张数</th><th>缺后向听</th><th>有效进张</th><th>综合代价</th><th>换牌流向</th></tr></thead><tbody>${info.void_v3_options.map(o => `<tr><td><b>${esc(o.suit)}</b></td><td>${o.void_cnt}</td><td>${o.shanten}</td><td><b>${o.live}</b></td><td class="p3">${o.total_cost.toFixed(2)}</td><td>${esc(o.ctx_note || '—')}</td></tr>`).join('')}</tbody></table>`;
       } else if (info && info.void_options) {
         body += `<div class="criterion" style="margin-top:8px">定缺排序标准:${esc(info.void_criterion)}</div><table><thead><tr><th>缺</th><th>这门张数</th><th>其余牌向听</th></tr></thead><tbody>${info.void_options.map(o => `<tr><td>${esc(o.suit)}</td><td>${o.count}</td><td>${o.shanten_without}</td></tr>`).join('')}</tbody></table>`;
       }
@@ -614,7 +614,7 @@
       document.getElementById('pos').textContent = `第 ${cur + 1} / ${frames.length} 个决策点 · 报告用时 ${rep.elapsed_ms} ms`;
       document.getElementById('slider').value = cur;
       document.getElementById('left').innerHTML = renderTable(fr);
-      let right = `<div class="legend"><span><span class="badge t1">确定</span>铁定成立</span><span><span class="badge t2">计数</span>精确数出来的</span><span><span class="badge t3">概率</span>在写明的假设下算出</span></div>`;
+      let right = `<div class="legend"><span><span class="badge t1">铁证</span>100% 确定</span><span><span class="badge t2">实数</span>精准数出来</span><span><span class="badge t3">估算</span>按当前牌面推测</span></div>`;
       if (rep.errors && rep.errors.length) right += `<div class="panel">${(rep.sections.alerts || []).map(finding).join('')}</div>`;
       else {
         const alerts = rep.sections.alerts || [];
