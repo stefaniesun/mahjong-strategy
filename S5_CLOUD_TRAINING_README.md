@@ -1,50 +1,41 @@
 # 云端训练与执行指南（S4 v2 → S5 v2）
 
-本项目已切换至基于新版算牌器（`assistant/`）与 `s2.v4.encoder.v5`（1090 维）的单主干多任务训练路线。详细设计见 `strategy_S4_supervised_spec.md`、`strategy_S5_rl_spec.md` 与 `docs/S4_V7V9_SL_DATA_RUNBOOK.md`。
+本项目已全面升级为基于新版算牌器（`assistant/`）、`s2.v4.encoder.v6`（1209 维，含中盘防守与对手威胁特征）以及 **`TileCentricNet`**（花色共享 1D-CNN + 跨牌 Transformer）的训练管线。
 
-## 1. 生成 v7/v9 高质量 SL 数据（30,000 局）
+## 1. S4 v2 监督学习（已完成：`+0.139` 场均分，`72.3%` 胡率）
 
 ```bash
-python tools/generate_zoo_sl_data.py \
-  --games 30000 \
-  --shard-games 500 \
-  --seed-start 700000 \
-  --out-dir outputs/s4_v7v9_zoo_data \
+python -u tools/train_s4_v2.py \
+  --arch tile_centric \
+  --data-dir outputs/s4_v7v9_zoo_data/shards \
+  --manifest outputs/s4_v7v9_zoo_data/manifest.json \
+  --extra-data-dir outputs/s4_v2_dagger_r1 \
+  --output-dir cloud_outputs/s4_v2_tile_v6_dagger \
+  --cache-dir /tmp/s4_v2_v6_cache \
+  --encoder-version v6 \
+  --profile-mode clean \
+  --epochs 15 \
+  --device auto \
+  --pipeline cached \
+  --reuse-cache
+```
+
+## 2. S5 v2 PPO 强化学习（突破 `v7/v9` 手写规则上限）
+
+直接加载 S4 v2 最优权重（复用 Policy + 预热好的 Value 双头），对抗 `v7/v9/v11` 强锚点 + 冻结 S4 + 历史自博弈快照：
+
+```bash
+python -u tools/train_s5_v2_ppo.py \
+  --init-ckpt /content/drive/MyDrive/mahjong_s4_v2/run_tile_v6_dagger_15ep/checkpoints/best_s4_v2.pt \
+  --output-dir /content/drive/MyDrive/mahjong_s5_v2/run_ppo_r1 \
+  --updates 400 \
+  --episodes-per-update 128 \
+  --workers 10 \
+  --device auto \
   --resume
 ```
 
-## 2. 训练 S4 v2 单主干多任务底座（Policy + Value + AuxBelief）
-
-```bash
-python tools/train_s4_v2.py \
-  --data-dir outputs/s4_v7v9_zoo_data/shards \
-  --manifest outputs/s4_v7v9_zoo_data/manifest.json \
-  --output-dir cloud_outputs/s4_v2_v7v9 \
-  --encoder-version v5 \
-  --profile-mode clean \
-  --hidden-size 512 \
-  --residual-blocks 6 \
-  --epochs 15 \
-  --device auto \
-  --pipeline cached
-```
-
-如需实景 OCR 抗噪版本，在得到 `best_s4_v2.pt` 后执行轻量微调：
-
-```bash
-python tools/train_s4_v2.py \
-  --data-dir outputs/s4_v7v9_zoo_data/shards \
-  --manifest outputs/s4_v7v9_zoo_data/manifest.json \
-  --output-dir cloud_outputs/s4_v2_v7v9_vision \
-  --encoder-version v5 \
-  --profile-mode vision_robust \
-  --resume-from cloud_outputs/s4_v2_v7v9/checkpoints/best_s4_v2.pt \
-  --epochs 3 \
-  --learning-rate 1e-4 \
-  --device auto \
-  --pipeline cached
-```
-
-## 3. 衔接 S5 v2 PPO 强化学习
-
-以 `cloud_outputs/s4_v2_v7v9/checkpoints/best_s4_v2.pt` 作为 S5 v2 的 Actor-Critic 初始化权重，按照 `strategy_S5_rl_spec.md` 的 128~256 局/update 与 `v7/v9/v11` 强锚点对手池启动 PPO 微调。
+说明：
+- 每 5 轮自动保存断点续训状态（`checkpoints/latest_s5_v2_trainstate.pt`），Colab 断连后直接重新运行同一命令即可续跑。
+- 每 25 轮自动保存分身快照（`s5_v2_step_XXXX.pt`）并跑 200 局固定种子对抗 `v7/v9/v11` 摸底，创新高自动存为 `checkpoints/best_s5_v2.pt`。
+- 所有 S5 快照与 `best_s5_v2.pt` 与 `S4V2Policy` **100% 同格式**，可直接送入 `run_arena_tournament.py --s4-v2-checkpoint ...` 做 2,400 场正式对比复测。
