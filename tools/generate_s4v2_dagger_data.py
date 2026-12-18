@@ -97,6 +97,7 @@ _WORKER_STUDENT: _StudentMultiTaskRunner | None = None
 _WORKER_TEACHER: Any = None
 _WORKER_OPPONENTS: dict[str, Any] = {}
 _WORKER_OPP_NAMES: tuple[str, ...] = ()
+_WORKER_FOCUS_MODE: str = "all" 
 
 
 def _build_policy(name: str) -> Any:
@@ -111,15 +112,16 @@ def _build_policy(name: str) -> Any:
     return load_version(ver, stochastic=stoch, exact_swap_live=False)
 
 
-def _worker_init(student_ckpt: str, teacher_name: str, opponent_names: list[str]) -> None:
+def _worker_init(student_ckpt: str, teacher_name: str, opponent_names: list[str], focus_mode: str = "all") -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     torch.set_num_threads(1)
-    global _WORKER_STUDENT, _WORKER_TEACHER, _WORKER_OPPONENTS, _WORKER_OPP_NAMES
+    global _WORKER_STUDENT, _WORKER_TEACHER, _WORKER_OPPONENTS, _WORKER_OPP_NAMES, _WORKER_FOCUS_MODE
     _WORKER_STUDENT = _StudentMultiTaskRunner(student_ckpt)
     _WORKER_TEACHER = _build_policy(teacher_name)
     _WORKER_OPP_NAMES = tuple(opponent_names)
     _WORKER_OPPONENTS = {name: _build_policy(name) for name in sorted(set(opponent_names))}
+    _WORKER_FOCUS_MODE = focus_mode
 
 
 def _release_caches() -> None:
@@ -137,7 +139,7 @@ def _release_caches() -> None:
                     pass
 
 
-def _play_one_dagger_game(seed: int, max_steps: int = 1000) -> tuple[list[dict[str, Any]], bool, bool]:
+def _play_one_dagger_game(seed: int, max_steps: int = 1000) -> tuple[list[dict[str, Any]], bool, bool, dict[str, int]]:
     assert _WORKER_STUDENT is not None and _WORKER_TEACHER is not None
     rng = random.Random(seed * 131 + 29)
     dealer = seed % 4
@@ -185,7 +187,10 @@ def _play_one_dagger_game(seed: int, max_steps: int = 1000) -> tuple[list[dict[s
             else:
                 teacher_act = choose_policy_action(state, actor, _WORKER_TEACHER).action
             teacher_act_dict = _action_to_dict(teacher_act)
-            if not mask[action_to_index(_clean_action(teacher_act_dict))]:
+            student_act_dict = _action_to_dict(student_act)
+            teacher_idx = action_to_index(_clean_action(teacher_act_dict))
+            student_idx = action_to_index(_clean_action(student_act_dict))
+            if not mask[teacher_idx]:
                 raise ValueError(f"Teacher produced action outside legal mask at seed={seed} step={steps}: {teacher_act_dict}")
 
             pending.append(
@@ -198,6 +203,7 @@ def _play_one_dagger_game(seed: int, max_steps: int = 1000) -> tuple[list[dict[s
                     "legal_actions": protocol_actions,
                     "action": teacher_act_dict,
                     "labels": generate_belief_labels(state, protocol_state),
+                    "_disagree": int(student_idx != teacher_idx),
                 }
             )
             rec.step(actor, student_act)
@@ -211,11 +217,34 @@ def _play_one_dagger_game(seed: int, max_steps: int = 1000) -> tuple[list[dict[s
 
     assert_zero_sum(state.scores)
     scores = list(state.scores)
+    student_score = float(scores[student_seat])
+    student_dealt_in = any(
+        ev.get("type") in ("win", "rob_kong_win") and ev.get("from_player") == student_seat
+        for ev in state.event_history
+    )
+    heavy_loss = student_score <= -6.0
+    is_hard_game = student_dealt_in or heavy_loss
+
+    kept: list[dict[str, Any]] = []
+    disagree_cnt = 0
     for record in pending:
+        is_disagree = bool(record.pop("_disagree", 0))
+        if is_disagree:
+            disagree_cnt += 1
+        if _WORKER_FOCUS_MODE == "defense_hard":
+            if not (is_hard_game or is_disagree):
+                continue
         record["final_scores"] = scores
+        kept.append(record)
+
     finished = bool(state.finished)
     drawn = finished and not state.win_order
-    return pending, finished, drawn
+    extra_stats = {
+        "dealin_games": int(student_dealt_in),
+        "heavy_loss_games": int(heavy_loss),
+        "disagree_records": disagree_cnt,
+    }
+    return kept, finished, drawn, extra_stats
 
 
 def _generate_shard(args: tuple[int, int, str, str]) -> dict[str, Any]:
@@ -225,13 +254,19 @@ def _generate_shard(args: tuple[int, int, str, str]) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     finished_games = 0
     drawn_games = 0
+    dealin_games = 0
+    heavy_loss_games = 0
+    disagree_records = 0
     started = time.perf_counter()
 
     for idx, seed in enumerate(range(seed_start, seed_end), 1):
-        game_records, finished, drawn = _play_one_dagger_game(seed)
+        game_records, finished, drawn, ex = _play_one_dagger_game(seed)
         records.extend(game_records)
         finished_games += int(finished)
         drawn_games += int(drawn)
+        dealin_games += ex["dealin_games"]
+        heavy_loss_games += ex["heavy_loss_games"]
+        disagree_records += ex["disagree_records"]
         if idx % 5 == 0:
             _release_caches()
     _release_caches()
@@ -249,6 +284,10 @@ def _generate_shard(args: tuple[int, int, str, str]) -> dict[str, Any]:
         "games": seed_end - seed_start,
         "finished_games": finished_games,
         "drawn_games": drawn_games,
+        "dealin_games": dealin_games,
+        "heavy_loss_games": heavy_loss_games,
+        "disagree_records": disagree_records,
+        "focus_mode": _WORKER_FOCUS_MODE,
         "decision_records": len(records),
         "bytes": len(data),
         "sha256": hashlib.sha256(data).hexdigest(),
@@ -269,6 +308,12 @@ def main() -> None:
     parser.add_argument("--seed-start", type=int, default=900_000)
     parser.add_argument("--shard-games", type=int, default=500)
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    parser.add_argument(
+        "--focus-mode",
+        choices=("all", "defense_hard"),
+        default="all",
+        help="all=保留全部学生决策; defense_hard=重点保留点炮/重赔整局+师生分歧步 (防守强化)",
+    )
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/s4_v2_dagger_r1"))
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
@@ -292,7 +337,7 @@ def main() -> None:
         tasks.append((s_start, s_end, str(data_file), str(meta_file)))
 
     print(
-        f"S4 v2 DAgger 启动 | student={args.student_ckpt} | teacher={args.teacher} | "
+        f"S4 v2 DAgger 启动 | student={args.student_ckpt} | teacher={args.teacher} | focus={args.focus_mode} | "
         f"opponents={','.join(opponents)} | total={args.games} | todo={len(tasks)} shards | workers={args.workers}",
         flush=True,
     )
@@ -301,7 +346,7 @@ def main() -> None:
         with mp.Pool(
             processes=args.workers,
             initializer=_worker_init,
-            initargs=(str(args.student_ckpt), args.teacher, opponents),
+            initargs=(str(args.student_ckpt), args.teacher, opponents, args.focus_mode),
         ) as pool:
             for idx, info in enumerate(pool.imap_unordered(_generate_shard, tasks), 1):
                 completed.append(info)
@@ -324,6 +369,7 @@ def main() -> None:
         "schema": "s2.v4",
         "student_ckpt": str(args.student_ckpt),
         "teacher": args.teacher,
+        "focus_mode": args.focus_mode,
         "opponents": opponents,
         "games": total_games,
         "decision_records": total_records,

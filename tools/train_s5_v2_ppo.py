@@ -96,6 +96,8 @@ class S5V2Config:
     eval_interval: int = 25
     eval_games: int = 200
     eval_seed_start: int = 850_000
+    paired_baseline: bool = True
+    critic_warmup_steps: int = 30
     seed: int = 20261218
     workers: int = 0
     device: str = "auto"
@@ -230,6 +232,7 @@ _W_REF: _NeuralPolicyRunner | None = None
 _W_ANCHORS: dict[str, Any] = {}
 _W_ANCHOR_NAMES: tuple[str, ...] = ()
 _W_SNAP_CACHE: dict[str, _NeuralPolicyRunner] = {}
+_W_EVAL_REF_CACHE: dict[int, float] = {}
 
 
 def _worker_init(init_ckpt: str, anchor_names: list[str]) -> None:
@@ -254,11 +257,74 @@ def _get_snapshot_runner(path: str) -> _NeuralPolicyRunner:
     return runner
 
 
+def _play_single_seat_episode(
+    seed: int,
+    dealer: int,
+    target_seat: int,
+    target_runner: _NeuralPolicyRunner,
+    opp_specs: dict[int, tuple[str, Any]],
+    sample_target: bool,
+    record_transitions: bool,
+    rng: random.Random,
+) -> tuple[float, bool, int, list[dict[str, Any]]]:
+    for seat_idx, (kind, pol) in opp_specs.items():
+        if kind == "rule" and hasattr(pol, "rng"):
+            pol.rng = random.Random(seed * 31 + seat_idx * 17 + 7)
+    game = Game(seed=seed, dealer=dealer)
+    state = game.reset()
+    rec = PublicRecorder(game)
+    ep_transitions: list[dict[str, Any]] = []
+    steps = 0
+    while not state.finished and steps < 1000:
+        actor = next_actor(game)
+        if actor is None:
+            break
+        legal = game.legal_actions(actor)
+        if not legal:
+            break
+        steps += 1
+        if actor == target_seat:
+            p_state = from_engine(state, player_id=actor)
+            p_actions = [
+                {k: v for k, v in item.items() if k not in {"conditionally_legal", "depends_on"}}
+                for item in (p_state.legal_actions.value or [])
+            ]
+            act, trans = target_runner.act(p_state, legal, p_actions, sample=sample_target, rng=rng)
+            if trans is not None and record_transitions:
+                ep_transitions.append(trans)
+            rec.step(actor, act)
+        else:
+            kind, pol = opp_specs[actor]
+            if kind == "rule":
+                if hasattr(pol, "choose_from_game"):
+                    act = pol.choose_from_game(state, rec, actor, legal)
+                else:
+                    act = choose_policy_action(state, actor, pol).action
+            else:
+                p_state = from_engine(state, player_id=actor)
+                p_actions = [
+                    {k: v for k, v in item.items() if k not in {"conditionally_legal", "depends_on"}}
+                    for item in (p_state.legal_actions.value or [])
+                ]
+                act, _ = pol.act(p_state, legal, p_actions, sample=False)
+            rec.step(actor, act)
+
+    assert_zero_sum(state.scores)
+    final_score = float(state.scores[target_seat])
+    won = target_seat in state.win_order
+    dealins = sum(
+        1
+        for ev in state.event_history
+        if ev.get("type") in ("win", "rob_kong_win") and ev.get("from_player") == target_seat
+    )
+    return final_score, won, dealins, ep_transitions
+
+
 def _rollout_chunk_worker(
-    args: tuple[list[int], str, list[str], float, float, float, bool]
+    args: tuple[list[int], str, list[str], float, float, float, bool, bool]
 ) -> dict[str, Any]:
-    """在一个 worker 里顺序跑完分配的一批局数, 返回紧凑 numpy 数组与统计。"""
-    seeds, learner_ckpt, snapshot_paths, anchor_prob, ref_prob, score_scale, eval_mode = args
+    """在一个 worker 里顺序跑完分配的一批局数, 支持同副牌对照降噪 (paired_baseline)。"""
+    seeds, learner_ckpt, snapshot_paths, anchor_prob, ref_prob, score_scale, eval_mode, paired_baseline = args
     assert _W_LEARNER is not None and _W_REF is not None
     _W_LEARNER.reload_if_changed(learner_ckpt)
 
@@ -271,6 +337,7 @@ def _rollout_chunk_worker(
     done_list: list[bool] = []
 
     ep_scores: list[float] = []
+    ep_deltas: list[float] = []
     ep_wins = 0
     ep_dealins = 0
 
@@ -279,13 +346,11 @@ def _rollout_chunk_worker(
         dealer = seed % 4
         learner_seat = (seed // 4) % 4
 
-        # 为其余 3 家分配对手
         opp_specs: dict[int, tuple[str, Any]] = {}
         for s in range(4):
             if s == learner_seat:
                 continue
             if eval_mode:
-                # 评估模式: 固定对抗 Tier-1 规则强锚点 (v7/v9/v11)
                 aname = _W_ANCHOR_NAMES[(seed + s) % len(_W_ANCHOR_NAMES)]
                 opp_specs[s] = ("rule", _W_ANCHORS[aname])
             else:
@@ -299,59 +364,44 @@ def _rollout_chunk_worker(
                     snap_path = rng.choice(snapshot_paths)
                     opp_specs[s] = ("neural", _get_snapshot_runner(snap_path))
 
-        game = Game(seed=seed, dealer=dealer)
-        state = game.reset()
-        rec = PublicRecorder(game)
-
-        ep_transitions: list[dict[str, Any]] = []
-        steps = 0
-        while not state.finished and steps < 1000:
-            actor = next_actor(game)
-            if actor is None:
-                break
-            legal = game.legal_actions(actor)
-            if not legal:
-                break
-            steps += 1
-
-            if actor == learner_seat:
-                p_state = from_engine(state, player_id=actor)
-                p_actions = [
-                    {k: v for k, v in item.items() if k not in {"conditionally_legal", "depends_on"}}
-                    for item in (p_state.legal_actions.value or [])
-                ]
-                act, trans = _W_LEARNER.act(p_state, legal, p_actions, sample=(not eval_mode), rng=rng)
-                if trans is not None and not eval_mode:
-                    ep_transitions.append(trans)
-                rec.step(actor, act)
-            else:
-                kind, pol = opp_specs[actor]
-                if kind == "rule":
-                    if hasattr(pol, "choose_from_game"):
-                        act = pol.choose_from_game(state, rec, actor, legal)
-                    else:
-                        act = choose_policy_action(state, actor, pol).action
-                else:
-                    p_state = from_engine(state, player_id=actor)
-                    p_actions = [
-                        {k: v for k, v in item.items() if k not in {"conditionally_legal", "depends_on"}}
-                        for item in (p_state.legal_actions.value or [])
-                    ]
-                    act, _ = pol.act(p_state, legal, p_actions, sample=False)
-                rec.step(actor, act)
-
-        assert_zero_sum(state.scores)
-        final_score = float(state.scores[learner_seat])
+        final_score, won, dealins, ep_transitions = _play_single_seat_episode(
+            seed=seed,
+            dealer=dealer,
+            target_seat=learner_seat,
+            target_runner=_W_LEARNER,
+            opp_specs=opp_specs,
+            sample_target=(not eval_mode),
+            record_transitions=(not eval_mode),
+            rng=rng,
+        )
         ep_scores.append(final_score)
-        if learner_seat in state.win_order:
-            ep_wins += 1
-        # 统计点炮次数
-        for ev in state.event_history:
-            if ev.get("type") in ("win", "rob_kong_win") and ev.get("from_player") == learner_seat:
-                ep_dealins += 1
+        ep_wins += int(won)
+        ep_dealins += dealins
+
+        if paired_baseline:
+            if eval_mode and seed in _W_EVAL_REF_CACHE:
+                ref_score = _W_EVAL_REF_CACHE[seed]
+            else:
+                ref_score, _, _, _ = _play_single_seat_episode(
+                    seed=seed,
+                    dealer=dealer,
+                    target_seat=learner_seat,
+                    target_runner=_W_REF,
+                    opp_specs=opp_specs,
+                    sample_target=False,
+                    record_transitions=False,
+                    rng=random.Random(seed * 131 + 23),
+                )
+                if eval_mode:
+                    _W_EVAL_REF_CACHE[seed] = ref_score
+            delta_score = final_score - ref_score
+            ep_deltas.append(delta_score)
+            reward_raw = delta_score
+        else:
+            reward_raw = final_score
 
         if ep_transitions and not eval_mode:
-            scaled_reward = final_score / score_scale
+            scaled_reward = reward_raw / score_scale
             last_i = len(ep_transitions) - 1
             for i, tr in enumerate(ep_transitions):
                 feat_list.append(tr["features"])
@@ -368,6 +418,7 @@ def _rollout_chunk_worker(
 
     out: dict[str, Any] = {
         "scores": ep_scores,
+        "deltas": ep_deltas,
         "wins": ep_wins,
         "dealins": ep_dealins,
         "games": len(seeds),
@@ -500,6 +551,7 @@ def run(config: S5V2Config) -> None:
     print(
         f"S5 v2 PPO 启动 | arch={init_meta['architecture']} | enc={init_meta['encoder_version']} | "
         f"device={device.type} | workers={config.workers} | eps/upd={config.episodes_per_update} | "
+        f"paired={config.paired_baseline} | critic_warmup={config.critic_warmup_steps} | "
         f"updates={start_step}->{config.updates} | anchors={','.join(config.anchors)}",
         flush=True,
     )
@@ -532,6 +584,7 @@ def run(config: S5V2Config) -> None:
                     config.ref_prob,
                     config.score_scale,
                     False,
+                    config.paired_baseline,
                 )
                 for chunk in seed_chunks
             ]
@@ -539,6 +592,7 @@ def run(config: S5V2Config) -> None:
             t_rollout = time.perf_counter() - t0
 
             all_scores = [sc for r in results for sc in r["scores"]]
+            all_deltas = [d for r in results for d in r.get("deltas", [])]
             total_games = sum(r["games"] for r in results)
             total_wins = sum(r["wins"] for r in results)
             total_dealins = sum(r["dealins"] for r in results)
@@ -563,6 +617,10 @@ def run(config: S5V2Config) -> None:
             adv_t = torch.from_numpy(advantages)
             ret_t = torch.from_numpy(returns)
 
+            is_critic_warmup = step <= config.critic_warmup_steps
+            for pname, param in model.named_parameters():
+                param.requires_grad_(pname.startswith("value_head.") if is_critic_warmup else True)
+
             model.train()
             t_upd0 = time.perf_counter()
             stats = {"pg": 0.0, "vf": 0.0, "kl": 0.0, "ref_kl": 0.0, "ent": 0.0, "mb": 0}
@@ -580,36 +638,49 @@ def run(config: S5V2Config) -> None:
                     bret = ret_t[idx].to(device)
 
                     out = model(bf, legal_mask=bm, include_aux=False)
-                    with torch.no_grad():
-                        ref_out = ref_model(bf, legal_mask=bm, include_aux=False)
-
-                    new_lp_all = F.log_softmax(out.policy_logits, dim=-1)
-                    new_lp = new_lp_all.gather(-1, ba.unsqueeze(-1)).squeeze(-1)
-                    log_ratio = new_lp - bold_lp
-                    ratio = log_ratio.exp()
-                    approx_kl = float(((ratio - 1.0) - log_ratio).mean().detach().cpu())
-
-                    surr1 = ratio * badv
-                    surr2 = torch.clamp(ratio, 1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon) * badv
-                    pg_loss = -torch.min(surr1, surr2).mean()
                     vf_loss = F.huber_loss(out.value, bret, delta=1.0)
-                    ref_kl = _masked_kl(out.policy_logits, ref_out.policy_logits, bm)
-                    ent = _masked_entropy(out.policy_logits, bm)
 
-                    loss = pg_loss + config.value_coef * vf_loss + ref_kl_coef * ref_kl - config.entropy_coef * ent
+                    if is_critic_warmup:
+                        loss = vf_loss
+                        pg_val = 0.0
+                        approx_kl = 0.0
+                        ref_kl_val = 0.0
+                        ent_val = 0.0
+                    else:
+                        with torch.no_grad():
+                            ref_out = ref_model(bf, legal_mask=bm, include_aux=False)
+                        new_lp_all = F.log_softmax(out.policy_logits, dim=-1)
+                        new_lp = new_lp_all.gather(-1, ba.unsqueeze(-1)).squeeze(-1)
+                        log_ratio = new_lp - bold_lp
+                        ratio = log_ratio.exp()
+                        approx_kl = float(((ratio - 1.0) - log_ratio).mean().detach().cpu())
+
+                        surr1 = ratio * badv
+                        surr2 = torch.clamp(ratio, 1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon) * badv
+                        pg_loss = -torch.min(surr1, surr2).mean()
+                        ref_kl = _masked_kl(out.policy_logits, ref_out.policy_logits, bm)
+                        ent = _masked_entropy(out.policy_logits, bm)
+
+                        loss = pg_loss + config.value_coef * vf_loss + ref_kl_coef * ref_kl - config.entropy_coef * ent
+                        pg_val = float(pg_loss.detach().cpu())
+                        ref_kl_val = float(ref_kl.detach().cpu())
+                        ent_val = float(ent.detach().cpu())
+
                     optimizer.zero_grad(set_to_none=True)
                     loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
+                    torch.nn.utils.clip_grad_norm_(
+                        [p for p in model.parameters() if p.requires_grad], config.grad_clip
+                    )
                     optimizer.step()
 
-                    stats["pg"] += float(pg_loss.detach().cpu())
+                    stats["pg"] += pg_val
                     stats["vf"] += float(vf_loss.detach().cpu())
                     stats["kl"] += approx_kl
-                    stats["ref_kl"] += float(ref_kl.detach().cpu())
-                    stats["ent"] += float(ent.detach().cpu())
+                    stats["ref_kl"] += ref_kl_val
+                    stats["ent"] += ent_val
                     stats["mb"] += 1
 
-                    if approx_kl > config.target_kl:
+                    if not is_critic_warmup and approx_kl > config.target_kl:
                         early_stopped = True
                         break
                 if early_stopped:
@@ -623,7 +694,9 @@ def run(config: S5V2Config) -> None:
                 "step": step,
                 "games": total_games,
                 "samples": n_samples,
+                "critic_warmup": is_critic_warmup,
                 "rollout_score": float(np.mean(all_scores)),
+                "rollout_delta": float(np.mean(all_deltas)) if all_deltas else None,
                 "rollout_win_rate": total_wins / max(1, total_games),
                 "rollout_dealin": total_dealins / max(1, total_games),
                 "pg_loss": stats["pg"] / mb,
@@ -649,11 +722,12 @@ def run(config: S5V2Config) -> None:
             if config.eval_interval > 0 and step % config.eval_interval == 0:
                 eval_seeds = [config.eval_seed_start + i for i in range(config.eval_games)]
                 eval_args = [
-                    (chunk, str(live_weights_path), [], 1.0, 0.0, config.score_scale, True)
+                    (chunk, str(live_weights_path), [], 1.0, 0.0, config.score_scale, True, config.paired_baseline)
                     for chunk in _split_seeds(eval_seeds, config.workers)
                 ]
                 eval_res = pool.map(_rollout_chunk_worker, eval_args)
                 e_scores = [sc for r in eval_res for sc in r["scores"]]
+                e_deltas = [d for r in eval_res for d in r.get("deltas", [])]
                 e_games = sum(r["games"] for r in eval_res)
                 e_wins = sum(r["wins"] for r in eval_res)
                 e_dealins = sum(r["dealins"] for r in eval_res)
@@ -663,19 +737,33 @@ def run(config: S5V2Config) -> None:
                 rec_item["eval_ci95"] = e_ci
                 rec_item["eval_win_rate"] = e_wins / max(1, e_games)
                 rec_item["eval_dealin"] = e_dealins / max(1, e_games)
-                eval_str = (
-                    f" | EVAL({e_games}g) score={e_avg:+.3f}±{e_ci:.3f} "
-                    f"win={rec_item['eval_win_rate']:.1%} dealin={rec_item['eval_dealin']:.3f}"
-                )
-                if e_avg > best_eval_score:
-                    best_eval_score = e_avg
+                if e_deltas:
+                    d_avg = float(np.mean(e_deltas))
+                    d_ci = 1.96 * float(np.std(e_deltas, ddof=1)) / math.sqrt(max(1, len(e_deltas)))
+                    rec_item["eval_delta"] = d_avg
+                    rec_item["eval_delta_ci95"] = d_ci
+                    select_metric = d_avg
+                    eval_str = (
+                        f" | EVAL({e_games}g) dRef={d_avg:+.3f}±{d_ci:.3f} score={e_avg:+.3f} "
+                        f"win={rec_item['eval_win_rate']:.1%} dealin={rec_item['eval_dealin']:.3f}"
+                    )
+                else:
+                    select_metric = e_avg
+                    eval_str = (
+                        f" | EVAL({e_games}g) score={e_avg:+.3f}±{e_ci:.3f} "
+                        f"win={rec_item['eval_win_rate']:.1%} dealin={rec_item['eval_dealin']:.3f}"
+                    )
+                if not is_critic_warmup and select_metric > best_eval_score:
+                    best_eval_score = select_metric
                     _save_policy_checkpoint(ckpt_dir / "best_s5_v2.pt", model, init_meta, step, {"metrics": rec_item})
                     eval_str += " *NEW BEST*"
 
             history.append(rec_item)
+            delta_txt = f" dRef={rec_item['rollout_delta']:+.3f}" if rec_item.get("rollout_delta") is not None else ""
+            warm_txt = " [WARMUP]" if is_critic_warmup else ""
             print(
-                f"step {step:04d}/{config.updates} | "
-                f"score={rec_item['rollout_score']:+.3f} win={rec_item['rollout_win_rate']:.1%} "
+                f"step {step:04d}/{config.updates}{warm_txt} | "
+                f"score={rec_item['rollout_score']:+.3f}{delta_txt} win={rec_item['rollout_win_rate']:.1%} "
                 f"dealin={rec_item['rollout_dealin']:.3f} | "
                 f"kl={rec_item['approx_kl']:.4f} rkl={rec_item['ref_kl']:.4f} vf={rec_item['vf_loss']:.4f} | "
                 f"n={n_samples} ({rec_item['rollout_s']}s+{rec_item['update_s']}s){eval_str}",
@@ -721,7 +809,10 @@ def _parse_args() -> S5V2Config:
     parser.add_argument("--snapshot-interval", type=int, default=25)
     parser.add_argument("--save-interval", type=int, default=5)
     parser.add_argument("--eval-interval", type=int, default=25)
-    parser.add_argument("--eval-games", type=int, default=200)
+    parser.add_argument("--eval-games", type=int, default=400)
+    parser.add_argument("--no-paired-baseline", dest="paired_baseline", action="store_false", help="关闭同副牌对照降噪 (默认开启)")
+    parser.set_defaults(paired_baseline=True)
+    parser.add_argument("--critic-warmup-steps", type=int, default=30, help="前 N 步只热身估分员 (value_head), 不动出牌策略")
     parser.add_argument("--seed", type=int, default=20261218)
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
