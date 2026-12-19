@@ -1,0 +1,17 @@
+[package]
+name = "mahjong_rust"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance Rust engine for Sichuan Mahjong (Bloody Battle / 血战到底)"
+
+[lib]
+name = "mahjong_rust"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.22", features = ["extension-module"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

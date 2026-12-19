@@ -35,3 +35,8 @@ outputs/
 
 # 参选者独立工作目录(不追踪)
 contenders/
+
+# Rust build artifacts
+rust_engine/target/
+*.pyd
+

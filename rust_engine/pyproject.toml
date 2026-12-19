@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.5,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "mahjong_rust"
+version = "0.1.0"
+requires-python = ">=3.9"
+description = "Rust core engine for Sichuan Mahjong (Bloody Battle)"
+
+[tool.maturin]
+module-name = "mahjong_rust"
+features = ["pyo3/extension-module"]
