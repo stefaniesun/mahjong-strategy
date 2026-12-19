@@ -312,11 +312,9 @@ def _play_single_seat_episode(
     assert_zero_sum(state.scores)
     final_score = float(state.scores[target_seat])
     won = target_seat in state.win_order
-    dealins = sum(
-        1
-        for ev in state.event_history
-        if ev.get("type") in ("win", "rob_kong_win") and ev.get("from_player") == target_seat
-    )
+    # GameState 无 event_history; 与 run_arena_tournament 口径一致, 用 PublicRecorder.wins
+    # 统计非自摸且放铳者为 target_seat 的胡牌次数
+    dealins = sum(1 for w in rec.wins if not w.self_draw and w.from_seat == target_seat)
     return final_score, won, dealins, ep_transitions
 
 

@@ -218,10 +218,8 @@ def _play_one_dagger_game(seed: int, max_steps: int = 1000) -> tuple[list[dict[s
     assert_zero_sum(state.scores)
     scores = list(state.scores)
     student_score = float(scores[student_seat])
-    student_dealt_in = any(
-        ev.get("type") in ("win", "rob_kong_win") and ev.get("from_player") == student_seat
-        for ev in state.event_history
-    )
+    # GameState 无 event_history; 与 run_arena_tournament 口径一致, 用 PublicRecorder.wins
+    student_dealt_in = any(not w.self_draw and w.from_seat == student_seat for w in rec.wins)
     heavy_loss = student_score <= -6.0
     is_hard_game = student_dealt_in or heavy_loss
 
