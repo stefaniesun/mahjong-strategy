@@ -24,7 +24,7 @@ from engine.actions import Action, ActionKind
 from engine.config import active_rule_config
 from engine.game import Game
 from engine.settlement import assert_zero_sum
-from engine.tiles import SUITS, full_wall
+from engine.tiles import SUITS, full_wall, tile_to_str
 from play.session import next_actor
 from selfplay.data_recorder import _action_to_dict
 from state.action_space import action_space_size, action_to_index
@@ -34,10 +34,21 @@ def _clean_action(action_dict: dict) -> dict:
     return {k: v for k, v in action_dict.items() if k not in {"conditionally_legal", "depends_on"}}
 
 
+def _action_to_space_dict(action: Action) -> dict:
+    """把引擎 Action 转成 action_space 使用的字符串格式 (tile_to_str, 如 "5W")。"""
+    return {
+        "kind": action.kind.value,
+        "tiles": [tile_to_str(tile) for tile in action.tiles],
+        "tile": None if action.tile is None else tile_to_str(action.tile),
+        "suit": None if action.suit is None else action.suit.value,
+        "kong_kind": None if action.kong_kind is None else action.kong_kind.value,
+    }
+
+
 def _py_legal_map(py_game: Game, actor: int) -> dict[int, Action]:
     mapping: dict[int, Action] = {}
     for act in py_game.legal_actions(actor):
-        idx = action_to_index(_clean_action(_action_to_dict(act)))
+        idx = action_to_index(_clean_action(_action_to_space_dict(act)))
         if idx not in mapping:
             mapping[idx] = act
     return mapping
