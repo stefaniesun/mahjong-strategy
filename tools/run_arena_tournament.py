@@ -52,16 +52,25 @@ from policies.rule_policy import RulePolicy
 from policies.rule_policy_plus import PlusConfig, RulePlusPolicy
 
 DEFAULT_S4_POLICY = ROOT / "training_artifacts" / "S4" / "v5_20260718_encoder_v4" / "checkpoints" / "policy_s4.pt"
+DEFAULT_S4_V2_POLICY = (
+    ROOT / "training_artifacts" / "S4" / "v6_20261216_s4_v2_encoder_v5" / "checkpoints" / "best_s4_v2.pt"
+)
 
 # 每个 worker 进程内的策略实例缓存(避免每局重复加载 PyTorch 模型)
 _WORKER_POLICIES: dict[str, object] = {}
 
 
-def _init_worker(policy_names: list[str], s4_path: str | None, s5_path: str | None) -> None:
+def _init_worker(
+    policy_names: list[str],
+    s4_path: str | None,
+    s5_path: str | None,
+    s4_v2_path: str | None = None,
+    s5_v2_path: str | None = None,
+) -> None:
     # 限制多进程下每个 worker 的 PyTorch 线程数为 1, 防止 CPU 核间争抢导致大幅减速
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
-    if "s4_v5" in policy_names or "s5" in policy_names:
+    if "s4_v5" in policy_names or "s4_v2" in policy_names or "s5" in policy_names or "s5_v2" in policy_names:
         try:
             import torch
 
@@ -85,6 +94,15 @@ def _init_worker(policy_names: list[str], s4_path: str | None, s5_path: str | No
 
             pol, _ = load_ai("s4", Path(s4_path) if s4_path else DEFAULT_S4_POLICY)
             _WORKER_POLICIES[name] = pol
+        elif name == "s4_v2":
+            from policies.s4_v2_policy import S4V2Policy
+
+            _WORKER_POLICIES[name] = S4V2Policy(Path(s4_v2_path) if s4_v2_path else DEFAULT_S4_V2_POLICY)
+        elif name == "s5_v2":
+            from policies.s4_v2_policy import S4V2Policy
+
+            assert s5_v2_path is not None, "s5_v2 requires --s5-v2-checkpoint"
+            _WORKER_POLICIES[name] = S4V2Policy(Path(s5_v2_path))
         elif name == "s5":
             from play.ai import load_ai
 
@@ -383,9 +401,21 @@ def main() -> None:
     parser.add_argument("--seed-start", type=int, default=120_000)
     parser.add_argument("--workers", type=int, default=max(1, (mp.cpu_count() or 4) - 1))
     parser.add_argument("--batch-deals", type=int, default=12, help="每次 checkpoint 批处理的牌副数")
-    parser.add_argument("--no-s4", action="store_true", help="不加载 S4 v5 神经网络模型")
+    parser.add_argument("--no-s4", action="store_true", help="不加载 S4 v5 / v2 神经网络模型")
     parser.add_argument("--s4-checkpoint", type=Path, default=DEFAULT_S4_POLICY)
+    parser.add_argument(
+        "--s4-v2-checkpoint",
+        type=Path,
+        default=DEFAULT_S4_V2_POLICY,
+        help="S4 v2 MultiTaskNet checkpoint 路径 (默认使用归档 best_s4_v2.pt)",
+    )
     parser.add_argument("--s5-checkpoint", type=Path, default=None, help="可选: 加入 S5 强化学习存档路径")
+    parser.add_argument(
+        "--s5-v2-checkpoint",
+        type=Path,
+        default=None,
+        help="可选: 加入 S5 v2 (PPO, 与 S4 v2 同格式) checkpoint, 策略名 s5_v2",
+    )
     parser.add_argument("--policies", type=str, default=None, help="手动指定参赛策略列表, 逗号分隔")
     parser.add_argument(
         "--allow-deprecated",
@@ -402,6 +432,8 @@ def main() -> None:
         policies = ["s3_rule", "s3_plus", "assistant_det", "assistant_rand"]
         if not args.no_s4 and args.s4_checkpoint.is_file():
             policies.append("s4_v5")
+        if not args.no_s4 and args.s4_v2_checkpoint.is_file():
+            policies.append("s4_v2")
         if args.s5_checkpoint is not None:
             if not args.s5_checkpoint.is_file():
                 raise FileNotFoundError(f"S5 checkpoint not found: {args.s5_checkpoint}")
@@ -447,7 +479,15 @@ def main() -> None:
     t0 = time.time()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     s4_arg = str(args.s4_checkpoint) if "s4_v5" in policies else None
+    s4_v2_arg = str(args.s4_v2_checkpoint) if "s4_v2" in policies else None
     s5_arg = str(args.s5_checkpoint) if ("s5" in policies and args.s5_checkpoint) else None
+    s5_v2_arg = (
+        str(args.s5_v2_checkpoint)
+        if ("s5_v2" in policies and args.s5_v2_checkpoint is not None)
+        else None
+    )
+    if "s5_v2" in policies and s5_v2_arg is None:
+        raise SystemExit("策略 s5_v2 需要同时传入 --s5-v2-checkpoint")
 
     if pending:
         # 切分成小任务块, 每跑完一批 workers*chunk 即写 checkpoint
@@ -457,7 +497,7 @@ def main() -> None:
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=args.workers,
             initializer=_init_worker,
-            initargs=(policies, s4_arg, s5_arg),
+            initargs=(policies, s4_arg, s5_arg, s4_v2_arg, s5_v2_arg),
         ) as ex:
             for start in range(0, len(batches), wave_size):
                 wave = batches[start : start + wave_size]

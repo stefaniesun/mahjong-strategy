@@ -81,3 +81,56 @@ def test_engine_win_records_match_publicly_observed_winning_tiles():
             assert record.kind == ("self_draw" if public.self_draw else "rob_kong" if public.robbing_kong else "discard")
             assert record.from_player == public.from_seat
     assert {"discard", "self_draw"} <= kinds
+
+
+def test_pending_robbed_kong_tile_is_not_double_counted():
+    """抢杠胡后仍有其他家待响应时: 被抢的补杠牌已亮出并计入 revealed_win_hands,
+    但引擎在 pending 期间仍把它暂存在杠者手里, 暗手牌统计必须把它排除, 否则 5W 会被算成 5 张。"""
+    from collections import Counter
+
+    from engine.hand import Hand
+    from engine.meld import Meld, MeldKind
+    from engine.state import GameState, PendingRobKong, WinRecord
+    from engine.tiles import full_wall, parse_tile
+
+    five = parse_tile("5W")
+    p0_hand = Hand.from_strings(
+        ["1T", "2T", "3T", "4T", "5T", "6T", "7T", "8T", "9T", "1B", "5W"]
+    )
+    p0_hand.melds.append(Meld(MeldKind.PONG, (five, five, five), exposed=True, from_player=3))
+    p1_hand = Hand.from_strings(
+        ["2B", "3B", "4B", "5B", "6B", "7B", "8B", "9B", "1W", "2W", "3W", "4W", "6W"]
+    )
+    taken = Counter()
+    for hand in (p0_hand, p1_hand):
+        for tile in hand.tiles():
+            taken[tile.index] += 1
+        for meld in hand.melds:
+            for tile in meld.tiles:
+                taken[tile.index] += 1
+    rest = []
+    for tile in full_wall():
+        if taken[tile.index] > 0:
+            taken[tile.index] -= 1
+        else:
+            rest.append(tile)
+    state = GameState(
+        hands=[p0_hand, p1_hand, Hand.from_tiles(rest[:13]), Hand.from_tiles(rest[13:26])],
+        wall=rest[26:],
+        dealer=2,
+        current_player=2,
+        phase="play",
+        won=[False, True, False, False],
+        win_order=[1],
+        win_records=[None, WinRecord(tile=five, kind="rob_kong", from_player=0), None, None],
+        pending_rob_kong=PendingRobKong(kong_player=0, tile=five, winners=[2], robbers=[1]),
+    )
+
+    assert five not in hidden_hand_tiles(state, 0)
+
+    protocol_state = from_engine(state, player_id=2)
+    locations = _oracle_tile_locations(state, protocol_state)
+    index = five.index
+    assert sum(locations["counts"][index]) == 0
+    assert protocol_state.facts.seen_counts.value[index] == 4
+

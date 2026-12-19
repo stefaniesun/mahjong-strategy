@@ -306,10 +306,17 @@ def _build_epoch_cache(
         if not (config.reuse_cache and out_files[idx].is_file() and out_files[idx].stat().st_size > 0)
     ]
     started = time.perf_counter()
+    total = 0
+    done = 0
     with mp.Pool(processes=config.workers, initializer=_worker_init) as pool:
-        results = list(pool.imap(_encode_shard_worker, tasks, chunksize=1))
-    total = sum(count for _, count in results)
-    print(f"[cache] epoch {epoch + 1}: built {len(results)} shards, {total} samples, {time.perf_counter() - started:.1f}s", flush=True)
+        for _, count in pool.imap_unordered(_encode_shard_worker, tasks, chunksize=1):
+            total += count
+            done += 1
+            print(
+                f"[cache] epoch {epoch + 1}: {done}/{len(tasks)} shards, {total} samples, {time.perf_counter() - started:.1f}s",
+                flush=True,
+            )
+    print(f"[cache] epoch {epoch + 1}: built {len(tasks)} shards, {total} samples, {time.perf_counter() - started:.1f}s", flush=True)
     return out_files
 
 
