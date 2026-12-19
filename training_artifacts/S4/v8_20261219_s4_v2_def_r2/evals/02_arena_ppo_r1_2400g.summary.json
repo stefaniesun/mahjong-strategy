@@ -1,0 +1,241 @@
+{
+  "policies": [
+    "s4_v2",
+    "s5_v2",
+    "v7_winchoice_det",
+    "v9_flush_push_cal_det",
+    "v11_astra_det"
+  ],
+  "deals": 600,
+  "rotate": true,
+  "seed_start": 200000,
+  "elapsed_sec": 498.18,
+  "summary": {
+    "total_games": 2400,
+    "bad_games": 0,
+    "leaderboard": [
+      {
+        "policy": "s5_v2",
+        "seat_games": 1940,
+        "deals": 440,
+        "mean_score": 0.1481,
+        "ci95": 0.1827,
+        "win_rate": 0.7376,
+        "self_draw_rate": 0.317,
+        "deal_in_per_game": 0.4165,
+        "kongs_per_game": 0.2387,
+        "avg_win_score": 2.08,
+        "big_win_rate": 0.1562,
+        "blowup_rate": 0.1268,
+        "flush_wins": 178,
+        "flush_per_game": 0.0918,
+        "flush_of_wins": 0.1244,
+        "avg_flush_score": 5.77
+      },
+      {
+        "policy": "v7_winchoice_det",
+        "seat_games": 1916,
+        "deals": 442,
+        "mean_score": 0.1134,
+        "ci95": 0.1846,
+        "win_rate": 0.7182,
+        "self_draw_rate": 0.2949,
+        "deal_in_per_game": 0.4024,
+        "kongs_per_game": 0.2349,
+        "avg_win_score": 2.078,
+        "big_win_rate": 0.1644,
+        "blowup_rate": 0.1242,
+        "flush_wins": 162,
+        "flush_per_game": 0.0846,
+        "flush_of_wins": 0.1177,
+        "avg_flush_score": 5.994
+      },
+      {
+        "policy": "s4_v2",
+        "seat_games": 1916,
+        "deals": 439,
+        "mean_score": -0.0301,
+        "ci95": 0.1834,
+        "win_rate": 0.7124,
+        "self_draw_rate": 0.298,
+        "deal_in_per_game": 0.3862,
+        "kongs_per_game": 0.2479,
+        "avg_win_score": 1.999,
+        "big_win_rate": 0.1529,
+        "blowup_rate": 0.1404,
+        "flush_wins": 166,
+        "flush_per_game": 0.0866,
+        "flush_of_wins": 0.1216,
+        "avg_flush_score": 5.355
+      },
+      {
+        "policy": "v9_flush_push_cal_det",
+        "seat_games": 1864,
+        "deals": 431,
+        "mean_score": -0.0972,
+        "ci95": 0.1919,
+        "win_rate": 0.6947,
+        "self_draw_rate": 0.2956,
+        "deal_in_per_game": 0.4179,
+        "kongs_per_game": 0.2248,
+        "avg_win_score": 2.056,
+        "big_win_rate": 0.1502,
+        "blowup_rate": 0.1363,
+        "flush_wins": 153,
+        "flush_per_game": 0.0821,
+        "flush_of_wins": 0.1181,
+        "avg_flush_score": 6.32
+      },
+      {
+        "policy": "v11_astra_det",
+        "seat_games": 1964,
+        "deals": 450,
+        "mean_score": -0.1556,
+        "ci95": 0.1986,
+        "win_rate": 0.6782,
+        "self_draw_rate": 0.2841,
+        "deal_in_per_game": 0.4282,
+        "kongs_per_game": 0.2632,
+        "avg_win_score": 2.278,
+        "big_win_rate": 0.1594,
+        "blowup_rate": 0.1522,
+        "flush_wins": 212,
+        "flush_per_game": 0.1079,
+        "flush_of_wins": 0.1592,
+        "avg_flush_score": 5.764
+      }
+    ],
+    "pairwise": {
+      "s4_v2": {
+        "s5_v2": {
+          "deals": 298,
+          "diff": -0.2619,
+          "ci95": 0.341,
+          "sig": false
+        },
+        "v7_winchoice_det": {
+          "deals": 309,
+          "diff": -0.2207,
+          "ci95": 0.3605,
+          "sig": false
+        },
+        "v9_flush_push_cal_det": {
+          "deals": 296,
+          "diff": -0.0151,
+          "ci95": 0.4021,
+          "sig": false
+        },
+        "v11_astra_det": {
+          "deals": 314,
+          "diff": 0.26,
+          "ci95": 0.3901,
+          "sig": false
+        }
+      },
+      "s5_v2": {
+        "s4_v2": {
+          "deals": 298,
+          "diff": 0.2619,
+          "ci95": 0.341,
+          "sig": false
+        },
+        "v7_winchoice_det": {
+          "deals": 309,
+          "diff": 0.0376,
+          "ci95": 0.3835,
+          "sig": false
+        },
+        "v9_flush_push_cal_det": {
+          "deals": 291,
+          "diff": 0.2845,
+          "ci95": 0.4043,
+          "sig": false
+        },
+        "v11_astra_det": {
+          "deals": 307,
+          "diff": 0.2508,
+          "ci95": 0.3776,
+          "sig": false
+        }
+      },
+      "v7_winchoice_det": {
+        "s4_v2": {
+          "deals": 309,
+          "diff": 0.2207,
+          "ci95": 0.3605,
+          "sig": false
+        },
+        "s5_v2": {
+          "deals": 309,
+          "diff": -0.0376,
+          "ci95": 0.3835,
+          "sig": false
+        },
+        "v9_flush_push_cal_det": {
+          "deals": 300,
+          "diff": 0.2537,
+          "ci95": 0.3292,
+          "sig": false
+        },
+        "v11_astra_det": {
+          "deals": 316,
+          "diff": 0.2761,
+          "ci95": 0.3786,
+          "sig": false
+        }
+      },
+      "v9_flush_push_cal_det": {
+        "s4_v2": {
+          "deals": 296,
+          "diff": 0.0151,
+          "ci95": 0.4021,
+          "sig": false
+        },
+        "s5_v2": {
+          "deals": 291,
+          "diff": -0.2845,
+          "ci95": 0.4043,
+          "sig": false
+        },
+        "v7_winchoice_det": {
+          "deals": 300,
+          "diff": -0.2537,
+          "ci95": 0.3292,
+          "sig": false
+        },
+        "v11_astra_det": {
+          "deals": 307,
+          "diff": 0.1136,
+          "ci95": 0.3956,
+          "sig": false
+        }
+      },
+      "v11_astra_det": {
+        "s4_v2": {
+          "deals": 314,
+          "diff": -0.26,
+          "ci95": 0.3901,
+          "sig": false
+        },
+        "s5_v2": {
+          "deals": 307,
+          "diff": -0.2508,
+          "ci95": 0.3776,
+          "sig": false
+        },
+        "v7_winchoice_det": {
+          "deals": 316,
+          "diff": -0.2761,
+          "ci95": 0.3786,
+          "sig": false
+        },
+        "v9_flush_push_cal_det": {
+          "deals": 307,
+          "diff": -0.1136,
+          "ci95": 0.3956,
+          "sig": false
+        }
+      }
+    }
+  }
+}

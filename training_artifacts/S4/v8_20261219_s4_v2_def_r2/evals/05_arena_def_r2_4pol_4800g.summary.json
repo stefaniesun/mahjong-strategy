@@ -1,0 +1,172 @@
+{
+  "policies": [
+    "s4_v2",
+    "s5_v2",
+    "v7_winchoice_det",
+    "v9_flush_push_cal_det"
+  ],
+  "deals": 1200,
+  "rotate": true,
+  "seed_start": 300000,
+  "elapsed_sec": 1137.82,
+  "summary": {
+    "total_games": 4800,
+    "bad_games": 0,
+    "leaderboard": [
+      {
+        "policy": "v7_winchoice_det",
+        "seat_games": 4668,
+        "deals": 1086,
+        "mean_score": 0.0473,
+        "ci95": 0.1152,
+        "win_rate": 0.7125,
+        "self_draw_rate": 0.2879,
+        "deal_in_per_game": 0.4092,
+        "kongs_per_game": 0.2329,
+        "avg_win_score": 2.065,
+        "big_win_rate": 0.1444,
+        "blowup_rate": 0.1298,
+        "flush_wins": 410,
+        "flush_per_game": 0.0878,
+        "flush_of_wins": 0.1233,
+        "avg_flush_score": 6.015
+      },
+      {
+        "policy": "v9_flush_push_cal_det",
+        "seat_games": 4932,
+        "deals": 1104,
+        "mean_score": 0.0296,
+        "ci95": 0.1124,
+        "win_rate": 0.707,
+        "self_draw_rate": 0.292,
+        "deal_in_per_game": 0.4092,
+        "kongs_per_game": 0.2322,
+        "avg_win_score": 2.037,
+        "big_win_rate": 0.1462,
+        "blowup_rate": 0.1273,
+        "flush_wins": 481,
+        "flush_per_game": 0.0975,
+        "flush_of_wins": 0.1379,
+        "avg_flush_score": 5.709
+      },
+      {
+        "policy": "s5_v2",
+        "seat_games": 4732,
+        "deals": 1087,
+        "mean_score": -0.0217,
+        "ci95": 0.1149,
+        "win_rate": 0.7031,
+        "self_draw_rate": 0.2861,
+        "deal_in_per_game": 0.4368,
+        "kongs_per_game": 0.2432,
+        "avg_win_score": 2.074,
+        "big_win_rate": 0.1456,
+        "blowup_rate": 0.1376,
+        "flush_wins": 441,
+        "flush_per_game": 0.0932,
+        "flush_of_wins": 0.1326,
+        "avg_flush_score": 6.345
+      },
+      {
+        "policy": "s4_v2",
+        "seat_games": 4868,
+        "deals": 1099,
+        "mean_score": -0.0464,
+        "ci95": 0.1126,
+        "win_rate": 0.7093,
+        "self_draw_rate": 0.2935,
+        "deal_in_per_game": 0.4172,
+        "kongs_per_game": 0.227,
+        "avg_win_score": 2.067,
+        "big_win_rate": 0.1442,
+        "blowup_rate": 0.1419,
+        "flush_wins": 445,
+        "flush_per_game": 0.0914,
+        "flush_of_wins": 0.1289,
+        "avg_flush_score": 5.569
+      }
+    ],
+    "pairwise": {
+      "s4_v2": {
+        "s5_v2": {
+          "deals": 1002,
+          "diff": -0.0272,
+          "ci95": 0.1705,
+          "sig": false
+        },
+        "v7_winchoice_det": {
+          "deals": 1007,
+          "diff": -0.1121,
+          "ci95": 0.2108,
+          "sig": false
+        },
+        "v9_flush_push_cal_det": {
+          "deals": 1019,
+          "diff": -0.0733,
+          "ci95": 0.2039,
+          "sig": false
+        }
+      },
+      "s5_v2": {
+        "s4_v2": {
+          "deals": 1002,
+          "diff": 0.0272,
+          "ci95": 0.1705,
+          "sig": false
+        },
+        "v7_winchoice_det": {
+          "deals": 997,
+          "diff": -0.0637,
+          "ci95": 0.2118,
+          "sig": false
+        },
+        "v9_flush_push_cal_det": {
+          "deals": 1010,
+          "diff": -0.0434,
+          "ci95": 0.2095,
+          "sig": false
+        }
+      },
+      "v7_winchoice_det": {
+        "s4_v2": {
+          "deals": 1007,
+          "diff": 0.1121,
+          "ci95": 0.2108,
+          "sig": false
+        },
+        "s5_v2": {
+          "deals": 997,
+          "diff": 0.0637,
+          "ci95": 0.2118,
+          "sig": false
+        },
+        "v9_flush_push_cal_det": {
+          "deals": 1008,
+          "diff": -0.0056,
+          "ci95": 0.1682,
+          "sig": false
+        }
+      },
+      "v9_flush_push_cal_det": {
+        "s4_v2": {
+          "deals": 1019,
+          "diff": 0.0733,
+          "ci95": 0.2039,
+          "sig": false
+        },
+        "s5_v2": {
+          "deals": 1010,
+          "diff": 0.0434,
+          "ci95": 0.2095,
+          "sig": false
+        },
+        "v7_winchoice_det": {
+          "deals": 1008,
+          "diff": 0.0056,
+          "ci95": 0.1682,
+          "sig": false
+        }
+      }
+    }
+  }
+}

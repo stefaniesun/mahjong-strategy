@@ -1,0 +1,22 @@
+S4 v2 DAgger 启动 | student=training_artifacts\S4\v7_20261218_tile_centric_v6_dagger\checkpoints\best_s4_v2.pt | teacher=v7_winchoice_det | focus=defense_hard | opponents=v7_winchoice_det,v9_flush_push_cal_det,v11_astra_det | total=10000 | todo=20 shards | workers=8
+  [shard 1/20 |  534.1s | ETA ~169.1m] part_1101000_1101500.jsonl.gz games=500 records=8131
+  [shard 2/20 |  540.3s | ETA ~81.1m] part_1100000_1100500.jsonl.gz games=500 records=8850
+  [shard 3/20 |  544.0s | ETA ~51.4m] part_1100500_1101000.jsonl.gz games=500 records=9039
+  [shard 4/20 |  544.9s | ETA ~36.3m] part_1103500_1104000.jsonl.gz games=500 records=8333
+  [shard 5/20 |  547.1s | ETA ~27.4m] part_1103000_1103500.jsonl.gz games=500 records=7889
+  [shard 6/20 |  547.6s | ETA ~21.3m] part_1101500_1102000.jsonl.gz games=500 records=8890
+  [shard 7/20 |  549.7s | ETA ~17.0m] part_1102500_1103000.jsonl.gz games=500 records=8428
+  [shard 8/20 |  552.7s | ETA ~13.8m] part_1102000_1102500.jsonl.gz games=500 records=9101
+  [shard 9/20 | 1087.3s | ETA ~22.1m] part_1104000_1104500.jsonl.gz games=500 records=10086
+  [shard 10/20 | 1088.3s | ETA ~18.1m] part_1106000_1106500.jsonl.gz games=500 records=8918
+  [shard 11/20 | 1091.1s | ETA ~14.9m] part_1105500_1106000.jsonl.gz games=500 records=8876
+  [shard 12/20 | 1091.5s | ETA ~12.1m] part_1106500_1107000.jsonl.gz games=500 records=8781
+  [shard 13/20 | 1092.1s | ETA ~ 9.8m] part_1104500_1105000.jsonl.gz games=500 records=8172
+  [shard 14/20 | 1094.5s | ETA ~ 7.8m] part_1105000_1105500.jsonl.gz games=500 records=8932
+  [shard 15/20 | 1094.9s | ETA ~ 6.1m] part_1107000_1107500.jsonl.gz games=500 records=9548
+  [shard 16/20 | 1097.3s | ETA ~ 4.6m] part_1107500_1108000.jsonl.gz games=500 records=8506
+  [shard 17/20 | 1506.6s | ETA ~ 4.4m] part_1109000_1109500.jsonl.gz games=500 records=8068
+  [shard 18/20 | 1507.0s | ETA ~ 2.8m] part_1108000_1108500.jsonl.gz games=500 records=8535
+  [shard 19/20 | 1510.4s | ETA ~ 1.3m] part_1109500_1110000.jsonl.gz games=500 records=8658
+  [shard 20/20 | 1511.4s | ETA ~ 0.0m] part_1108500_1109000.jsonl.gz games=500 records=8303
+DONE: 10000 games, 174044 records -> outputs\s4_v2_dagger_r2_defense\manifest.json

@@ -1,0 +1,102 @@
+{
+  "architecture": "tile_centric_s4_v2",
+  "encoder_version": "s2.v4.encoder.v6",
+  "profile_mode": "clean",
+  "config": {
+    "data_dir": "outputs\\s4_v2_dagger_r2_defense\\shards",
+    "manifest": "outputs\\s4_v2_dagger_r2_defense\\manifest.json",
+    "output_dir": "cloud_outputs\\s4_v2_def_r2",
+    "arch": "tile_centric",
+    "encoder_version": "s2.v4.encoder.v6",
+    "profile_mode": "clean",
+    "seed": 20261215,
+    "batch_size": 512,
+    "hidden_size": 512,
+    "residual_blocks": 6,
+    "d_model": 256,
+    "conv_blocks": 3,
+    "transformer_layers": 3,
+    "num_heads": 8,
+    "dropout": 0.05,
+    "learning_rate": 0.0001,
+    "min_learning_rate": 1e-05,
+    "weight_decay": 0.0001,
+    "warmup_ratio": 0.05,
+    "grad_clip": 1.0,
+    "epochs": 3,
+    "value_loss_weight": 0.25,
+    "aux_belief_weight": 0.3,
+    "eval_samples": 30000,
+    "device": "cpu",
+    "workers": 8,
+    "pipeline": "cached",
+    "cache_dir": "D:\\workspace\\mahjong-strategy\\outputs\\s4_v2_def_r2_cache",
+    "reuse_cache": true,
+    "keep_cache": true,
+    "resume_from": "training_artifacts\\S4\\v7_20261218_tile_centric_v6_dagger\\checkpoints\\best_s4_v2.pt",
+    "extra_data_dirs": [
+      "outputs/s4_v2_def_r2_mix"
+    ]
+  },
+  "data": {
+    "games": 14000,
+    "decision_records": 447335,
+    "compressed_bytes": 87099736,
+    "dataset_fingerprint": "a62fd7f0b3d1cf3ae1d4f38e6b1c3416069848e60c43e3d8b03cde4e51da9873"
+  },
+  "best_val_non_forced_acc": 0.913515910854862,
+  "test_metrics": {
+    "samples": 20306.0,
+    "total_loss": 0.7037891721262857,
+    "policy_loss": 0.26191017998564625,
+    "value_loss": 0.11865484332035624,
+    "aux_loss": 1.3740508748453426,
+    "top1_accuracy": 0.9662168817098394,
+    "non_forced_accuracy": 0.9170094362448584
+  },
+  "history": [
+    {
+      "epoch": 1,
+      "samples": 404804,
+      "lr": 8.077794381416607e-05,
+      "train_policy_loss": 0.16842203821483967,
+      "train_value_loss": 0.11120870758324246,
+      "train_aux_loss": 1.3565591827268035,
+      "train_non_forced_acc": 0.9406778112724947,
+      "val_policy_loss": 0.317370029273532,
+      "val_value_loss": 0.11170524154926982,
+      "val_non_forced_acc": 0.9130724027053997,
+      "elapsed_seconds": 2335.9
+    },
+    {
+      "epoch": 2,
+      "samples": 404804,
+      "lr": 3.273694275169063e-05,
+      "train_policy_loss": 0.1298755156550561,
+      "train_value_loss": 0.10981826981217309,
+      "train_aux_loss": 1.3531121897662228,
+      "train_non_forced_acc": 0.9505922474955086,
+      "val_policy_loss": 0.29873436626352795,
+      "val_value_loss": 0.11327729178494088,
+      "val_non_forced_acc": 0.9122962634438407,
+      "elapsed_seconds": 1824.52
+    },
+    {
+      "epoch": 3,
+      "samples": 404804,
+      "lr": 1e-05,
+      "train_policy_loss": 0.11437654696498654,
+      "train_value_loss": 0.11015589735884695,
+      "train_aux_loss": 1.3506938330112437,
+      "train_non_forced_acc": 0.9571328522273986,
+      "val_policy_loss": 0.27052180936956033,
+      "val_value_loss": 0.11227578092479598,
+      "val_non_forced_acc": 0.913515910854862,
+      "elapsed_seconds": 1823.04
+    }
+  ],
+  "checkpoints": {
+    "best": "cloud_outputs\\s4_v2_def_r2\\checkpoints\\best_s4_v2.pt",
+    "latest": "cloud_outputs\\s4_v2_def_r2\\checkpoints\\latest_s4_v2.pt"
+  }
+}
