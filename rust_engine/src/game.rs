@@ -65,6 +65,15 @@ pub enum WinKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscardEvent {
+    pub player: u8,
+    pub tile: u8,
+    pub tsumogiri: bool,
+    pub after_meld: bool,
+    pub turn_index: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WinRecord {
     pub tile: Option<u8>,
     pub kind: WinKind,
@@ -86,7 +95,10 @@ pub struct GameEngine {
     pub win_records: [Option<WinRecord>; 4],
     pub last_drawn: [Option<u8>; 4],
     pub rivers: [Vec<u8>; 4],
+    pub discard_events: Vec<DiscardEvent>,
+    pub after_meld_turn: [bool; 4],
     pub swap_choices: [Option<[u8; 3]>; 4],
+    pub swap_received: [Option<[u8; 3]>; 4],
     pub swap_direction: i32,
     pub dice: (u8, u8),
     pub pending_discard: Option<PendingDiscard>,
@@ -124,7 +136,10 @@ impl GameEngine {
             win_records: [None; 4],
             last_drawn: [None; 4],
             rivers: Default::default(),
+            discard_events: Vec::with_capacity(80),
+            after_meld_turn: [false; 4],
             swap_choices: [None; 4],
+            swap_received: [None; 4],
             swap_direction: 1,
             dice: (1, 1),
             pending_discard: None,
@@ -204,7 +219,10 @@ impl GameEngine {
         for r in &mut self.rivers {
             r.clear();
         }
+        self.discard_events.clear();
+        self.after_meld_turn = [false; 4];
         self.swap_choices = [None; 4];
+        self.swap_received = [None; 4];
         self.swap_direction = swap_direction_from_dice_sum(dice_sum);
         self.dice = dice;
         self.pending_discard = None;
@@ -432,6 +450,7 @@ impl GameEngine {
             for (giver, opt_tiles) in choices.iter().enumerate() {
                 let tiles = opt_tiles.unwrap();
                 let receiver = (giver as i32 - self.swap_direction).rem_euclid(4) as usize;
+                self.swap_received[receiver] = Some(tiles);
                 for &t in &tiles {
                     self.hands[receiver].add(t)?;
                 }
@@ -464,8 +483,19 @@ impl GameEngine {
             Action::SelfWin => self.settle_self_win(player),
             Action::Kong(tile, kind) => self.step_self_kong(player, tile, kind),
             Action::Discard(tile) => {
+                let tsumogiri = self.last_drawn[player] == Some(tile);
+                let after_meld = self.after_meld_turn[player];
+                let turn_idx = self.discard_events.len().min(255) as u8;
                 self.hands[player].remove(tile)?;
                 self.rivers[player].push(tile);
+                self.discard_events.push(DiscardEvent {
+                    player: player as u8,
+                    tile,
+                    tsumogiri,
+                    after_meld,
+                    turn_index: turn_idx,
+                });
+                self.after_meld_turn[player] = false;
                 self.last_drawn[player] = None;
                 self.pending_discard_after_kong = self.current_draw_after_kong;
                 self.pending_discard_last_wall = self.current_draw_last_wall;
@@ -553,6 +583,7 @@ impl GameEngine {
         self.remove_last_river_tile(pending.discarder, tile)?;
         self.clear_pending_discard();
         self.current_player = player;
+        self.after_meld_turn[player] = true;
         self.last_drawn[player] = None;
         Ok(())
     }
@@ -768,6 +799,7 @@ impl GameEngine {
         self.current_draw_last_wall = self.wall.len() == 1;
         let tile = self.wall.pop().unwrap();
         self.hands[player].add(tile)?;
+        self.after_meld_turn[player] = true;
         self.last_drawn[player] = Some(tile);
         self.current_player = player;
         self.last_transferable_gang_id = gang_id;
@@ -1018,6 +1050,7 @@ impl GameEngine {
         self.current_draw_last_wall = self.wall.len() == 1;
         let tile = self.wall.pop().unwrap();
         self.hands[next_p].add(tile).expect("hand count <= 4");
+        self.after_meld_turn[next_p] = false;
         self.last_drawn[next_p] = Some(tile);
         self.passed_hu_lock[next_p] = false;
         self.passed_fan[next_p] = 0;

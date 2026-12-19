@@ -1,5 +1,6 @@
 //! PyO3 Python bindings for `mahjong_rust`.
 
+mod encoder_v7;
 mod game;
 mod types;
 mod win;
@@ -9,8 +10,11 @@ use std::time::Instant;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use crate::encoder_v7::{
+    encode_v7, encode_v7_into, V7_GLOBAL_DIM, V7_SEQ_LEN, V7_SEQ_META_DIM, V7_TILE_DIM,
+};
 use crate::game::{FastRng, GameEngine};
-use crate::types::{RuleConfig, SelfDrawMode, ACTION_SPACE_SIZE};
+use crate::types::{RuleConfig, SelfDrawMode, ACTION_SPACE_SIZE, NUM_TILES};
 
 fn parse_rule_config(base_score: i32, max_fan: i32, self_draw_mode: &str) -> PyResult<RuleConfig> {
     if base_score <= 0 {
@@ -79,6 +83,22 @@ impl RustGame {
             .map_err(PyValueError::new_err)
     }
 
+    /// Encode leak-free v7 observation for `viewer`:
+    /// returns `(tile_obs[1134], global_obs[48], seq_tiles[72], seq_meta[504], legal_mask[637])`.
+    fn encode_v7(&self, viewer: usize) -> PyResult<(Vec<f32>, Vec<f32>, Vec<u8>, Vec<f32>, Vec<bool>)> {
+        if viewer >= 4 {
+            return Err(PyValueError::new_err("viewer must be in 0..4"));
+        }
+        let enc = encode_v7(&self.inner, viewer);
+        Ok((
+            enc.tile_obs,
+            enc.global_obs,
+            enc.seq_tiles,
+            enc.seq_meta,
+            enc.legal_mask,
+        ))
+    }
+
     #[getter]
     fn phase(&self) -> &'static str {
         self.inner.phase.as_str()
@@ -129,6 +149,11 @@ impl RustGame {
         self.inner.swap_direction
     }
 
+    #[getter]
+    fn discard_event_count(&self) -> usize {
+        self.inner.discard_events.len()
+    }
+
     fn hand_counts(&self, player: usize) -> PyResult<Vec<u8>> {
         if player >= 4 {
             return Err(PyValueError::new_err("player must be in 0..4"));
@@ -144,7 +169,7 @@ impl RustGame {
     }
 }
 
-/// Vectorized N-table environment for future batched GPU self-play (Phase 4).
+/// Vectorized N-table environment for batched GPU inference & million-game RL.
 #[pyclass]
 pub struct RustVecEnv {
     envs: Vec<GameEngine>,
@@ -167,6 +192,17 @@ impl RustVecEnv {
         }
     }
 
+    fn reset_one(&mut self, env_idx: usize, seed: u64, dealer: usize) -> PyResult<()> {
+        if env_idx >= self.envs.len() {
+            return Err(PyValueError::new_err("env_idx out of range"));
+        }
+        if dealer >= 4 {
+            return Err(PyValueError::new_err("dealer must be in 0..4"));
+        }
+        self.envs[env_idx].reset(seed, dealer);
+        Ok(())
+    }
+
     fn next_actors(&self) -> Vec<Option<usize>> {
         self.envs.iter().map(|e| e.next_actor()).collect()
     }
@@ -177,6 +213,76 @@ impl RustVecEnv {
 
     fn scores_all(&self) -> Vec<Vec<i32>> {
         self.envs.iter().map(|e| e.scores.to_vec()).collect()
+    }
+
+    /// Encode all currently active (unfinished) tables into contiguous flat arrays in one call.
+    /// Returns `(env_ids, actors, tile_obs_flat, global_obs_flat, seq_tiles_flat, seq_meta_flat, legal_mask_flat)`.
+    fn encode_active_v7(
+        &self,
+        py: Python<'_>,
+    ) -> (
+        Vec<usize>,
+        Vec<usize>,
+        Vec<f32>,
+        Vec<f32>,
+        Vec<u8>,
+        Vec<f32>,
+        Vec<bool>,
+    ) {
+        py.allow_threads(|| {
+            let n = self.envs.len();
+            let mut env_ids = Vec::with_capacity(n);
+            let mut actors = Vec::with_capacity(n);
+            let mut tile_obs = Vec::with_capacity(n * NUM_TILES * V7_TILE_DIM);
+            let mut global_obs = Vec::with_capacity(n * V7_GLOBAL_DIM);
+            let mut seq_tiles = Vec::with_capacity(n * V7_SEQ_LEN);
+            let mut seq_meta = Vec::with_capacity(n * V7_SEQ_LEN * V7_SEQ_META_DIM);
+            let mut legal_mask = Vec::with_capacity(n * ACTION_SPACE_SIZE);
+
+            for (i, env) in self.envs.iter().enumerate() {
+                if let Some(actor) = env.next_actor() {
+                    env_ids.push(i);
+                    actors.push(actor);
+                    encode_v7_into(
+                        env,
+                        actor,
+                        &mut tile_obs,
+                        &mut global_obs,
+                        &mut seq_tiles,
+                        &mut seq_meta,
+                        &mut legal_mask,
+                    );
+                }
+            }
+            (
+                env_ids,
+                actors,
+                tile_obs,
+                global_obs,
+                seq_tiles,
+                seq_meta,
+                legal_mask,
+            )
+        })
+    }
+
+    /// Step only the specified active `env_ids` with their chosen `action_indices`.
+    fn step_active(&mut self, env_ids: Vec<usize>, action_indices: Vec<usize>) -> PyResult<()> {
+        if env_ids.len() != action_indices.len() {
+            return Err(PyValueError::new_err("env_ids and action_indices length mismatch"));
+        }
+        for (eid, act_idx) in env_ids.into_iter().zip(action_indices.into_iter()) {
+            let env = self
+                .envs
+                .get_mut(eid)
+                .ok_or_else(|| PyValueError::new_err("env_id out of range"))?;
+            let actor = env
+                .next_actor()
+                .ok_or_else(|| PyValueError::new_err("env is already finished"))?;
+            env.step_index(actor, act_idx)
+                .map_err(PyValueError::new_err)?;
+        }
+        Ok(())
     }
 
     fn step_all(&mut self, action_indices: Vec<Option<usize>>) -> PyResult<()> {
@@ -234,9 +340,81 @@ fn benchmark_random_games(
     Ok((num_games, total_steps, elapsed, gps))
 }
 
+/// Pure-Rust rollout + full `encoder.v7` tensor packing speed benchmark.
+#[pyfunction]
+#[pyo3(signature = (num_games=2000, seed_start=1, base_score=1, max_fan=3, self_draw_mode="add_di"))]
+fn benchmark_v7_encode(
+    py: Python<'_>,
+    num_games: usize,
+    seed_start: u64,
+    base_score: i32,
+    max_fan: i32,
+    self_draw_mode: &str,
+) -> PyResult<(usize, usize, f64, f64)> {
+    let cfg = parse_rule_config(base_score, max_fan, self_draw_mode)?;
+    let (total_steps, elapsed) = py.allow_threads(move || {
+        let t0 = Instant::now();
+        let mut engine = GameEngine::new(cfg);
+        let mut rng = FastRng::new(seed_start ^ 0x5A5A_A5A5);
+        let mut steps = 0usize;
+        let mut tbuf = Vec::with_capacity(NUM_TILES * V7_TILE_DIM);
+        let mut gbuf = Vec::with_capacity(V7_GLOBAL_DIM);
+        let mut stbuf = Vec::with_capacity(V7_SEQ_LEN);
+        let mut smbuf = Vec::with_capacity(V7_SEQ_LEN * V7_SEQ_META_DIM);
+        let mut mbuf = Vec::with_capacity(ACTION_SPACE_SIZE);
+
+        for i in 0..num_games {
+            let seed = seed_start.wrapping_add(i as u64);
+            engine.reset(seed, i % 4);
+            while let Some(actor) = engine.next_actor() {
+                tbuf.clear();
+                gbuf.clear();
+                stbuf.clear();
+                smbuf.clear();
+                mbuf.clear();
+                encode_v7_into(
+                    &engine,
+                    actor,
+                    &mut tbuf,
+                    &mut gbuf,
+                    &mut stbuf,
+                    &mut smbuf,
+                    &mut mbuf,
+                );
+                let legal = engine.legal_action_indices(actor);
+                if legal.is_empty() {
+                    break;
+                }
+                let pick = legal[rng.gen_range(legal.len())];
+                engine.step_index(actor, pick).expect("legal action failed");
+                steps += 1;
+            }
+        }
+        (steps, t0.elapsed().as_secs_f64())
+    });
+    let gps = if elapsed > 0.0 {
+        (num_games as f64) / elapsed
+    } else {
+        0.0
+    };
+    Ok((num_games, total_steps, elapsed, gps))
+}
+
 #[pyfunction]
 fn action_space_size() -> usize {
     ACTION_SPACE_SIZE
+}
+
+#[pyfunction]
+fn v7_dims() -> (usize, usize, usize, usize, usize, usize) {
+    (
+        NUM_TILES,
+        V7_TILE_DIM,
+        V7_GLOBAL_DIM,
+        V7_SEQ_LEN,
+        V7_SEQ_META_DIM,
+        ACTION_SPACE_SIZE,
+    )
 }
 
 #[pymodule]
@@ -244,6 +422,8 @@ fn mahjong_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustGame>()?;
     m.add_class::<RustVecEnv>()?;
     m.add_function(wrap_pyfunction!(benchmark_random_games, m)?)?;
+    m.add_function(wrap_pyfunction!(benchmark_v7_encode, m)?)?;
     m.add_function(wrap_pyfunction!(action_space_size, m)?)?;
+    m.add_function(wrap_pyfunction!(v7_dims, m)?)?;
     Ok(())
 }

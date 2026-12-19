@@ -1,0 +1,251 @@
+"""TileSeqNet: Mortal/Suphx-style neural architecture for Rust `encoder.v7`.
+
+Consumes pure table observations + chronological discard timeline directly from `mahjong_rust`:
+- `tile_obs`:   [B, 27, 42]  per-tile hand/river/meld/tedashi/void/swap features
+- `global_obs`: [B, 48]      phase, wall, scores, dealer, pass-hu, kong flags
+- `seq_tiles`:  [B, 72]      chronological discard tile IDs (0..26, 27=PAD)
+- `seq_meta`:   [B, 72, 7]   relative seat one-hot (4) + tsumogiri + after_meld + norm_turn
+- `legal_mask`: [B, 637]     exact legal action mask
+
+Architecture:
+1. Discard-Timeline Encoder: Tile Embedding + meta projection + learnable positional encoding
+   -> 2-layer Pre-LN Transformer Encoder -> attention-pooled sequence summary `seq_ctx [B, d_seq]`.
+2. Tile-Centric Encoder: `tile_obs` + fused `(global_obs, seq_ctx)` -> Suit-Shared 1D-CNN (3 blocks)
+   -> Cross-Tile Pre-LN Transformer (3 layers, 8 heads) -> tile tokens `h [B, 27, d_model]`.
+3. Tile-Aligned Action Heads:
+   - Discard [0..27], Pong [27..54], Kong Exposed [58..85], Kong Concealed [85..112], Kong Added [112..139]
+     all predicted directly from their corresponding tile token `h[:, t, :]`!
+   - Global actions (win/self_win/rob_kong/pass/declare_void/swap_three) + Value head from pooled tokens.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import NamedTuple
+
+import torch
+from torch import nn
+
+V7_NUM_TILES = 27
+V7_TILE_DIM = 42
+V7_GLOBAL_DIM = 48
+V7_SEQ_LEN = 72
+V7_SEQ_META_DIM = 7
+V7_PAD_TILE = 27
+V7_ACTION_SIZE = 637
+
+
+class TileSeqOutput(NamedTuple):
+    policy_logits: torch.Tensor
+    value: torch.Tensor
+
+
+@dataclass(frozen=True)
+class TileSeqNetConfig:
+    tile_dim: int = V7_TILE_DIM
+    global_dim: int = V7_GLOBAL_DIM
+    seq_len: int = V7_SEQ_LEN
+    seq_meta_dim: int = V7_SEQ_META_DIM
+    action_size: int = V7_ACTION_SIZE
+    d_model: int = 256
+    d_seq: int = 128
+    conv_blocks: int = 3
+    transformer_layers: int = 3
+    seq_layers: int = 2
+    num_heads: int = 8
+    seq_heads: int = 4
+    dropout: float = 0.05
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+class _SuitConvBlock(nn.Module):
+    def __init__(self, d_model: int, dropout: float = 0.05) -> None:
+        super().__init__()
+        self.norm1 = nn.GroupNorm(8, d_model)
+        self.conv1 = nn.Conv1d(d_model, d_model, kernel_size=3, padding=1)
+        self.norm2 = nn.GroupNorm(8, d_model)
+        self.conv2 = nn.Conv1d(d_model, d_model, kernel_size=3, padding=1)
+        self.act = nn.GELU()
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.conv1(self.act(self.norm1(x)))
+        h = self.drop(h)
+        h = self.conv2(self.act(self.norm2(h)))
+        return x + h
+
+
+class _PreLNTransformerBlock(nn.Module):
+    def __init__(self, d_model: int, num_heads: int, dropout: float = 0.05) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(d_model)
+        self.attn = nn.MultiheadAttention(d_model, num_heads, dropout=dropout, batch_first=True)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * 2, d_model),
+            nn.Dropout(dropout),
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        key_padding_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        n1 = self.norm1(x)
+        attn_out, _ = self.attn(n1, n1, n1, key_padding_mask=key_padding_mask, need_weights=False)
+        x = x + attn_out
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+
+class TileSeqNet(nn.Module):
+    def __init__(self, config: TileSeqNetConfig | None = None) -> None:
+        super().__init__()
+        self.config = config or TileSeqNetConfig()
+        c = self.config
+
+        # 1. Discard-timeline encoder
+        self.seq_tile_emb = nn.Embedding(V7_NUM_TILES + 1, 64, padding_idx=V7_PAD_TILE)
+        self.seq_in = nn.Sequential(
+            nn.Linear(64 + c.seq_meta_dim, c.d_seq),
+            nn.LayerNorm(c.d_seq),
+            nn.GELU(),
+        )
+        self.seq_pos_emb = nn.Parameter(torch.randn(1, c.seq_len, c.d_seq) * 0.02)
+        self.seq_blocks = nn.ModuleList(
+            [_PreLNTransformerBlock(c.d_seq, c.seq_heads, c.dropout) for _ in range(c.seq_layers)]
+        )
+        self.seq_norm = nn.LayerNorm(c.d_seq)
+        self.seq_pool_score = nn.Linear(c.d_seq, 1)
+
+        # 2. Global + Sequence context fusion
+        self.ctx_proj = nn.Sequential(
+            nn.Linear(c.global_dim + c.d_seq, c.d_model),
+            nn.LayerNorm(c.d_model),
+            nn.GELU(),
+        )
+
+        # 3. Tile-centric stream
+        self.tile_in = nn.Sequential(
+            nn.Linear(c.tile_dim, c.d_model),
+            nn.LayerNorm(c.d_model),
+            nn.GELU(),
+        )
+        self.suit_emb = nn.Embedding(3, c.d_model)
+        self.rank_emb = nn.Embedding(9, c.d_model)
+        self.register_buffer("suit_ids", torch.arange(V7_NUM_TILES) // 9, persistent=False)
+        self.register_buffer("rank_ids", torch.arange(V7_NUM_TILES) % 9, persistent=False)
+
+        self.conv_blocks = nn.ModuleList(
+            [_SuitConvBlock(c.d_model, c.dropout) for _ in range(c.conv_blocks)]
+        )
+        self.tile_blocks = nn.ModuleList(
+            [_PreLNTransformerBlock(c.d_model, c.num_heads, c.dropout) for _ in range(c.transformer_layers)]
+        )
+        self.tile_norm = nn.LayerNorm(c.d_model)
+
+        # 4. Tile-aligned action heads (5 * 27 = 135 tile actions)
+        self.discard_head = nn.Linear(c.d_model, 1)
+        self.pong_head = nn.Linear(c.d_model, 1)
+        self.kong_exposed_head = nn.Linear(c.d_model, 1)
+        self.kong_concealed_head = nn.Linear(c.d_model, 1)
+        self.kong_added_head = nn.Linear(c.d_model, 1)
+
+        # 5. Global pooled action heads (win/self_win/rob_kong/pass = 4, declare_void = 3, swap_three = 495)
+        pooled_dim = c.d_model * 3
+        self.pool_proj = nn.Sequential(
+            nn.Linear(pooled_dim, c.d_model * 2),
+            nn.LayerNorm(c.d_model * 2),
+            nn.GELU(),
+        )
+        self.special_head = nn.Linear(c.d_model * 2, 4)  # indices 54..57
+        self.void_head = nn.Linear(c.d_model * 2, 3)     # indices 139..141
+        self.swap_head = nn.Linear(c.d_model * 2, 495)   # indices 142..636
+        self.value_head = nn.Linear(c.d_model * 2, 1)
+
+    def _encode_sequence(self, seq_tiles: torch.Tensor, seq_meta: torch.Tensor) -> torch.Tensor:
+        # seq_tiles: [B, L] int64, 27 = PAD; seq_meta: [B, L, 7] float32
+        pad_mask = seq_tiles == V7_PAD_TILE  # [B, L], True where padded
+        has_any = (~pad_mask).any(dim=1)     # [B]
+
+        emb = self.seq_tile_emb(seq_tiles)
+        s = self.seq_in(torch.cat([emb, seq_meta], dim=-1)) + self.seq_pos_emb
+
+        # Avoid NaN in MHA when an entire row is padded (opening turns with 0 discards)
+        safe_mask = pad_mask.clone()
+        safe_mask[~has_any, 0] = False
+
+        for blk in self.seq_blocks:
+            s = blk(s, key_padding_mask=safe_mask)
+        s = self.seq_norm(s)
+
+        scores = self.seq_pool_score(s).squeeze(-1)
+        scores = scores.masked_fill(safe_mask, -1e9)
+        weights = torch.softmax(scores, dim=-1).unsqueeze(-1)
+        pooled = (s * weights).sum(dim=1)
+        return pooled * has_any.unsqueeze(-1).to(pooled.dtype)
+
+    def forward(
+        self,
+        tile_obs: torch.Tensor,
+        global_obs: torch.Tensor,
+        seq_tiles: torch.Tensor,
+        seq_meta: torch.Tensor,
+        legal_mask: torch.Tensor | None = None,
+    ) -> TileSeqOutput:
+        bsz = tile_obs.shape[0]
+        seq_ctx = self._encode_sequence(seq_tiles, seq_meta)
+        ctx = self.ctx_proj(torch.cat([global_obs, seq_ctx], dim=-1))  # [B, d_model]
+
+        # Per-tile tokens + suit/rank + global/seq context injection
+        h = self.tile_in(tile_obs)
+        h = h + self.suit_emb(self.suit_ids).unsqueeze(0) + self.rank_emb(self.rank_ids).unsqueeze(0)
+        h = h + ctx.unsqueeze(1)
+
+        # Suit-shared 1D-CNN: [B, 27, D] -> [B*3, D, 9]
+        h_suit = h.view(bsz * 3, 9, self.config.d_model).transpose(1, 2)
+        for blk in self.conv_blocks:
+            h_suit = blk(h_suit)
+        h = h_suit.transpose(1, 2).contiguous().view(bsz, V7_NUM_TILES, self.config.d_model)
+
+        # Cross-tile Transformer
+        for blk in self.tile_blocks:
+            h = blk(h)
+        h = self.tile_norm(h)
+
+        # Tile-aligned logits
+        discard_logits = self.discard_head(h).squeeze(-1)         # [B, 27] -> 0..26
+        pong_logits = self.pong_head(h).squeeze(-1)               # [B, 27] -> 27..53
+        kong_exp_logits = self.kong_exposed_head(h).squeeze(-1)   # [B, 27] -> 58..84
+        kong_con_logits = self.kong_concealed_head(h).squeeze(-1) # [B, 27] -> 85..111
+        kong_add_logits = self.kong_added_head(h).squeeze(-1)     # [B, 27] -> 112..138
+
+        # Pooled global & value heads
+        pooled = torch.cat([h.mean(dim=1), h.max(dim=1).values, ctx], dim=-1)
+        g = self.pool_proj(pooled)
+        special_logits = self.special_head(g)                     # [B, 4]  -> 54..57
+        void_logits = self.void_head(g)                           # [B, 3]  -> 139..141
+        swap_logits = self.swap_head(g)                           # [B, 495]-> 142..636
+
+        policy_logits = torch.cat(
+            [
+                discard_logits,
+                pong_logits,
+                special_logits,
+                kong_exp_logits,
+                kong_con_logits,
+                kong_add_logits,
+                void_logits,
+                swap_logits,
+            ],
+            dim=-1,
+        )
+        if legal_mask is not None:
+            policy_logits = policy_logits.masked_fill(~legal_mask, -1e9)
+
+        value = self.value_head(g).squeeze(-1)
+        return TileSeqOutput(policy_logits=policy_logits, value=value)
