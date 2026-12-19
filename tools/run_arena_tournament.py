@@ -66,11 +66,13 @@ def _init_worker(
     s5_path: str | None,
     s4_v2_path: str | None = None,
     s5_v2_path: str | None = None,
+    v7_sl_path: str | None = None,
+    v7_ppo_path: str | None = None,
 ) -> None:
     # 限制多进程下每个 worker 的 PyTorch 线程数为 1, 防止 CPU 核间争抢导致大幅减速
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
-    if "s4_v5" in policy_names or "s4_v2" in policy_names or "s5" in policy_names or "s5_v2" in policy_names:
+    if any(k in policy_names for k in ("s4_v5", "s4_v2", "s5", "s5_v2", "v7_sl", "v7_ppo")):
         try:
             import torch
 
@@ -103,6 +105,16 @@ def _init_worker(
 
             assert s5_v2_path is not None, "s5_v2 requires --s5-v2-checkpoint"
             _WORKER_POLICIES[name] = S4V2Policy(Path(s5_v2_path))
+        elif name == "v7_sl":
+            from policies.tile_seq_policy import TileSeqPolicy
+
+            assert v7_sl_path is not None, "v7_sl requires --v7-sl-checkpoint"
+            _WORKER_POLICIES[name] = TileSeqPolicy(Path(v7_sl_path))
+        elif name == "v7_ppo":
+            from policies.tile_seq_policy import TileSeqPolicy
+
+            assert v7_ppo_path is not None, "v7_ppo requires --v7-ppo-checkpoint"
+            _WORKER_POLICIES[name] = TileSeqPolicy(Path(v7_ppo_path))
         elif name == "s5":
             from play.ai import load_ai
 
@@ -127,6 +139,29 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
         if pol is not None and hasattr(pol, "rng"):
             pol.rng = random.Random(rand_seed + idx * 17)
 
+    need_rust_v7 = any(getattr(_WORKER_POLICIES[name], "uses_rust_v7", False) for name in lineup)
+    rs_game = None
+    engine_action_to_index = None
+    if need_rust_v7:
+        import mahjong_rust
+        from engine.config import active_rule_config
+        from engine.tiles import full_wall
+        from policies.tile_seq_policy import engine_action_to_index as _act_to_idx
+
+        engine_action_to_index = _act_to_idx
+        cfg = active_rule_config()
+        py_rng_clone = random.Random(seed)
+        raw_wall = full_wall()
+        py_rng_clone.shuffle(raw_wall)
+        raw_wall_indices = [t.index for t in raw_wall]
+        dice = (py_rng_clone.randint(1, 6), py_rng_clone.randint(1, 6))
+        rs_game = mahjong_rust.RustGame(
+            base_score=cfg.base_score,
+            max_fan=cfg.max_fan,
+            self_draw_mode=cfg.self_draw_mode,
+        )
+        rs_game.reset_from_wall(raw_wall_indices, dealer, dice)
+
     game = Game(seed=seed, dealer=dealer)
     game.reset()
     rec = PublicRecorder(game)
@@ -137,12 +172,17 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
         if actor is None:
             break
         pol = _WORKER_POLICIES[lineup[actor]]
-        if hasattr(pol, "choose_from_game"):
+        if getattr(pol, "uses_rust_v7", False):
+            legal = game.legal_actions(actor)
+            act = pol.choose_from_rust(rs_game, actor, legal)
+        elif hasattr(pol, "choose_from_game"):
             legal = game.legal_actions(actor)
             act = pol.choose_from_game(game.state, rec, actor, legal)
         else:
             act = choose_policy_action(game.state, actor, pol).action
         rec.step(actor, act)
+        if rs_game is not None:
+            rs_game.step_index(actor, engine_action_to_index(act))
         steps += 1
 
     st = game.state
@@ -416,6 +456,18 @@ def main() -> None:
         default=None,
         help="可选: 加入 S5 v2 (PPO, 与 S4 v2 同格式) checkpoint, 策略名 s5_v2",
     )
+    parser.add_argument(
+        "--v7-sl-checkpoint",
+        type=Path,
+        default=None,
+        help="可选: 加入 TileSeqNet (encoder.v7) SL 热启动模型, 策略名 v7_sl",
+    )
+    parser.add_argument(
+        "--v7-ppo-checkpoint",
+        type=Path,
+        default=None,
+        help="可选: 加入 TileSeqNet (encoder.v7) 自博弈 PPO 模型, 策略名 v7_ppo",
+    )
     parser.add_argument("--policies", type=str, default=None, help="手动指定参赛策略列表, 逗号分隔")
     parser.add_argument(
         "--allow-deprecated",
@@ -488,6 +540,20 @@ def main() -> None:
     )
     if "s5_v2" in policies and s5_v2_arg is None:
         raise SystemExit("策略 s5_v2 需要同时传入 --s5-v2-checkpoint")
+    v7_sl_arg = (
+        str(args.v7_sl_checkpoint)
+        if ("v7_sl" in policies and args.v7_sl_checkpoint is not None)
+        else None
+    )
+    if "v7_sl" in policies and v7_sl_arg is None:
+        raise SystemExit("策略 v7_sl 需要同时传入 --v7-sl-checkpoint")
+    v7_ppo_arg = (
+        str(args.v7_ppo_checkpoint)
+        if ("v7_ppo" in policies and args.v7_ppo_checkpoint is not None)
+        else None
+    )
+    if "v7_ppo" in policies and v7_ppo_arg is None:
+        raise SystemExit("策略 v7_ppo 需要同时传入 --v7-ppo-checkpoint")
 
     if pending:
         # 切分成小任务块, 每跑完一批 workers*chunk 即写 checkpoint
@@ -497,7 +563,7 @@ def main() -> None:
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=args.workers,
             initializer=_init_worker,
-            initargs=(policies, s4_arg, s5_arg, s4_v2_arg, s5_v2_arg),
+            initargs=(policies, s4_arg, s5_arg, s4_v2_arg, s5_v2_arg, v7_sl_arg, v7_ppo_arg),
         ) as ex:
             for start in range(0, len(batches), wave_size):
                 wave = batches[start : start + wave_size]
