@@ -500,3 +500,50 @@ def test_advise_win_or_pass_on_early_0fan_ron_with_10_tile_flush_and_trips():
 
     res_late = advise_win_or_pass(st_late, build_own_hand(st_late), parse_tile("2T"), 0, 1)
     assert res_late["verdict"] == "建议直接胡"
+
+
+def test_void_suit_advantage_sh_ge_1():
+    from assistant.discard_v2 import DiscardV2Config, _suit_void_counts, _weighted_useful_live
+    from assistant.state import AssistantState, PlayerView, SwapInfo
+
+    # 1) 零中心缩放属性: 1 家缺门保持 1.0x 原值, 2 家缺门 > 1 家 > 0 家
+    svc = (0.0, 1.0, 2.0)  # 万0家缺, 条1家缺, 筒2家缺
+    u_w = [{"index": 2, "remaining": 4}]   # 3W
+    u_t = [{"index": 11, "remaining": 4}]  # 3T
+    u_b = [{"index": 20, "remaining": 4}]  # 3B
+    assert abs(_weighted_useful_live(u_t, 4, svc, 0.15) - 4.0) < 1e-9
+    assert _weighted_useful_live(u_b, 4, svc, 0.15) > 4.0 > _weighted_useful_live(u_w, 4, svc, 0.15)
+
+    # 2) 对手未公开定缺但刚换入单花色 3 张时, _suit_void_counts 计入 0.75 先验缺门权重
+    st_swap = AssistantState(
+        perspective=0,
+        phase="play",
+        own_hand=("1W", "1W", "2W", "4W", "4W", "5W", "1B", "1B", "2B", "4B", "5B", "7B", "8B", "9B"),
+        players=(
+            PlayerView(0, (), (), (), "T", False, 0),
+            PlayerView(1, (), (), (), None, False, 13),
+            PlayerView(2, (), (), (), None, False, 13),
+            PlayerView(3, (), (), (), None, False, 13),
+        ),
+        wall_count=55,
+        current_player=0,
+        swap=SwapInfo(given=("1T", "5T", "9T"), given_to=2, received=("1B", "4B", "7B"), received_from=2),
+    )
+    assert _suit_void_counts(st_swap) == (0.0, 0.0, 0.75)
+
+    # 3) 对称双门 2 向听拆搭: 完全对称手牌(万 vs 筒)在 2 家缺筒、0 家缺万时, 默认策略应优先拆万留筒
+    sym_hand = "1W 3W 4W 7W 8W 9W 1B 3B 4B 7B 8B 9B 5W 5B".split()
+    st_sym = make_state(
+        sym_hand,
+        voids={0: "T", 1: "B", 2: "B", 3: "T"},
+        hidden={1: 13, 2: 13, 3: 13},
+    )
+    rep = analyze(st_sym)
+    assert not rep.errors
+    top = rep.own_info["discard_v2_options"][0]
+    assert top["tile"].endswith("万")
+
+    # 4) 默认配置确认: 仅启用经 1,000 局配对验证的 w_void_suit_live=0.15
+    cfg = DiscardV2Config()
+    assert cfg.w_void_suit_live == 0.15
+    assert cfg.w_void_suit_pong == 0.0

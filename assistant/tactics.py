@@ -16,6 +16,7 @@ from engine.tiles import SUITS, Suit, Tile, parse_tile
 from assistant.counting import TileCounts, compute_counts, p_draw_any, wall_backed_count
 from assistant.discard_v2 import (
     DEFAULT_DISCARD_V2_CONFIG,
+    DiscardV2Config,
     _opp_expected_deal_in_payout,
     evaluate_hand_ev_state,
 )
@@ -102,6 +103,7 @@ def _best_post_pong_discard_ev(
     opp_reads: dict[int, OpponentRead],
     floors: dict[int, list[int]] | None,
     winners: list | None = None,
+    discard_config: DiscardV2Config = DEFAULT_DISCARD_V2_CONFIG,
 ) -> tuple[int, int, int, float, float, int | None]:
     """碰牌后(手里 3k+2 张)按统一 discard_v2 EV 找最优弃牌。
 
@@ -111,7 +113,7 @@ def _best_post_pong_discard_ev(
     melds = len(after.melds)
     base_score = max(1, state.rule_config.base_score)
     danger_by_tile = {r["tile"]: r for r in (danger_rows or [])}
-    cfg = DEFAULT_DISCARD_V2_CONFIG
+    cfg = discard_config
 
     # 如有缺门牌, 优先限制在缺门牌里挑最优弃牌
     present = [idx for idx in range(27) if after.counts[idx] > 0]
@@ -262,6 +264,7 @@ def advise_pong(
     opp_reads: dict[int, OpponentRead] | None = None,
     floors: dict[int, list[int]] | None = None,
     winners: list | None = None,
+    discard_config: DiscardV2Config = DEFAULT_DISCARD_V2_CONFIG,
 ) -> dict:
     """按统一 discard_v2 EV 口径评估碰 tile 与不碰的实战净收益, 返回结构化建议与依据。"""
     void = own_void(state)
@@ -277,7 +280,7 @@ def advise_pong(
         eff_unseen,
         opp_reads=reads,
         floors=floors,
-        config=DEFAULT_DISCARD_V2_CONFIG,
+        config=discard_config,
         winners=winners,
     )
 
@@ -286,7 +289,7 @@ def advise_pong(
     after.remove(tile)
     after.melds.append(Meld(MeldKind.PONG, (tile,) * 3, exposed=True, from_player=discarder))
     disc_idx, sh_yes, live_yes, disc_risk, pong_ev, fan_yes = _best_post_pong_discard_ev(
-        state, after, void, t_counts, eff_unseen, risk_by_idx, danger_rows, reads, floors, winners
+        state, after, void, t_counts, eff_unseen, risk_by_idx, danger_rows, reads, floors, winners, discard_config=discard_config
     )
 
     # 墙内实张: 碰后打牌成 10 张(3k+1), 不碰是 13 张, 两边都按"牌墙里真有多少"比

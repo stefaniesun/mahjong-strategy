@@ -217,6 +217,7 @@ class AssistantPolicy(BasePolicy):
                     danger_rows=danger_rows,
                     opp_reads=opp_reads,
                     floors=floors,
+                    discard_config=self.discard_config,
                 )
                 if pa["verdict"] in ("强烈建议碰", "建议碰", "可碰"):
                     return pong_act

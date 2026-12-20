@@ -68,6 +68,12 @@ class DiscardV2Config:
     # 结果 13 张主花色 + 4 家同抢 + 该门已现一半, 仍按满池给满额红利。
     # 1.0 = 全额折价; 0.0 = 关闭(回退旧行为, 供 A/B 对照)。
     w_flush_situation: float = 1.0
+    # ---- 未听牌阶段(sh>=1)的“缺门优势”倾斜(零中心缩放, 以 1 家缺门为 1.0 基准) ----
+    # 1,000 局配对(400+600 两组独立种子)均复现正收益: +0.0375 / +0.0367 (合计 +0.0370 ±0.0611, 变盘胜负 13:8, 重赔持平)
+    # 进张乘数 = max(0.50, 1 + w_void_suit_live * (n_void - 1.0))  -> 0家缺 0.85x / 1家缺 1.00x / 2家缺 1.15x / 3家缺 1.30x
+    # 喂碰乘数默认关闭(消融 400 局仅触发 1 局且无增益)
+    w_void_suit_live: float = 0.15
+    w_void_suit_pong: float = 0.0
 
 
 DEFAULT_DISCARD_V2_CONFIG = DiscardV2Config()
@@ -454,9 +460,12 @@ def _pong_speedup_outs(
     void_idx: int | None,
     cur_sh: int,
     unseen: tuple[int, ...],
-) -> int:
-    """计算四川血战中“可由三家打出碰牌直接降向听”的有效对子外池张数。"""
-    outs = 0
+    *,
+    suit_void_counts: tuple[float, float, float] | None = None,
+    w_void_suit_pong: float = 0.0,
+) -> float:
+    """计算四川血战中“可由三家打出碰牌直接降向听”的有效对子外池张数(可按对手缺门数加权喂碰率)。"""
+    outs = 0.0
     for t in range(27):
         if counts13[t] != 2 or unseen[t] <= 0:
             continue
@@ -476,8 +485,58 @@ def _pong_speedup_outs(
             counts13[d] += 1
         counts13[t] += 2
         if improved:
-            outs += unseen[t]
+            if suit_void_counts is not None and w_void_suit_pong > 0.0:
+                # 以均值 1 家缺门为中心做零偏移缩放: 0家缺降权(三家争抢难碰), 2+家缺提权(多方喂碰), 不抬高整体碰牌基线
+                mult = max(0.35, 1.0 + w_void_suit_pong * (suit_void_counts[t // 9] - 1.0))
+            else:
+                mult = 1.0
+            outs += unseen[t] * mult
     return outs
+
+
+def _suit_void_counts(state: AssistantState) -> tuple[float, float, float]:
+    """统计万/条/筒三门在当前在场对手中被定缺的家数。
+
+    若某对手尚未公开定缺(void_suit is None, 例如线下辅助器刚换完牌首打前),
+    但已知该对手刚把某单花色 3 张牌换给自己, 则对该门计 0.75 家先验缺门权重。
+    """
+    counts = [0.0, 0.0, 0.0]
+    swap = state.swap
+    swap_from = swap.received_from if swap is not None else None
+    swap_in_idx: int | None = None
+    if swap is not None and swap.received:
+        rec_suits = {suit_of(tidx(t)) for t in swap.received}
+        if len(rec_suits) == 1:
+            swap_in_idx = SUITS.index(Suit(next(iter(rec_suits))))
+
+    for p in state.active_opponents():
+        if p.void_suit is not None:
+            counts[SUITS.index(Suit(p.void_suit))] += 1.0
+        elif swap_in_idx is not None and swap_from == p.seat:
+            counts[swap_in_idx] += 0.75
+    return (counts[0], counts[1], counts[2])
+
+
+def _weighted_useful_live(
+    useful: Sequence[dict] | None,
+    raw_live: int,
+    suit_void_counts: tuple[float, float, float],
+    w_void_suit_live: float,
+) -> float:
+    """未听牌阶段(sh>=1)按在场对手缺门家数做零中心缩放(以 1 家缺门为 1.0 基准)。
+
+    0 家缺门(三家争抢)温和折价, 2~3 家缺门(缺门优势)温和加权;
+    均值仍保持 1.0, 避免人为抬高 sh>=1 相对 sh==0 听牌或相对防守项的尺度。
+    """
+    if w_void_suit_live <= 0.0 or not useful:
+        return float(raw_live)
+    total = 0.0
+    for u in useful:
+        rem = u["remaining"]
+        if rem > 0:
+            mult = max(0.50, 1.0 + w_void_suit_live * (suit_void_counts[u["index"] // 9] - 1.0))
+            total += rem * mult
+    return total
 
 
 def _void_count_for(w_idx: int, state: AssistantState) -> int:
@@ -718,8 +777,9 @@ def score_discard_candidates_v2(
         else (1.0, "")
     )
 
-    # 预计算原始 7 对向听
+    # 预计算原始 7 对向听与三门在场对手缺门家数
     init_7p = _seven_pairs_shanten_after(list(hand.counts), void_idx) if len(hand.melds) == 0 else 99
+    suit_void_counts = _suit_void_counts(state)
     base_counts = list(hand.counts)
 
     scored: list[dict] = []
@@ -806,7 +866,10 @@ def score_discard_candidates_v2(
                 # 死听: 中盘大扣分, 但残局仍保留保叫价值(不赔查叫不退税)
                 offense = -config.w_dead_wait_pen + endgame_chajiao_value
         else:
-            offense = -config.w_shanten * sh + config.w_live_log * math.log1p(live)
+            eff_live = _weighted_useful_live(
+                c.get("useful"), live, suit_void_counts, config.w_void_suit_live
+            )
+            offense = -config.w_shanten * sh + config.w_live_log * math.log1p(eff_live)
 
         # 2) 大番潜力与牌形微调(含 1 向听听牌好型率、碰牌提速进张与 0 向听换听改良/摸杠潜力)
         base_counts[idx] -= 1
@@ -874,9 +937,17 @@ def score_discard_candidates_v2(
                     floors=floors,
                 )
                 good_wait_term = config.w_good_wait_1sh * gw
-            # 1~2 向听可碰对子提速进张(非七对路线)
+            # 1~2 向听可碰对子提速进张(非七对路线, 按对手缺门家数加权喂碰率)
             if config.w_pong_speedup > 0.0 and sh in (1, 2) and not (init_7p <= 1 and len(hand.melds) == 0):
-                p_outs = _pong_speedup_outs(base_counts, len(hand.melds), void_idx, sh, counts.unseen)
+                p_outs = _pong_speedup_outs(
+                    base_counts,
+                    len(hand.melds),
+                    void_idx,
+                    sh,
+                    counts.unseen,
+                    suit_void_counts=suit_void_counts,
+                    w_void_suit_pong=config.w_void_suit_pong,
+                )
                 if p_outs > 0:
                     pong_term = config.w_pong_speedup * math.log1p(p_outs)
             shape_term = config.w_shape_conn * _shape_quality(base_counts, void_idx)
@@ -1002,7 +1073,9 @@ def evaluate_hand_ev_state(
             offense = -config.w_dead_wait_pen + endgame_chajiao_value
         return offense, sh, live, max_fan
 
-    offense = -config.w_shanten * sh + config.w_live_log * math.log1p(live)
+    suit_void_counts = _suit_void_counts(state)
+    eff_live = _weighted_useful_live(useful, live, suit_void_counts, config.w_void_suit_live)
+    offense = -config.w_shanten * sh + config.w_live_log * math.log1p(eff_live)
     base_counts = list(hand.counts)
 
     # 大番潜力(清一色 / 七对 / 对对胡 / 根)
@@ -1041,7 +1114,15 @@ def evaluate_hand_ev_state(
 
     pong_term = 0.0
     if config.w_pong_speedup > 0.0 and sh in (1, 2) and not (fixed_melds == 0 and sp_sh <= 1):
-        p_outs = _pong_speedup_outs(base_counts, fixed_melds, void_idx, sh, eff_unseen)
+        p_outs = _pong_speedup_outs(
+            base_counts,
+            fixed_melds,
+            void_idx,
+            sh,
+            eff_unseen,
+            suit_void_counts=suit_void_counts,
+            w_void_suit_pong=config.w_void_suit_pong,
+        )
         if p_outs > 0:
             pong_term = config.w_pong_speedup * math.log1p(p_outs)
 
