@@ -281,13 +281,27 @@ def estimate_dealin_prob(
         else:
             wait_p *= 1.08
 
-        # 3) 双筋安全修正 (中张 4/5/6 两端筋牌均已打出)
-        if 4 <= r <= 6:
-            suji_low = (base_s + r - 4) in opp_read.disc_set
-            suji_high = (base_s + r + 2) in opp_read.disc_set
-            if suji_low and suji_high:
-                wait_p *= 0.60
-                tags.append("双筋熟张")
+        # 3) 完整经线(筋牌)安全修正 (147 / 258 / 369; 27,714 次听牌快照实测标定 + 1,200 局配对 +0.0258 分)
+        # 3+副露大对子/单吊不依赖两面顺子, 不给筋线折扣
+        if opp_read.n_melds < 3:
+            if 4 <= r <= 6:
+                suji_low = (base_s + r - 4) in opp_read.disc_set
+                suji_high = (base_s + r + 2) in opp_read.disc_set
+                if suji_low and suji_high:
+                    wait_p *= 0.42
+                    tags.append("双筋熟张")
+                elif suji_low or suji_high:
+                    wait_p *= 0.84
+                    tags.append("单筋")
+            else:
+                # 实测: 外筋 2/8 (5已打) 6.74% vs 15.67% (0.43x -> 0.50x);
+                # 外筋 3/7 (6/4已打) 8.13% vs 14.59% (0.56x -> 0.62x); 1/9 外筋无明显安全增益不折价
+                if (r == 2 or r == 8) and (base_s + 4) in opp_read.disc_set:
+                    wait_p *= 0.50
+                    tags.append("外筋熟张")
+                elif (r == 3 and (base_s + 5) in opp_read.disc_set) or (r == 7 and (base_s + 3) in opp_read.disc_set):
+                    wait_p *= 0.62
+                    tags.append("外筋熟张")
 
         # 3b) Kabe 壁断搭修正(150局 21,805 次实测校准):
         # 1/9 边幺在邻近 2/3 或 7/8 全部四张已现(unseen==0)时, 顺子搭完全断绝, 点炮率暴降一半 (9.4% -> 4.6%)

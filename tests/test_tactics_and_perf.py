@@ -547,3 +547,64 @@ def test_void_suit_advantage_sh_ge_1():
     cfg = DiscardV2Config()
     assert cfg.w_void_suit_live == 0.15
     assert cfg.w_void_suit_pong == 0.0
+
+
+def test_calibrated_suji_v2_danger():
+    from assistant.counting import compute_counts
+    from assistant.opponent_read import estimate_dealin_prob, read_opponent
+    from assistant.state import AssistantState, MeldView, PlayerView
+    from assistant.tiles import tidx
+
+    # 对手已打 5W / 6W / 1B / 7B (缺条, 非缺门弃4张), 0副露
+    st = AssistantState(
+        perspective=0,
+        phase="play",
+        own_hand=("1W", "2W", "3W", "7W", "8W", "9W", "2B", "3B", "4B", "5B", "6B", "7B", "8B", "9B"),
+        players=(
+            PlayerView(0, (), (), (), "T", False, 0),
+            PlayerView(1, (), ("5W", "6W", "1B", "7B"), ("5W", "6W", "1B", "7B"), "T", False, 13),
+            PlayerView(2, (), (), (), "T", False, 13),
+            PlayerView(3, (), (), (), "T", False, 13),
+        ),
+        wall_count=51,
+        current_player=0,
+    )
+    counts = compute_counts(st)
+    rd = read_opponent(st, st.players[1])
+
+    # 1) 外筋 2W/8W (5W已打) 显著低于非筋 2B/8B 且带"外筋熟张"标签
+    p_2w, tags_2w = estimate_dealin_prob(tidx("2W"), rd, counts, [])
+    p_2b, tags_2b = estimate_dealin_prob(tidx("2B"), rd, counts, [])
+    assert "外筋熟张" in tags_2w
+    assert "外筋熟张" not in tags_2b
+    assert p_2w < p_2b * 0.60
+
+    # 2) 外筋 3W (6W已打) 显著低于非筋 3B
+    p_3w, tags_3w = estimate_dealin_prob(tidx("3W"), rd, counts, [])
+    p_3b, _ = estimate_dealin_prob(tidx("3B"), rd, counts, [])
+    assert "外筋熟张" in tags_3w
+    assert p_3w < p_3b * 0.70
+
+    # 3) 双筋 4B (1B+7B已打) < 单筋 4W (无1W仅7W? 无, 用 5B 无筋对比)
+    p_4b, tags_4b = estimate_dealin_prob(tidx("4B"), rd, counts, [])
+    p_5b, tags_5b = estimate_dealin_prob(tidx("5B"), rd, counts, [])
+    assert "双筋熟张" in tags_4b
+    assert p_4b < p_5b * 0.50
+
+    # 4) 1/9 外筋不乱折价 (6W已打但 9W 不标外筋熟张)
+    _, tags_9w = estimate_dealin_prob(tidx("9W"), rd, counts, [])
+    assert "外筋熟张" not in tags_9w
+
+    # 5) 3副露大对子对手不吃筋线折扣
+    p1_3m = PlayerView(
+        1,
+        (MeldView("pong", "1W"), MeldView("pong", "9W"), MeldView("pong", "3B")),
+        ("5W", "6W"),
+        ("5W", "6W"),
+        "T",
+        False,
+        4,
+    )
+    rd_3m = read_opponent(st, p1_3m)
+    _, tags_2w_3m = estimate_dealin_prob(tidx("2W"), rd_3m, counts, [])
+    assert "外筋熟张" not in tags_2w_3m
