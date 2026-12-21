@@ -121,9 +121,18 @@ def replay_hand(seed: int, dealer: int, steps: Sequence[dict[str, Any]]) -> tupl
 
 
 class GameSession:
-    def __init__(self, ai: BasePolicy, *, ai_name: str, log_dir: Path, rng_seed: int | None = None) -> None:
+    def __init__(
+        self,
+        ai: BasePolicy,
+        *,
+        ai_name: str,
+        log_dir: Path,
+        rng_seed: int | None = None,
+        v7_advisor: Any | None = None,
+    ) -> None:
         self.ai = ai
         self.ai_name = ai_name
+        self.v7_advisor = v7_advisor
         self.rng = random.Random(rng_seed)
         self.log_dir = log_dir
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -400,6 +409,15 @@ class GameSession:
         result = None
         if not self.state.finished:
             result = analyze(build_state(self.state, self.recorder, HUMAN)).to_dict()
+            if self.v7_advisor is not None:
+                legal = self.human_legal()
+                if len(legal) > 1:
+                    try:
+                        result["v7_ai"] = self.v7_advisor.advise_from_game(
+                            self.state, self.recorder, HUMAN, legal, top_k=3
+                        )
+                    except Exception:
+                        pass
         self._report_cache = (n, result)
         return result
 

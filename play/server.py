@@ -20,7 +20,7 @@ import uvicorn
 from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 
-from play.ai import load_ai
+from play.ai import DEFAULT_V7_PPO, load_ai
 from play.session import GameSession
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,10 +92,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="四川麻将人机对局 + 打牌辅助器")
     parser.add_argument(
         "--ai",
-        default="top_mix",
-        help="对手类型: top_mix (默认: 每局随机分配 v5/v4/v3 头部强策略) / assistant / zoo:<版本名> / s4 / s5 / rule_plus / rule",
+        default="v7_ppo" if DEFAULT_V7_PPO.is_file() else "top_mix",
+        help="对手类型: v7_ppo (最新强化学习王者) / v7_ppo_rand / top_mix / assistant / zoo:<版本名> / s4 / s5 / rule_plus / rule",
     )
     parser.add_argument("--checkpoint", type=Path, default=None)
+    parser.add_argument(
+        "--advisor-v7",
+        type=Path,
+        default=DEFAULT_V7_PPO if DEFAULT_V7_PPO.is_file() else None,
+        help="双引擎辅助器: 加载 v7 PPO 权重在打牌辅助顶部并行展示 AI 建议 (默认自动启用)",
+    )
+    parser.add_argument("--no-v7-advisor", action="store_true", help="关闭打牌辅助里的 v7 PPO 双引擎建议")
     parser.add_argument("--port", type=int, default=8770)
     parser.add_argument(
         "--host",
@@ -115,8 +122,16 @@ def main() -> None:
 
     print("正在加载 AI 模型…", flush=True)
     ai, ai_name = load_ai(args.ai, args.checkpoint)
+    v7_advisor = None
+    if not args.no_v7_advisor and args.advisor_v7 is not None and args.advisor_v7.is_file():
+        if args.ai == "v7_ppo" and (args.checkpoint is None or args.checkpoint.resolve() == args.advisor_v7.resolve()):
+            v7_advisor = ai
+        else:
+            from policies.tile_seq_policy import TileSeqPolicy
+
+            v7_advisor = TileSeqPolicy(args.advisor_v7, device="cpu", stochastic=False)
     log_dir = args.log_dir or ROOT / "outputs" / "play" / time.strftime("%Y%m%d_%H%M%S")
-    session = GameSession(ai, ai_name=ai_name, log_dir=log_dir, rng_seed=args.seed)
+    session = GameSession(ai, ai_name=ai_name, log_dir=log_dir, rng_seed=args.seed, v7_advisor=v7_advisor)
     if args.restore:
         payload = json.loads(args.restore.read_text(encoding="utf-8"))
         session.restore(payload)

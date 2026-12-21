@@ -11,6 +11,7 @@ from policies.rule_policy import RulePolicy
 
 ROOT = Path(__file__).resolve().parents[1]
 S4_POLICY = ROOT / "training_artifacts" / "S4" / "v5_20260718_encoder_v4" / "checkpoints" / "policy_s4.pt"
+DEFAULT_V7_PPO = ROOT / "training_artifacts" / "v7_rust_run1" / "best_v7_ppo_500upd.pt"
 
 # 仅保留万局实测头部强策略(完全剔除 s3_rule / s3_plus / s4_v5 / v2 等弱策略)
 TOP_MIX_ROSTER: tuple[tuple[str, bool, str], ...] = (
@@ -72,6 +73,26 @@ class TopMixOpponentPool(BasePolicy):
 
 
 def load_ai(kind: str, checkpoint: Path | None = None, s4_policy: Path = S4_POLICY) -> tuple[BasePolicy, str]:
+    if kind == "v7_ppo":
+        from policies.tile_seq_policy import TileSeqPolicy
+
+        path = checkpoint or DEFAULT_V7_PPO
+        if not path.is_file():
+            raise FileNotFoundError(f"未找到 v7 PPO 权重文件: {path}")
+        pol = TileSeqPolicy(path, device="cpu", stochastic=False)
+        upd = pol.meta.get("update")
+        tag = f"v7 PPO ({upd}轮自博弈)" if upd else f"v7 PPO ({path.stem})"
+        return pol, tag
+    if kind == "v7_ppo_rand":
+        from policies.tile_seq_policy import TileSeqPolicy
+
+        path = checkpoint or DEFAULT_V7_PPO
+        if not path.is_file():
+            raise FileNotFoundError(f"未找到 v7 PPO 权重文件: {path}")
+        pol = TileSeqPolicy(path, device="cpu", stochastic=True, temperature=0.6)
+        upd = pol.meta.get("update")
+        tag = f"v7 PPO 随 ({upd}轮)" if upd else f"v7 PPO 随 ({path.stem})"
+        return pol, tag
     if kind == "top_mix":
         return TopMixOpponentPool(), "顶级混编 (v6/v5/v4/v3 每局随机)"
     if kind == "rule":

@@ -2178,6 +2178,108 @@
       box-shadow: 0 5px 18px rgba(0, 0, 0, .32);
     }
 
+    .v7-ai-hero {
+      background: linear-gradient(145deg, #102536, #16324a);
+      color: #eef6ff;
+      border: 1px solid #38bdf8;
+      border-radius: 16px;
+      margin-bottom: 10px;
+      padding: 11px 12px;
+      box-shadow: 0 4px 14px rgba(14, 165, 233, 0.16);
+    }
+
+    .v7-ai-hero .v7-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 6px;
+      flex-wrap: wrap;
+    }
+
+    .v7-ai-hero .v7-eyebrow {
+      color: #7dd3fc;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.6px;
+    }
+
+    .v7-ai-hero .v7-badges {
+      display: flex;
+      gap: 5px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .v7-ai-hero .v7-pill {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.16);
+      color: #bae6fd;
+    }
+
+    .v7-ai-hero .v7-pill.pos {
+      background: rgba(34, 197, 94, 0.22);
+      color: #86efac;
+    }
+
+    .v7-ai-hero .v7-pill.neg {
+      background: rgba(245, 158, 11, 0.22);
+      color: #fde68a;
+    }
+
+    .v7-ai-hero .v7-pill.diff {
+      background: rgba(251, 113, 133, 0.25);
+      color: #fecdd3;
+    }
+
+    .v7-ai-hero .v7-main {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 2px 0 7px;
+    }
+
+    .v7-ai-hero .v7-pick {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 19px;
+      font-weight: 800;
+      color: #ffffff;
+    }
+
+    .v7-ai-hero .v7-prob {
+      font-size: 15px;
+      font-weight: 800;
+      color: #38bdf8;
+      background: rgba(56, 189, 248, 0.14);
+      padding: 2px 8px;
+      border-radius: 8px;
+    }
+
+    .v7-ai-hero .v7-alts {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 12px;
+      color: #cbd5e1;
+      align-items: center;
+    }
+
+    .v7-ai-hero .v7-alt {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: rgba(255, 255, 255, 0.07);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 8px;
+      padding: 3px 7px;
+    }
+
     .decision-hero .eyebrow {
       color: #987126;
       font-size: 11px;
@@ -4306,6 +4408,60 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
       }
       return card(info ? '开' : '换', info ? '开局' : '换牌去向', body + findingsBlock(list));
     }
+    function renderV7AiHero(rep) {
+      const ai = rep && rep.v7_ai;
+      if (!ai || !ai.top || !ai.top.length) return '';
+      const best = ai.top[0];
+      const alts = ai.top.slice(1).filter(x => Number(x.prob) >= 0.01);
+      const val = Number(ai.value_pts || 0);
+      const valCls = val >= 0 ? 'pos' : 'neg';
+      const valTxt = `${val >= 0 ? '+' : ''}${val.toFixed(1)}分`;
+
+      const fmtItem = (it) => {
+        if (it.kind === 'swap_three' && it.tiles && it.tiles.length) {
+          return `换出 ${it.tiles.map(c => tileHtml(c, 'mini')).join('')}`;
+        }
+        if (it.tile) {
+          const actWord = it.kind === 'discard' ? '打' : it.kind === 'pong' ? '碰' : it.label.split(' ')[0];
+          return `${esc(actWord)} ${tileHtml(it.tile, 'mini')}`;
+        }
+        return esc(it.label);
+      };
+
+      // 检测与规则引擎首选是否一致(弃牌/定缺)
+      let cmpPill = '';
+      const own = rep.own_info;
+      const evList = own?.mode === 'discard' ? (own.discard_v2_options?.length ? own.discard_v2_options : own.candidates) : null;
+      if (best.kind === 'discard' && evList && evList.length) {
+        const ruleTile = evList[0].tile;
+        const aiTile = best.label.replace(/^打\s*/, '');
+        cmpPill = aiTile === ruleTile
+          ? '<span class="v7-pill pos">与规则一致 ✔</span>'
+          : `<span class="v7-pill diff">⚡ 与规则分歧(规则:${esc(ruleTile)})</span>`;
+      } else if (best.kind === 'declare_void' && rep.opening_info?.void_v3_options?.length) {
+        const ruleSuit = rep.opening_info.void_v3_options[0].suit_code;
+        cmpPill = best.suit === ruleSuit
+          ? '<span class="v7-pill pos">与规则一致 ✔</span>'
+          : '<span class="v7-pill diff">⚡ 与规则分歧</span>';
+      }
+
+      const altsHtml = alts.length
+        ? `<div class="v7-alts"><span style="opacity:.75">次选:</span>${alts.map(a => `<span class="v7-alt">${fmtItem(a)} <b>${Math.round(Number(a.prob) * 100)}%</b></span>`).join('')}</div>`
+        : '';
+
+      return `<div class="v7-ai-hero">
+        <div class="v7-head">
+          <div class="v7-eyebrow">🤖 强化学习主脑 · ${esc(ai.model || 'v7 PPO')}</div>
+          <div class="v7-badges"><span class="v7-pill ${valCls}" title="神经网络预测本局最终期望得分">局面预期 ${valTxt}</span>${cmpPill}</div>
+        </div>
+        <div class="v7-main">
+          <div class="v7-pick">${fmtItem(best)}</div>
+          <div class="v7-prob">${Math.round(Number(best.prob) * 100)}%</div>
+        </div>
+        ${altsHtml}
+      </div>`;
+    }
+
     function renderAside() {
       const el = document.getElementById('aside');
       const rep = view.report;
@@ -4314,7 +4470,7 @@ ${e.source === 'enum' ? '精算: 已枚举他所有可能的听牌手牌' : '粗
       const scroll = el.scrollTop;
       if (view.finished) { el.innerHTML = '<div class="empty">本局已结束。</div>'; return; }
       if (!rep) { el.innerHTML = '<div class="empty">等待其他玩家…</div>'; return; }
-      let html = renderDecisionHero(rep);
+      let html = renderV7AiHero(rep) + renderDecisionHero(rep);
       if (rep.errors && rep.errors.length) html += card('!', '牌数异常提醒', (rep.sections.alerts || []).map(finding).join(''));
       else {
         html += renderAlerts(rep);

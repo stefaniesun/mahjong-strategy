@@ -77,6 +77,7 @@ def _init_worker(teacher_names: list[str]) -> None:
     _WORKER_CFG = active_rule_config()
     _WORKER_TEACHERS = {}
 
+    from assistant.bot import AssistantPolicy
     from assistant.zoo import load_version, parse_zoo_spec
     from policies.rule_policy import RulePolicy
     from policies.rule_policy_plus import PlusConfig, RulePlusPolicy
@@ -86,6 +87,10 @@ def _init_worker(teacher_names: list[str]) -> None:
             _WORKER_TEACHERS[name] = RulePolicy()
         elif name == "s3_plus":
             _WORKER_TEACHERS[name] = RulePlusPolicy(PlusConfig.parse("all"))
+        elif name == "assistant_det":
+            _WORKER_TEACHERS[name] = AssistantPolicy(stochastic=False, exact_swap_live=False)
+        elif name == "assistant_rand":
+            _WORKER_TEACHERS[name] = AssistantPolicy(stochastic=True, exact_swap_live=False)
         else:
             parsed = parse_zoo_spec(name)
             if parsed is None:

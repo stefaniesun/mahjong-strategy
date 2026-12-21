@@ -28,6 +28,8 @@ class PublicRecorder:
         self.added_kongs: set[tuple[int, str]] = set()
         self.kong_income: dict[tuple[int, str], int] = {}  # (杠者, 牌) -> 杠的那一刻实际收到的杠钱
         self.events: list[dict] = []
+        self.after_meld_turn: list[bool] = [False] * 4
+        self.discard_events: list[tuple[int, int, bool, bool, int]] = []  # (seat, tile_idx, tsumogiri, after_meld, turn_idx)
 
     def step(self, player: int, action: Action) -> None:
         state = self.game.state
@@ -49,6 +51,9 @@ class PublicRecorder:
 
         if kind is ActionKind.DISCARD and action.tile is not None:
             t_str = tile_to_str(action.tile)
+            turn_idx = min(len(self.discard_events), 255)
+            self.discard_events.append((player, action.tile.index, was_tsumogiri, self.after_meld_turn[player], turn_idx))
+            self.after_meld_turn[player] = False
             self.discards[player].append(t_str)
             self.discard_tsumogiri[player].append(was_tsumogiri)
             if not was_tsumogiri:
@@ -66,6 +71,7 @@ class PublicRecorder:
             self.passed_since_tedashi[player].add(tile_to_str(pending.tile))
         elif kind is ActionKind.PONG and action.tile is not None:
             self.drew_since_meld[player] = False
+            self.after_meld_turn[player] = True
             self.passed_since_tedashi[player].clear()
             self.cannot_win_since_tedashi[player].clear()
             self.events.append({"type": "pong", "seat": player, "tile": tile_to_str(action.tile)})
@@ -95,3 +101,6 @@ class PublicRecorder:
             self.last_drawn[drawer] = tile_to_str(wall_top)
             self.draw_counts[drawer] += 1
             self.drew_since_meld[drawer] = True
+            self.after_meld_turn[drawer] = (kind is ActionKind.KONG) or (
+                rob is not None and state.pending_rob_kong is None
+            )
