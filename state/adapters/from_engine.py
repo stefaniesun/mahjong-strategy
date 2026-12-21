@@ -103,6 +103,17 @@ def from_engine(engine_state: GameState, player_id: int, rule_config: RuleConfig
 
 
 
+def _can_self_win_turn(engine_state: GameState, player: int) -> bool:
+    if engine_state.last_drawn[player] is not None:
+        return True
+    return (
+        player == engine_state.dealer
+        and not engine_state.win_order
+        and all(not r for r in engine_state.rivers)
+        and all(not h.melds for h in engine_state.hands)
+    )
+
+
 def _player_view(engine_state: GameState, player: int, perspective_player: int) -> dict:
     hand = engine_state.hands[player]
     is_self = player == perspective_player
@@ -117,6 +128,7 @@ def _player_view(engine_state: GameState, player: int, perspective_player: int) 
         "won": ObservedValue.observed(engine_state.won[player]),
         "passed_hu_lock": ObservedValue.observed(engine_state.passed_hu_lock[player] if is_self else None),
         "passed_fan": ObservedValue.observed(engine_state.passed_fan[player] if is_self else None),
+        "can_self_win_turn": ObservedValue.observed(_can_self_win_turn(engine_state, player) if is_self else None),
     }
 
 

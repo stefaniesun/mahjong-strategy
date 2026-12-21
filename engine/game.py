@@ -91,7 +91,7 @@ class Game:
             if player != state.current_player or state.won[player]:
                 return []
             actions = [Action(ActionKind.DISCARD, tile=tile) for tile in state.hands[player].tiles()]
-            if can_win(state.hands[player], state.void_suits[player]):
+            if self._can_self_win_turn(player) and can_win(state.hands[player], state.void_suits[player]):
                 actions.append(Action(ActionKind.SELF_WIN))
             if len(state.wall) > 1:
                 for tile in set(state.hands[player].tiles()):
@@ -611,6 +611,18 @@ class Game:
         state.pending_discard_last_wall = False
 
 
+
+    def _can_self_win_turn(self, player: int) -> bool:
+        """只有摸牌后(含杠后补牌)或庄家开局首手 14 张天胡时才允许自摸; 碰牌后必须出牌, 严禁原地假自摸。"""
+        state = self._require_state()
+        if state.last_drawn[player] is not None:
+            return True
+        return (
+            player == state.dealer
+            and not state.win_order
+            and all(not r for r in state.rivers)
+            and all(not h.melds for h in state.hands)
+        )
 
     def _require_state(self) -> GameState:
         if self.state is None:

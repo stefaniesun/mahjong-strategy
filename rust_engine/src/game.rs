@@ -371,7 +371,7 @@ impl GameEngine {
                         actions.push(Action::Discard(t as u8));
                     }
                 }
-                if can_win(&self.hands[player], self.void_suits[player]) {
+                if self.can_self_win_turn(player) && can_win(&self.hands[player], self.void_suits[player]) {
                     actions.push(Action::SelfWin);
                 }
                 if self.wall.len() > 1 {
@@ -390,6 +390,18 @@ impl GameEngine {
             }
             Phase::Finished => Vec::new(),
         }
+    }
+
+    #[inline]
+    fn can_self_win_turn(&self, player: usize) -> bool {
+        if self.last_drawn[player].is_some() {
+            return true;
+        }
+        // Dealer opening 14-tile Tenhou only; strictly forbids SelfWin right after Pong
+        player == self.dealer
+            && self.win_order.is_empty()
+            && self.rivers.iter().all(|r| r.is_empty())
+            && self.hands.iter().all(|h| h.melds.is_empty())
     }
 
     pub fn legal_action_indices(&self, player: usize) -> Vec<usize> {

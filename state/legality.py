@@ -110,7 +110,8 @@ def _turn_actions(state: S2ProtocolState, player: dict[str, Any]) -> list[Action
     if hand is None:
         return []
     actions = [{"kind": "discard", "tile": tile_to_str(tile)} for tile in sorted(set(hand.tiles()))]
-    if can_win(hand, _void_suit(player)):
+    can_self_win_turn = _observed_value(player.get("can_self_win_turn"))
+    if can_self_win_turn is not False and can_win(hand, _void_suit(player)):
         actions.append({"kind": "self_win"})
 
     wall_count = state.facts.wall_count

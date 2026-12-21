@@ -40,7 +40,9 @@ def build_state(
         if seat == perspective:
             hidden = 0
         elif s.won[seat]:
-            hidden = 13 - 3 * len(hand.melds)
+            wr = s.win_records[seat]
+            has_revealed = wr is not None and wr.tile is not None
+            hidden = (13 if has_revealed else 14) - 3 * len(hand.melds)
         else:
             hidden = hand.size
             if s.phase == "swap_three" and s.swap_choices[seat] is not None:
