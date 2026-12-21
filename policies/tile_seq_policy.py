@@ -352,8 +352,10 @@ class TileSeqPolicy:
         for act in legal_actions:
             if engine_action_to_index(act) == idx:
                 return act
-        # Fallback should never occur when Rust & Python engines are in lockstep
-        return legal_actions[0]
+        raise RuntimeError(
+            f"Rust/Python legal action mismatch for actor={actor}: rust picked idx={idx}, "
+            f"python legal={[engine_action_to_index(a) for a in legal_actions]}"
+        )
 
     @torch.no_grad()
     def _infer_tensors(
