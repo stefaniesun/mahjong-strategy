@@ -1027,9 +1027,10 @@ function renderLeague(ov) {
         const d = g.paired_vs_v9;
         diffs.push(`vs v9: <b class="${d.diff >= 0 ? "pos" : "neg"}">${fmtSigned(d.diff, 3)}</b>${d.significant ? "*" : ""}`);
       }
-      if (g.neural_vs_champion) {
-        const d = g.neural_vs_champion;
-        diffs.push(`神经擂台: <b>${fmtSigned(d.score, 3)} ±${Number(d.ci95 || 0).toFixed(3)}</b>`);
+      const ng = g.neural_gate || g.neural_vs_champion;
+      if (ng) {
+        const sc = ng.score_vs_sl ?? ng.score;
+        diffs.push(`神经擂台: <b>${fmtSigned(sc, 3)} ±${Number(ng.ci95 || 0).toFixed(3)}</b>`);
       }
 
       const ckpt = String(g.checkpoint || "");

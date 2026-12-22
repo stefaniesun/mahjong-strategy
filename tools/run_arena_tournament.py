@@ -186,14 +186,6 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
         steps += 1
 
     st = game.state
-    dealt_in = [0, 0, 0, 0]
-    self_draw = [0, 0, 0, 0]
-    for w in rec.wins:
-        if w.self_draw:
-            self_draw[w.seat] = 1
-        elif w.from_seat is not None:
-            dealt_in[w.from_seat] += 1
-
     kongs = [sum(1 for m in st.hands[p].melds if len(m.tiles) == 4) for p in range(4)]
     # 清一色判定: 胡牌手牌(含副露)只出现一门 -> 用来衡量"会不会做大牌"
     hand_suits = []
@@ -206,6 +198,19 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
             for t in m.tiles:
                 suits.add(t.index // 9)
         hand_suits.append(suits)
+    flush_won = [bool(st.won[p] and len(hand_suits[p]) == 1) for p in range(4)]
+
+    dealt_in = [0, 0, 0, 0]
+    dealt_in_to_flush = [0, 0, 0, 0]
+    self_draw = [0, 0, 0, 0]
+    for w in rec.wins:
+        if w.self_draw:
+            self_draw[w.seat] = 1
+        elif w.from_seat is not None:
+            dealt_in[w.from_seat] += 1
+            if flush_won[w.seat]:
+                dealt_in_to_flush[w.from_seat] += 1
+
     finished_clean = bool(st.finished)
     # 判断流局无叫(未胡且流局)
     exhausted_wall = len(st.wall) == 0 and sum(st.won) < 3
@@ -219,11 +224,12 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
                 "won": bool(st.won[p]),
                 "self_draw": bool(self_draw[p]),
                 "dealt_in": int(dealt_in[p]),
+                "dealt_in_to_flush": int(dealt_in_to_flush[p]),
                 "kongs": int(kongs[p]),
                 "blowup": bool(st.scores[p] <= -6),
                 "big_win": bool(st.scores[p] >= 6),
                 "unready_end": bool(exhausted_wall and not st.won[p] and st.scores[p] < 0),
-                "flush": bool(st.won[p] and len(hand_suits[p]) == 1),
+                "flush": flush_won[p],
             }
         )
     return {

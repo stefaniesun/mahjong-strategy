@@ -144,21 +144,48 @@ def _compute_paired_gae(
     opp_score: float,
     gamma: float,
     gae_lambda: float,
-    paired_adv_weight: float = 0.5,
+    paired_adv_weight: float = 0.45,
+    paired_adv_decay: float = 0.85,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Blend raw value-bootstrapped GAE with exact counterfactual same-seat paired margin.
+    """Blend raw value-bootstrapped GAE with step-decayed counterfactual paired margin.
 
     - Value targets (`ret`) always stay calibrated on true raw game score (`raw_score / 10.0`).
-    - Policy advantages (`adv`) blend per-step GAE with zero-deal-luck `(raw_score - opp_score) / 10.0`,
-      canceling both starting-hand and hidden-wall luck for early decisions (swap/void/strategy).
+    - Policy advantages (`adv`) blend per-step GAE with zero-deal-luck `(raw_score - opp_score) / 10.0`
+      using an exponentially decaying weight `w_t = w0 * (decay ** t)`:
+      * Early decisions (`t = 0..4`: swap/void/early tile shaping) share identical hands & wall with
+        the mirrored table, so high `w_t` sharply cancels starting-hand luck.
+      * Late decisions (`t >= 15`: defensive fold / push pivots) have diverged from the mirrored
+        table, so `w_t -> 0` leaves credit assignment to per-step TD GAE.
     """
     adv_raw, ret = _compute_gae_for_trajectory(values, raw_score / 10.0, gamma, gae_lambda)
-    w = max(0.0, min(1.0, float(paired_adv_weight)))
-    if w <= 0.0:
+    w0 = max(0.0, min(1.0, float(paired_adv_weight)))
+    if w0 <= 0.0 or len(adv_raw) == 0:
         return adv_raw, ret
+    decay = max(0.0, min(1.0, float(paired_adv_decay)))
+    t = np.arange(len(adv_raw), dtype=np.float32)
+    w_t = (w0 * (decay ** t)).astype(np.float32)
     paired_diff = float(raw_score - opp_score) / 10.0
-    adv = (1.0 - w) * adv_raw + w * paired_diff
+    adv = (1.0 - w_t) * adv_raw + w_t * paired_diff
     return adv.astype(np.float32), ret
+
+
+def _should_add_snapshot_to_pool(
+    elite_only: bool,
+    eval_m: dict | None,
+    best_eval_score: float,
+    elite_margin: float,
+) -> bool:
+    """Gate whether a saved snapshot enters the dynamic opponent pool.
+
+    When `elite_only=True`, unevaluated snapshots (`eval_m is None`) are NEVER added
+    to the pool (preventing silent bypass when `snapshot_every` is not a multiple of `eval_every`).
+    """
+    if not elite_only:
+        return True
+    if eval_m is None or "score_vs_sl" not in eval_m:
+        return False
+    floor = max(0.0, best_eval_score - elite_margin) if best_eval_score > 0.0 else (best_eval_score - elite_margin)
+    return float(eval_m["score_vs_sl"]) >= floor
 
 
 def _scheduled_lr(
@@ -189,6 +216,7 @@ def _collect_paired_rollout_games(
     gamma: float,
     gae_lambda: float,
     paired_adv_weight: float,
+    paired_adv_decay: float,
     device: torch.device,
     use_amp: bool,
     amp_dtype: torch.dtype | None,
@@ -280,7 +308,13 @@ def _collect_paired_rollout_games(
                 t_tile, t_glob, t_st, t_sm, t_mask, t_act, t_logp, t_val = tr
                 if t_act:
                     adv, ret = _compute_paired_gae(
-                        t_val, sc_l, sc_opp, gamma, gae_lambda, paired_adv_weight=paired_adv_weight
+                        t_val,
+                        sc_l,
+                        sc_opp,
+                        gamma,
+                        gae_lambda,
+                        paired_adv_weight=paired_adv_weight,
+                        paired_adv_decay=paired_adv_decay,
                     )
                     out_tile.extend(t_tile)
                     out_glob.extend(t_glob)
@@ -798,8 +832,14 @@ def main() -> None:
     parser.add_argument(
         "--paired-adv-weight",
         type=float,
-        default=0.5,
-        help="Blend weight of counterfactual paired skill margin in advantage (0..1, default 0.5)",
+        default=0.45,
+        help="Initial (step-0) blend weight of counterfactual paired margin in advantage (0..1, default 0.45)",
+    )
+    parser.add_argument(
+        "--paired-adv-decay",
+        type=float,
+        default=0.85,
+        help="Per-decision exponential decay of paired advantage weight w_t = w0 * decay^t (default 0.85; 1.0 = flat)",
     )
     parser.add_argument("--anchor-prob", type=float, default=0.2, help="Prob of playing vs frozen anchor")
     parser.add_argument("--snapshot-every", type=int, default=25, help="Save snapshot every N updates")
@@ -912,10 +952,18 @@ def main() -> None:
     )
     rng = random.Random(args.seed + 777)
 
+    if args.elite_only_snapshots and args.snapshot_every % args.eval_every != 0:
+        print(
+            f"[WARN] --elite-only-snapshots enabled with snapshot_every={args.snapshot_every} not divisible by "
+            f"eval_every={args.eval_every}; unevaluated snapshots will NOT enter the opponent pool.",
+            flush=True,
+        )
+
     print(
         f"TileSeqNet PPO | device={device} amp={use_amp}({amp_dtype}) | envs={args.num_envs} | "
         f"games/upd={args.games_per_update} | updates={start_update}..{args.updates} | "
-        f"lr={args.lr:.1e}->{min_lr:.1e}({args.lr_schedule}) paired={args.paired_rollout}({args.paired_adv_weight}) | "
+        f"lr={args.lr:.1e}->{min_lr:.1e}({args.lr_schedule}) "
+        f"paired={args.paired_rollout}(w0={args.paired_adv_weight},decay={args.paired_adv_decay}) | "
         f"ent={args.ent_coef} ref_kl={args.ref_kl_coef} seats={args.learner_seats} | "
         f"anchor={anchor_path.name} fixed_league={len(fixed_league_paths)}",
         flush=True,
@@ -953,6 +1001,7 @@ def main() -> None:
                 gamma=args.gamma,
                 gae_lambda=args.gae_lambda,
                 paired_adv_weight=args.paired_adv_weight,
+                paired_adv_decay=args.paired_adv_decay,
                 device=device,
                 use_amp=use_amp,
                 amp_dtype=amp_dtype,
@@ -1085,10 +1134,12 @@ def main() -> None:
         if upd % args.snapshot_every == 0:
             sp = snap_dir / f"v7_ppo_upd_{upd:04d}.pt"
             _save_policy_ckpt(sp, learner, upd, eval_m)
-            add_to_pool = True
-            if args.elite_only_snapshots and eval_m is not None:
-                floor = max(0.0, best_eval_score - args.elite_margin) if best_eval_score > 0.0 else (best_eval_score - args.elite_margin)
-                add_to_pool = eval_m["score_vs_sl"] >= floor
+            add_to_pool = _should_add_snapshot_to_pool(
+                elite_only=args.elite_only_snapshots,
+                eval_m=eval_m,
+                best_eval_score=best_eval_score,
+                elite_margin=args.elite_margin,
+            )
             if add_to_pool:
                 snapshot_paths.append(str(sp))
                 if len(snapshot_paths) > args.pool_size:
