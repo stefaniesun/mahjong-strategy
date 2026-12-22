@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import math
 import multiprocessing as mp
@@ -43,6 +44,33 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from assistant.bot import AssistantPolicy
+from engine.config import active_rule_config
+from engine.settlement import _is_ting_for_drawn_game
+from engine.ting_check import max_ting_fan
+
+
+def _sha256_file(path: str | Path | None) -> str | None:
+    if not path:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        return None
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _hand_is_flush(hand) -> bool:
+    suits: set[int] = set()
+    for i, c in enumerate(hand.counts):
+        if c:
+            suits.add(i // 9)
+    for m in hand.melds:
+        for t in m.tiles:
+            suits.add(t.index // 9)
+    return len(suits) == 1
 from assistant.recorder import PublicRecorder
 from engine.actions import ActionKind
 from engine.game import Game
@@ -166,6 +194,15 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
     game.reset()
     rec = PublicRecorder(game)
 
+    # Exact per-seat event score accounting (invariant: sum of components == final st.scores[p])
+    win_gain = [0.0, 0.0, 0.0, 0.0]
+    dealin_normal = [0.0, 0.0, 0.0, 0.0]
+    dealin_flush = [0.0, 0.0, 0.0, 0.0]
+    opp_selfdraw = [0.0, 0.0, 0.0, 0.0]
+    kong_delta = [0.0, 0.0, 0.0, 0.0]
+    chajiao_delta = [0.0, 0.0, 0.0, 0.0]
+    tax_refund_delta = [0.0, 0.0, 0.0, 0.0]
+
     steps = 0
     while not game.state.finished and steps < 1000:
         actor = next_actor(game)
@@ -180,25 +217,86 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
             act = pol.choose_from_game(game.state, rec, actor, legal)
         else:
             act = choose_policy_action(game.state, actor, pol).action
+
+        prev_scores = list(game.state.scores)
+        prev_wins = len(rec.wins)
+        prev_refunded = sum(1 for r in game.state.gang_records if r.refunded)
+
         rec.step(actor, act)
         if rs_game is not None:
             rs_game.step_index(actor, engine_action_to_index(act))
         steps += 1
 
+        st_now = game.state
+        delta = [float(st_now.scores[p] - prev_scores[p]) for p in range(4)]
+        if not any(delta):
+            continue
+
+        # If drawn-game settlement executed on this step, peel off exact chajiao + tax_refund first
+        if st_now.finished and len(st_now.wall) == 0 and sum(st_now.won) < 3:
+            cfg_now = active_rule_config()
+            ting_p = [
+                p for p in range(4) if not st_now.won[p] and _is_ting_for_drawn_game(st_now.hands[p], st_now.void_suits[p])
+            ]
+            not_ting_p = [p for p in range(4) if not st_now.won[p] and p not in ting_p]
+            step_chajiao = [0.0, 0.0, 0.0, 0.0]
+            for payer in not_ting_p:
+                for receiver in ting_p:
+                    fan = max_ting_fan(st_now.hands[receiver], cfg_now, st_now.void_suits[receiver])
+                    amt = float(cfg_now.base_score * (2**fan))
+                    step_chajiao[payer] -= amt
+                    step_chajiao[receiver] += amt
+            step_tax = [0.0, 0.0, 0.0, 0.0]
+            cur_refunded = sum(1 for r in st_now.gang_records if r.refunded)
+            if cur_refunded > prev_refunded:
+                for r in st_now.gang_records:
+                    if not r.refunded or r.total_amount <= 0:
+                        continue
+                    for winner in r.transferred_to:
+                        step_tax[winner] -= float(r.total_amount)
+                        step_tax[r.gang_player] += float(r.total_amount)
+                    for payer, amount in r.payments:
+                        step_tax[r.gang_player] -= float(amount)
+                        step_tax[payer] += float(amount)
+            for p in range(4):
+                chajiao_delta[p] += step_chajiao[p]
+                tax_refund_delta[p] += step_tax[p]
+                delta[p] -= step_chajiao[p] + step_tax[p]
+
+        new_wins = rec.wins[prev_wins:]
+        if new_wins and any(delta):
+            if all(w.self_draw for w in new_wins):
+                for p in range(4):
+                    if delta[p] > 0:
+                        win_gain[p] += delta[p]
+                    elif delta[p] < 0:
+                        opp_selfdraw[p] += delta[p]
+            else:
+                # Discard / rob-kong win (handles single-hu and multi-hu accurately)
+                any_flush_winner = any(_hand_is_flush(st_now.hands[w.seat]) for w in new_wins)
+                all_flush_winner = all(_hand_is_flush(st_now.hands[w.seat]) for w in new_wins)
+                for p in range(4):
+                    if delta[p] > 0:
+                        win_gain[p] += delta[p]
+                    elif delta[p] < 0:
+                        if all_flush_winner:
+                            dealin_flush[p] += delta[p]
+                        elif not any_flush_winner:
+                            dealin_normal[p] += delta[p]
+                        else:
+                            # Multi-hu mix of flush & non-flush winners: split proportionally by winner gains
+                            f_gain = sum(delta[w.seat] for w in new_wins if _hand_is_flush(st_now.hands[w.seat]))
+                            tot_gain = sum(delta[w.seat] for w in new_wins)
+                            f_share = (f_gain / tot_gain) if tot_gain > 0 else 0.5
+                            dealin_flush[p] += delta[p] * f_share
+                            dealin_normal[p] += delta[p] * (1.0 - f_share)
+        elif any(delta):
+            for p in range(4):
+                kong_delta[p] += delta[p]
+
     st = game.state
     kongs = [sum(1 for m in st.hands[p].melds if len(m.tiles) == 4) for p in range(4)]
-    # 清一色判定: 胡牌手牌(含副露)只出现一门 -> 用来衡量"会不会做大牌"
-    hand_suits = []
-    for p in range(4):
-        suits: set[int] = set()
-        for i, c in enumerate(st.hands[p].counts):
-            if c:
-                suits.add(i // 9)
-        for m in st.hands[p].melds:
-            for t in m.tiles:
-                suits.add(t.index // 9)
-        hand_suits.append(suits)
-    flush_won = [bool(st.won[p] and len(hand_suits[p]) == 1) for p in range(4)]
+    flush_won = [bool(st.won[p] and _hand_is_flush(st.hands[p])) for p in range(4)]
 
     dealt_in = [0, 0, 0, 0]
     dealt_in_to_flush = [0, 0, 0, 0]
@@ -212,8 +310,13 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
                 dealt_in_to_flush[w.from_seat] += 1
 
     finished_clean = bool(st.finished)
-    # 判断流局无叫(未胡且流局)
     exhausted_wall = len(st.wall) == 0 and sum(st.won) < 3
+    # True settlement tenpai check: a player who is tenpai at wall exhaustion is NEVER unready_end,
+    # even if their cumulative score is negative from an earlier deal-in or opponent self-draw.
+    is_ting_end = [
+        bool((not st.won[p]) and _is_ting_for_drawn_game(st.hands[p], st.void_suits[p]))
+        for p in range(4)
+    ]
     seats_out = []
     for p in range(4):
         seats_out.append(
@@ -228,8 +331,18 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
                 "kongs": int(kongs[p]),
                 "blowup": bool(st.scores[p] <= -6),
                 "big_win": bool(st.scores[p] >= 6),
-                "unready_end": bool(exhausted_wall and not st.won[p] and st.scores[p] < 0),
+                "is_ting_at_end": bool(is_ting_end[p]),
+                "unready_end": bool(exhausted_wall and not st.won[p] and not is_ting_end[p]),
                 "flush": flush_won[p],
+                "score_breakdown": {
+                    "win_gain": round(win_gain[p], 4),
+                    "dealin_normal": round(dealin_normal[p], 4),
+                    "dealin_flush": round(dealin_flush[p], 4),
+                    "opp_selfdraw": round(opp_selfdraw[p], 4),
+                    "kong": round(kong_delta[p], 4),
+                    "chajiao": round(chajiao_delta[p], 4),
+                    "tax_refund": round(tax_refund_delta[p], 4),
+                },
             }
         )
     return {
@@ -591,11 +704,27 @@ def main() -> None:
                 )
 
     summary = summarize_tournament(all_games, policies)
+    seeds_seen = [int(g["seed"]) for g in all_games if "seed" in g]
+    ckpt_hashes: dict[str, str] = {}
+    for pname, cpath in (
+        ("v7_ppo", v7_ppo_arg),
+        ("v7_sl", v7_sl_arg),
+        ("s4_v5", s4_arg),
+        ("s4_v2", s4_v2_arg),
+        ("s5", s5_arg),
+        ("s5_v2", s5_v2_arg),
+    ):
+        h = _sha256_file(cpath)
+        if h:
+            ckpt_hashes[pname] = h
     payload = {
         "policies": policies,
         "deals": args.deals,
         "rotate": rotate,
         "seed_start": args.seed_start,
+        "seed_min": min(seeds_seen) if seeds_seen else None,
+        "seed_max": max(seeds_seen) if seeds_seen else None,
+        "checkpoint_sha256": ckpt_hashes,
         "elapsed_sec": round(time.time() - t0, 2),
         "workers": args.workers,
         "summary": summary,

@@ -1,46 +1,35 @@
 """Generational Promotion Gate, League Registry & Loss-Clustering Diagnostic for v7 TileSeqNet.
 
-Provides a unified, monotonic promotion discipline for continuous RL iteration:
-1. `neural`: Fast RustVecEnv 4-seat rotated paired duel (`--deals 2500` = 10,000 games in ~1-2 min on GPU,
-   CI95 ~ ±0.11) comparing candidate vs current champion (and optional SL anchor).
-2. `arena`:  Cross-engine 4,800-game (`--deals 1200`, fixed seed `600000`) audit against live rule anchors
-   (`assistant_det`, `v9_flush_push_cal_det`, and previous champion) via `tools/run_arena_tournament.py`
-   or by analyzing an already-generated arena JSON.
-3. `diagnose`: Breaks down a policy's losses and blowups from any arena JSON into actionable buckets
-   (deal-in, opponent flush blowups, unready-end chajiao, slow non-win hands) + worst seeds for replay.
-4. `registry`: Maintains `training_artifacts/v7_league/registry.json` tracking every generation's
-   checkpoints, lineage, neural/arena scores, and monotonic champion promotions.
-
-Usage examples:
-    # Fast 10,000-game neural promotion gate on Colab GPU
-    python tools/promote_v7_gen.py neural \\
-        --candidate /content/drive/.../gen2/best_v7_ppo.pt \\
-        --champion  /content/drive/.../gen1/best_v7_ppo.pt \\
-        --deals 2500 --gen-id gen2_paired \\
-        --registry /content/drive/.../v7_league_registry.json
-
-    # Diagnose losses from any existing arena tournament JSON
-    python tools/promote_v7_gen.py diagnose \\
-        --arena-json training_artifacts/v7_rust_run1/arena_v7_v020_500upd_1600g.json \\
-        --target v7_ppo
-
-    # Evaluate/register an arena JSON against promotion gates
-    python tools/promote_v7_gen.py arena \\
-        --arena-json path/to/arena_4800g.json \\
-        --candidate-policy v7_ppo --champion-policy v7_sl \\
-        --gen-id gen2_paired --checkpoint path/to/gen2.pt \\
-        --registry training_artifacts/v7_league/registry.json
+Provides a unified, tamper-resistant, monotonic promotion discipline for continuous RL iteration:
+1. `neural` (Tier 1): Fast RustVecEnv 4-seat rotated paired duel (`--deals 2500` = 10,000 games,
+   CI95 ~ ±0.10) proving statistically significant strength gain over the current champion.
+   Records Tier 1 evidence (with SHA-256 weight fingerprints, parent champion ID, threshold,
+   and original pass/fail conclusion) without bypassing Tier 2.
+2. `arena` (Tier 2): Cross-engine 4,800-game (`--deals 1200`) anti-regression audit against live
+   rule anchors (`assistant_det`, `v9_flush_push_cal_det`, and current champion). Verifies:
+   - Completeness (non-empty, finished=True, no duplicate records, minimum deals & paired deals);
+   - Exact SHA-256 provenance matching Tier 1, CLI checkpoints, and arena JSON metadata;
+   - Tier 1 original pass verdict (never overrides a failed Tier 1 under custom `--min-lcb`);
+   - Disjoint seed namespaces & full interval overlap checks;
+   - File-locked registry commit protecting against concurrent champion changes and in-place
+     overwrites of already-promoted generations.
+3. `diagnose`: Clusters a policy's losses & blowups from any arena JSON into actionable buckets
+   plus exact event-level score breakdown when recorded by `run_arena_tournament.py`.
+4. `show`: Prints the generational league leaderboard from `registry.json`.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
 import json
 import math
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 
@@ -48,6 +37,58 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 DEFAULT_REGISTRY = ROOT / "training_artifacts" / "v7_league" / "registry.json"
+
+# Disjoint seed namespaces (training >= 10,000,000; internal eval = 2,000,000;
+# historical fixed regression = 600,000):
+NEURAL_SEED_BASE = 3_000_000
+NEURAL_SEED_STRIDE = 100_000
+ARENA_SEED_BASE = 4_000_000
+ARENA_SEED_STRIDE = 100_000
+
+
+def file_sha256(path: Path | str | None) -> str | None:
+    if not path:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        return None
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+@contextlib.contextmanager
+def registry_lock(reg_path: Path, timeout_sec: float = 15.0) -> Iterator[None]:
+    """Cross-platform atomic lockfile protecting concurrent registry read-modify-write."""
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = reg_path.with_suffix(reg_path.suffix + ".lock")
+    deadline = time.monotonic() + timeout_sec
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"pid={os.getpid()} ts={time.time():.3f}\n".encode("ascii"))
+            os.close(fd)
+            fd = None
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for registry lock: {lock_path}")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def load_registry(path: Path) -> dict[str, Any]:
@@ -62,13 +103,22 @@ def load_registry(path: Path) -> dict[str, Any]:
 
 def save_registry(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp.json")
+    tmp = path.with_suffix(f".{os.getpid()}.tmp.json")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp.replace(path)
 
 
-def upsert_generation(reg: dict[str, Any], gen_id: str, patch: dict[str, Any]) -> dict[str, Any]:
-    """Merge `patch` into existing generation entry matching `gen_id`, or append a new one."""
+def upsert_generation(
+    reg: dict[str, Any],
+    gen_id: str,
+    patch: dict[str, Any],
+    *,
+    allow_overwrite_promoted: bool = False,
+) -> dict[str, Any]:
+    """Merge `patch` into existing generation entry matching `gen_id`, or append a new one.
+
+    Protects already-promoted generations from having their checkpoint or sha256 overwritten.
+    """
     gens = reg.setdefault("generations", [])
     existing = next((g for g in gens if g.get("gen_id") == gen_id), None)
     if existing is None:
@@ -76,44 +126,181 @@ def upsert_generation(reg: dict[str, Any], gen_id: str, patch: dict[str, Any]) -
         entry.update({k: v for k, v in patch.items() if v is not None})
         gens.append(entry)
         return entry
+
+    if existing.get("promoted") and not allow_overwrite_promoted:
+        new_sha = patch.get("candidate_sha256")
+        old_sha = existing.get("candidate_sha256")
+        new_ckpt = patch.get("checkpoint")
+        old_ckpt = existing.get("checkpoint")
+        if new_sha and old_sha and new_sha != old_sha:
+            raise ValueError(
+                f"Refusing to overwrite already-promoted generation '{gen_id}' with different weights "
+                f"(existing sha256={old_sha[:12]}, new={new_sha[:12]}). Use a new --gen-id."
+            )
+        if new_ckpt and old_ckpt and str(new_ckpt) != str(old_ckpt):
+            raise ValueError(
+                f"Refusing to overwrite already-promoted generation '{gen_id}' checkpoint "
+                f"('{old_ckpt}' -> '{new_ckpt}'). Use a new --gen-id."
+            )
+
     for k, v in patch.items():
         if v is None:
             continue
-        # Don't wipe out an existing non-empty checkpoint path with an empty string
         if k == "checkpoint" and v == "" and existing.get("checkpoint"):
             continue
         existing[k] = v
     return existing
 
 
+def _extract_seed_intervals(
+    reg: dict[str, Any] | None,
+    *,
+    exclude_gen_id: str | None,
+    start_key: str,
+    range_key: str,
+    default_span: int,
+) -> list[tuple[int, int, str]]:
+    """Collect `(lo, hi, gen_id)` seed intervals already recorded in registry."""
+    intervals: list[tuple[int, int, str]] = []
+    if not reg:
+        return intervals
+    for g in reg.get("generations", []):
+        gid = str(g.get("gen_id", ""))
+        if exclude_gen_id is not None and gid == exclude_gen_id:
+            continue
+        rng = g.get(range_key)
+        if isinstance(rng, (list, tuple)) and len(rng) == 2 and rng[0] is not None and rng[1] is not None:
+            intervals.append((int(rng[0]), int(rng[1]), gid))
+        elif g.get(start_key) is not None:
+            lo = int(g[start_key])
+            deals = int(g.get("arena_deals") or (int(g.get("arena_games", 0)) // 4) or default_span)
+            intervals.append((lo, lo + max(1, deals) - 1, gid))
+    return intervals
+
+
+def intervals_overlap(a_lo: int, a_hi: int, b_lo: int, b_hi: int) -> bool:
+    return a_lo <= b_hi and b_lo <= a_hi
+
+
 def choose_fresh_seed_start(
     reg: dict[str, Any] | None,
     requested: int | None,
     *,
+    span: int = 1200,
     gen_id: str | None = None,
-    base: int = 600_000,
-    stride: int = 10_000,
+    base: int = ARENA_SEED_BASE,
+    stride: int = ARENA_SEED_STRIDE,
     key: str = "arena_seed_start",
+    range_key: str | None = None,
 ) -> tuple[int, bool]:
-    """Select an unused promotion seed block (avoiding multi-generation overfitting to one seed set).
+    """Select an unused promotion seed interval `[seed_start, seed_start + span - 1]`.
 
-    Returns `(seed_start, is_reused_warning)`.
+    Checks FULL interval overlap against all earlier generations (not just start equality).
+    Returns `(seed_start, overlaps_existing)`.
     """
-    used_by_other: set[int] = set()
-    all_used: set[int] = set()
-    if reg:
-        for g in reg.get("generations", []):
-            sv = g.get(key)
-            if sv is not None:
-                si = int(sv)
-                all_used.add(si)
-                if gen_id is None or g.get("gen_id") != gen_id:
-                    used_by_other.add(si)
+    rkey = range_key or key.replace("_start", "_range")
+    other_intervals = _extract_seed_intervals(
+        reg, exclude_gen_id=gen_id, start_key=key, range_key=rkey, default_span=span
+    )
     if requested is not None:
-        return int(requested), int(requested) in used_by_other
-    if not all_used:
-        return base, False
-    return max(all_used) + stride, False
+        lo = int(requested)
+        hi = lo + max(1, span) - 1
+        overlaps = any(intervals_overlap(lo, hi, b_lo, b_hi) for b_lo, b_hi, _ in other_intervals)
+        return lo, overlaps
+
+    all_intervals = _extract_seed_intervals(
+        reg, exclude_gen_id=None, start_key=key, range_key=rkey, default_span=span
+    )
+    cand = base
+    while any(intervals_overlap(cand, cand + max(1, span) - 1, b_lo, b_hi) for b_lo, b_hi, _ in all_intervals):
+        cand += stride
+    return cand, False
+
+
+def validate_arena_payload(
+    data: dict[str, Any],
+    *,
+    candidate_policy: str,
+    champion_policy: str,
+    min_deals: int = 100,
+    min_paired_deals: int = 20,
+    require_full_rotation: bool = False,
+) -> dict[str, Any]:
+    """Audit arena JSON completeness, integrity, real seed bounds, and policy coverage."""
+    errors: list[str] = []
+    games = data.get("games")
+    if not isinstance(games, list) or len(games) == 0:
+        return {
+            "ok": False,
+            "errors": ["FAIL completeness: arena JSON contains 0 games"],
+            "games_count": 0,
+            "unique_deals": 0,
+            "unfinished_games": 0,
+            "duplicate_games": 0,
+            "seed_min": None,
+            "seed_max": None,
+        }
+
+    unfinished = 0
+    duplicates = 0
+    seen_keys: set[tuple[Any, Any, tuple[str, ...]]] = set()
+    deal_counts: dict[int, int] = {}
+    seeds: list[int] = []
+    policies_seen: set[str] = set()
+
+    for g in games:
+        if g.get("finished") is False:
+            unfinished += 1
+        seed = g.get("seed")
+        if seed is not None:
+            seeds.append(int(seed))
+        d_idx = int(g.get("deal_idx", seed if seed is not None else -1))
+        deal_counts[d_idx] = deal_counts.get(d_idx, 0) + 1
+        lineup = tuple(str(x) for x in (g.get("lineup") or [s.get("policy", "") for s in g.get("seats", ())]))
+        key = (d_idx, seed, g.get("dealer"), g.get("rot"), lineup)
+        if key in seen_keys:
+            duplicates += 1
+        else:
+            seen_keys.add(key)
+        for s in g.get("seats", ()):
+            if s.get("policy"):
+                policies_seen.add(str(s["policy"]))
+
+    unique_deals = len(deal_counts)
+    incomplete_rotations = sum(1 for c in deal_counts.values() if c != 4) if data.get("rotate", True) else 0
+
+    if unfinished > 0:
+        errors.append(f"FAIL completeness: {unfinished} unfinished game(s) (finished=false)")
+    if duplicates > 0:
+        errors.append(f"FAIL completeness: {duplicates} duplicate game record(s)")
+    if unique_deals < min_deals:
+        errors.append(f"FAIL completeness: only {unique_deals} unique deals (need >= {min_deals})")
+    if require_full_rotation and incomplete_rotations > 0:
+        errors.append(f"FAIL completeness: {incomplete_rotations} deal(s) missing 4-seat rotation")
+    for req_pol in (candidate_policy, champion_policy):
+        if req_pol not in policies_seen:
+            errors.append(f"FAIL completeness: required policy '{req_pol}' missing from arena games")
+
+    if candidate_policy in policies_seen and champion_policy in policies_seen:
+        pm = paired_margin_from_arena(games, candidate_policy, champion_policy)
+        if pm["deals"] < min_paired_deals:
+            errors.append(
+                f"FAIL completeness: only {pm['deals']} paired deals between '{candidate_policy}' and "
+                f"'{champion_policy}' (need >= {min_paired_deals})"
+            )
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "games_count": len(games),
+        "unique_deals": unique_deals,
+        "unfinished_games": unfinished,
+        "duplicate_games": duplicates,
+        "incomplete_rotations": incomplete_rotations,
+        "seed_min": min(seeds) if seeds else data.get("seed_start"),
+        "seed_max": max(seeds) if seeds else data.get("seed_start"),
+        "policies_seen": sorted(policies_seen),
+    }
 
 
 def summarize_arena_policy(games: list[dict], policy_name: str) -> dict[str, Any]:
@@ -192,15 +379,16 @@ def paired_margin_from_arena(games: list[dict], pol_a: str, pol_b: str) -> dict[
 
 
 def diagnose_arena_losses(games: list[dict], target_policy: str, top_worst: int = 10) -> dict[str, Any]:
-    """Cluster all negative-score games & blowups of `target_policy` into actionable loss buckets."""
+    """Cluster negative-score games & blowups of `target_policy` plus exact event breakdown if present."""
     total_seats = 0
     neg_seats = 0
     neg_pts = 0.0
     blowup_seats = 0
     has_exact_flush_field = any(
-        "dealt_in_to_flush" in s
-        for g in games[:20]
-        for s in g.get("seats", ())
+        "dealt_in_to_flush" in s for g in games[:20] for s in g.get("seats", ())
+    )
+    has_exact_breakdown = any(
+        "score_breakdown" in s for g in games[:20] for s in g.get("seats", ())
     )
 
     buckets: dict[str, dict[str, Any]] = {
@@ -211,7 +399,20 @@ def diagnose_arena_losses(games: list[dict], target_policy: str, top_worst: int 
             "desc": "给清一色对手点炮/重赔" if has_exact_flush_field else "点炮且同桌对手成清一色(旧战报近似)",
         },
         "opp_selfdraw_or_kong": {"count": 0, "pts": 0.0, "desc": "未放炮但被自摸/杠钱压制"},
-        "unready_chajiao": {"count": 0, "pts": 0.0, "desc": "流局无叫被查叫/退税"},
+        "unready_chajiao": {
+            "count": 0,
+            "pts": 0.0,
+            "desc": "流局无叫被查叫/退税" if has_exact_breakdown else "流局未胡负分(旧战报近似)",
+        },
+    }
+    event_totals: dict[str, float] = {
+        "win_gain": 0.0,
+        "dealin_normal": 0.0,
+        "dealin_flush": 0.0,
+        "opp_selfdraw": 0.0,
+        "kong": 0.0,
+        "chajiao": 0.0,
+        "tax_refund": 0.0,
     }
     worst_cases: list[dict[str, Any]] = []
 
@@ -222,6 +423,11 @@ def diagnose_arena_losses(games: list[dict], target_policy: str, top_worst: int 
             if s.get("policy") != target_policy:
                 continue
             total_seats += 1
+            sb = s.get("score_breakdown")
+            if isinstance(sb, dict):
+                for ek in event_totals:
+                    event_totals[ek] += float(sb.get(ek, 0.0))
+
             sc = float(s["score"])
             if sc >= 0:
                 continue
@@ -236,7 +442,18 @@ def diagnose_arena_losses(games: list[dict], target_policy: str, top_worst: int 
             else:
                 dealt_to_flush = dealt_in > 0 and opp_has_flush
             unready = bool(s.get("unready_end"))
-            if unready:
+
+            # When exact score_breakdown exists, pick the dominant negative cause (avoids mislabeling
+            # a tenpai seat or a seat whose main loss was deal-in rather than a small chajiao)
+            if isinstance(sb, dict):
+                neg_parts = {
+                    "dealin_vs_flush": float(sb.get("dealin_flush", 0.0)),
+                    "dealin_normal": float(sb.get("dealin_normal", 0.0)),
+                    "unready_chajiao": float(sb.get("chajiao", 0.0)) + float(sb.get("tax_refund", 0.0)),
+                    "opp_selfdraw_or_kong": float(sb.get("opp_selfdraw", 0.0)) + min(0.0, float(sb.get("kong", 0.0))),
+                }
+                bkey = min(neg_parts, key=lambda k: neg_parts[k])
+            elif unready:
                 bkey = "unready_chajiao"
             elif dealt_to_flush:
                 bkey = "dealin_vs_flush"
@@ -260,6 +477,7 @@ def diagnose_arena_losses(games: list[dict], target_policy: str, top_worst: int 
                     "unready_end": unready,
                     "opp_flush": opp_has_flush,
                     "bucket": bkey,
+                    "score_breakdown": sb if isinstance(sb, dict) else None,
                 }
             )
 
@@ -269,10 +487,11 @@ def diagnose_arena_losses(games: list[dict], target_policy: str, top_worst: int 
         b["pts"] = round(b["pts"], 1)
         b["share_of_neg_pts"] = round((b["pts"] / neg_pts) if neg_pts < 0 else 0.0, 4)
 
-    return {
+    out: dict[str, Any] = {
         "policy": target_policy,
         "overall": summary,
         "exact_flush_dealin": has_exact_flush_field,
+        "exact_score_breakdown": has_exact_breakdown,
         "total_seats": total_seats,
         "negative_seats": neg_seats,
         "negative_total_pts": round(neg_pts, 1),
@@ -280,12 +499,19 @@ def diagnose_arena_losses(games: list[dict], target_policy: str, top_worst: int 
         "loss_buckets": buckets,
         "worst_cases": worst_cases[:top_worst],
     }
+    if has_exact_breakdown and total_seats > 0:
+        out["event_breakdown_total"] = {k: round(v, 2) for k, v in event_totals.items()}
+        out["event_breakdown_per_game"] = {k: round(v / total_seats, 4) for k, v in event_totals.items()}
+    return out
 
 
 def evaluate_promotion_decision(
     *,
     neural_score: float | None = None,
     neural_ci95: float | None = None,
+    neural_passed: bool | None = None,
+    neural_deals: int | None = None,
+    min_neural_deals: int = 20,
     arena_vs_champ: dict[str, Any] | None = None,
     arena_vs_assistant: dict[str, Any] | None = None,
     arena_vs_v9: dict[str, Any] | None = None,
@@ -295,50 +521,77 @@ def evaluate_promotion_decision(
     champ_stats: dict[str, Any] | None = None,
     min_neural_lcb: float = 0.0,
     min_arena_diff: float = -0.02,
+    min_paired_deals: int = 20,
     require_arena_sig: bool = False,
     max_anchor_regression: float = 0.10,
     max_blowup_regression: float = 0.010,
 ) -> tuple[bool, list[str]]:
-    """Decide monotonic promotion with clean Tier 1 (significance) + Tier 2 (anti-regression) duties.
+    """Decide monotonic promotion with fail-closed integrity and split Tier 1 / Tier 2 duties.
 
-    - Tier 1 (`neural`, 10,000 games, CI95 ~ ±0.10): proves statistically significant gain over
-      current champion (`score - ci95 > min_neural_lcb`).
-    - Tier 2 (`arena`, 4,800 games, 4-way mix where pairwise CI95 ~ ±0.18-0.19): guards against
-      cross-style regression without falsely rejecting genuine +0.12..+0.15 improvements:
-      * Champion non-regression (`diff >= min_arena_diff` and not statistically losing; or strict
-        significance if `require_arena_sig=True`);
-      * Rule-anchor guardrails against `assistant_det` and `v9`;
-      * Defense guardrail (`blowup_rate` increase <= `max_blowup_regression`).
+    - Fail-closed: if NO valid gate checks ran, or any provided gate has insufficient sample size,
+      returns `False`.
+    - Preserves prior Tier 1 failure: if `neural_passed is False`, promotion is unconditionally
+      rejected even if `neural_score - neural_ci95 > 0` under a looser default threshold.
     """
     reasons: list[str] = []
     passed = True
+    checked_any = False
 
-    if neural_score is not None and neural_ci95 is not None:
-        lcb = neural_score - neural_ci95
-        if lcb > min_neural_lcb:
-            reasons.append(f"PASS neural gate: {neural_score:+.4f} ±{neural_ci95:.4f} (LCB={lcb:+.4f} > {min_neural_lcb:+.4f})")
-        else:
+    if neural_passed is False:
+        checked_any = True
+        passed = False
+        sc_txt = (
+            f"{neural_score:+.4f} ±{neural_ci95:.4f}"
+            if (neural_score is not None and neural_ci95 is not None)
+            else "recorded"
+        )
+        reasons.append(f"FAIL neural gate (preserved Tier 1 verdict): {sc_txt} did not pass original threshold")
+    elif neural_score is not None and neural_ci95 is not None:
+        checked_any = True
+        if neural_deals is not None and neural_deals < min_neural_deals:
             passed = False
-            reasons.append(f"FAIL neural gate: {neural_score:+.4f} ±{neural_ci95:.4f} (LCB={lcb:+.4f} <= {min_neural_lcb:+.4f})")
-
-    if arena_vs_champ is not None and arena_vs_champ.get("deals", 0) > 0:
-        diff = float(arena_vs_champ["diff"])
-        ci = float(arena_vs_champ["ci95"])
-        if require_arena_sig:
-            if diff >= max(0.05, min_arena_diff) and diff > ci:
-                reasons.append(f"PASS arena strict gate: {diff:+.4f} ±{ci:.4f} (significant)")
-            else:
-                passed = False
-                reasons.append(f"FAIL arena strict gate: {diff:+.4f} ±{ci:.4f} (need significant >= {max(0.05, min_arena_diff):+.2f})")
+            reasons.append(f"FAIL neural sample size: {neural_deals} deals < min {min_neural_deals}")
         else:
-            sig_loss = diff < 0.0 and abs(diff) > ci
-            if diff >= min_arena_diff and not sig_loss:
-                reasons.append(f"PASS arena non-regression vs champ: {diff:+.4f} ±{ci:.4f} (>= {min_arena_diff:+.2f})")
+            lcb = neural_score - neural_ci95
+            if lcb > min_neural_lcb:
+                reasons.append(
+                    f"PASS neural gate: {neural_score:+.4f} ±{neural_ci95:.4f} (LCB={lcb:+.4f} > {min_neural_lcb:+.4f})"
+                )
             else:
                 passed = False
-                reasons.append(f"FAIL arena non-regression vs champ: {diff:+.4f} ±{ci:.4f} (need >= {min_arena_diff:+.2f}, no sig loss)")
+                reasons.append(
+                    f"FAIL neural gate: {neural_score:+.4f} ±{neural_ci95:.4f} (LCB={lcb:+.4f} <= {min_neural_lcb:+.4f})"
+                )
+
+    if arena_vs_champ is not None:
+        checked_any = True
+        deals_c = int(arena_vs_champ.get("deals", 0))
+        if deals_c < min_paired_deals:
+            passed = False
+            reasons.append(f"FAIL arena vs champ sample size: {deals_c} paired deals < min {min_paired_deals}")
+        else:
+            diff = float(arena_vs_champ["diff"])
+            ci = float(arena_vs_champ["ci95"])
+            if require_arena_sig:
+                if diff >= max(0.05, min_arena_diff) and diff > ci:
+                    reasons.append(f"PASS arena strict gate: {diff:+.4f} ±{ci:.4f} (significant)")
+                else:
+                    passed = False
+                    reasons.append(
+                        f"FAIL arena strict gate: {diff:+.4f} ±{ci:.4f} (need significant >= {max(0.05, min_arena_diff):+.2f})"
+                    )
+            else:
+                sig_loss = diff < 0.0 and abs(diff) > ci
+                if diff >= min_arena_diff and not sig_loss:
+                    reasons.append(f"PASS arena non-regression vs champ: {diff:+.4f} ±{ci:.4f} (>= {min_arena_diff:+.2f})")
+                else:
+                    passed = False
+                    reasons.append(
+                        f"FAIL arena non-regression vs champ: {diff:+.4f} ±{ci:.4f} (need >= {min_arena_diff:+.2f}, no sig loss)"
+                    )
 
     if arena_vs_assistant is not None and arena_vs_assistant.get("deals", 0) > 0:
+        checked_any = True
         diff = float(arena_vs_assistant["diff"])
         ci = float(arena_vs_assistant["ci95"])
         sig_loss = diff < 0.0 and abs(diff) > ci
@@ -356,6 +609,7 @@ def evaluate_promotion_decision(
             reasons.append(f"FAIL assistant_det guardrail: {diff:+.4f} ±{ci:.4f}{reg_note}")
 
     if arena_vs_v9 is not None and arena_vs_v9.get("deals", 0) > 0:
+        checked_any = True
         diff = float(arena_vs_v9["diff"])
         ci = float(arena_vs_v9["ci95"])
         reg_fail = False
@@ -372,6 +626,7 @@ def evaluate_promotion_decision(
             reasons.append(f"FAIL v9 anchor guardrail: {diff:+.4f} ±{ci:.4f}{reg_note}")
 
     if cand_stats and champ_stats and "blowup_rate" in cand_stats and "blowup_rate" in champ_stats:
+        checked_any = True
         delta_bu = float(cand_stats["blowup_rate"]) - float(champ_stats["blowup_rate"])
         if delta_bu <= max_blowup_regression:
             reasons.append(f"PASS defense guardrail: blowup delta {delta_bu:+.4f} <= {max_blowup_regression:+.4f}")
@@ -379,11 +634,14 @@ def evaluate_promotion_decision(
             passed = False
             reasons.append(f"FAIL defense guardrail: blowup delta {delta_bu:+.4f} > {max_blowup_regression:+.4f}")
 
+    if not checked_any:
+        passed = False
+        reasons.append("FAIL integrity: no valid promotion gate evidence provided")
+
     return passed, reasons
 
 
 def _cmd_neural(args: argparse.Namespace) -> None:
-    import torch
     from engine.config import active_rule_config
     from policies.tile_seq_policy import load_tile_seq_model
     from tools.train_v7_ppo import _amp_settings, _evaluate_paired_vs_anchor, _select_device
@@ -392,12 +650,26 @@ def _cmd_neural(args: argparse.Namespace) -> None:
     use_amp, amp_dtype = _amp_settings(device, args.no_amp)
     cfg = active_rule_config()
 
-    reg = load_registry(args.registry) if args.registry else None
+    cand_sha = file_sha256(args.candidate)
+    champ_sha = file_sha256(args.champion)
+
+    reg_init = load_registry(args.registry) if args.registry else None
+    parent_champ_id = reg_init.get("current_champion") if reg_init else None
     seed_start, reused = choose_fresh_seed_start(
-        reg, args.seed_start, gen_id=args.gen_id, base=700_000, stride=10_000, key="neural_seed_start"
+        reg_init,
+        args.seed_start,
+        span=args.deals,
+        gen_id=args.gen_id,
+        base=NEURAL_SEED_BASE,
+        stride=NEURAL_SEED_STRIDE,
+        key="neural_seed_start",
+        range_key="neural_seed_range",
     )
     if reused:
-        print(f"[WARN] neural seed_start={seed_start} was already used by an earlier generation; consider rotating.", flush=True)
+        print(
+            f"[WARN] neural seed range [{seed_start}, {seed_start + args.deals - 1}] overlaps an earlier generation!",
+            flush=True,
+        )
 
     cand, cand_meta = load_tile_seq_model(args.candidate, device)
     champ, _ = load_tile_seq_model(args.champion, device)
@@ -416,62 +688,84 @@ def _cmd_neural(args: argparse.Namespace) -> None:
     neural_ok, reasons = evaluate_promotion_decision(
         neural_score=res["score_vs_sl"],
         neural_ci95=res["ci95"],
+        neural_deals=res["deals"],
+        min_neural_deals=args.min_deals,
         min_neural_lcb=args.min_lcb,
     )
     print(
         f"[Tier 1 Neural Gate] {args.candidate.name} vs {args.champion.name} | "
-        f"seed={seed_start} | {res['deals']} deals ({res['games']} games, {res['elapsed_sec']}s) | "
+        f"seed=[{seed_start}..{seed_start + args.deals - 1}] | "
+        f"{res['deals']} deals ({res['games']} games, {res['elapsed_sec']}s) | "
         f"score={res['score_vs_sl']:+.4f} ±{res['ci95']:.4f} | TIER1_PASS={neural_ok}"
     )
     for r in reasons:
         print("  -", r)
 
     if args.registry and args.gen_id:
-        assert reg is not None
-        patch: dict[str, Any] = {
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "checkpoint": str(args.candidate),
-            "parent_champion": str(args.champion),
-            "checkpoint_update": cand_meta.get("update"),
-            "neural_seed_start": seed_start,
-            "neural_gate": res,
-            "neural_passed": neural_ok,
-            "neural_gate_reasons": reasons,
-        }
-        if args.promote_without_arena:
-            patch["promoted"] = neural_ok
-            patch["gate_reasons"] = reasons
-        else:
-            # Tier 1 alone does not crown a champion unless Tier 2 arena also passes
-            existing = next((g for g in reg.get("generations", []) if g.get("gen_id") == args.gen_id), None)
-            if existing is None or "promoted" not in existing:
-                patch["promoted"] = False
-        upsert_generation(reg, args.gen_id, patch)
-        if args.promote_without_arena and neural_ok:
-            reg["current_champion"] = args.gen_id
-        save_registry(args.registry, reg)
-        status_note = (
-            f"PROMOTED (bypass arena) -> current_champion={reg['current_champion']}"
-            if (args.promote_without_arena and neural_ok)
-            else f"recorded Tier 1 (current_champion unchanged: {reg['current_champion']}; run `arena --gen-id {args.gen_id}` to finalize promotion)"
-        )
-        print(f"Updated registry: {args.registry} | {status_note}")
+        with registry_lock(args.registry):
+            reg = load_registry(args.registry)
+            patch: dict[str, Any] = {
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "checkpoint": str(args.candidate),
+                "candidate_sha256": cand_sha,
+                "parent_champion": str(args.champion),
+                "parent_champion_id": parent_champ_id,
+                "champion_sha256": champ_sha,
+                "checkpoint_update": cand_meta.get("update"),
+                "neural_seed_start": seed_start,
+                "neural_seed_range": [seed_start, seed_start + args.deals - 1],
+                "neural_min_lcb": args.min_lcb,
+                "neural_gate": res,
+                "neural_passed": neural_ok,
+                "neural_gate_reasons": reasons,
+            }
+            if args.promote_without_arena:
+                if parent_champ_id and reg.get("current_champion") != parent_champ_id:
+                    neural_ok = False
+                    reasons.append(
+                        f"FAIL concurrency guard: champion changed from '{parent_champ_id}' to '{reg.get('current_champion')}'"
+                    )
+                patch["promoted"] = neural_ok
+                patch["gate_reasons"] = reasons
+            else:
+                existing = next((g for g in reg.get("generations", []) if g.get("gen_id") == args.gen_id), None)
+                if existing is None or "promoted" not in existing:
+                    patch["promoted"] = False
+            upsert_generation(reg, args.gen_id, patch)
+            if args.promote_without_arena and neural_ok:
+                reg["current_champion"] = args.gen_id
+            save_registry(args.registry, reg)
+            status_note = (
+                f"PROMOTED (bypass arena) -> current_champion={reg['current_champion']}"
+                if (args.promote_without_arena and neural_ok)
+                else f"recorded Tier 1 (current_champion unchanged: {reg['current_champion']}; run `arena --gen-id {args.gen_id}` to finalize)"
+            )
+            print(f"Updated registry: {args.registry} | {status_note}")
 
 
 def _cmd_arena(args: argparse.Namespace) -> None:
-    reg = load_registry(args.registry) if args.registry else None
-    seed_start, reused = choose_fresh_seed_start(
-        reg, args.seed_start, gen_id=args.gen_id, base=600_000, stride=10_000, key="arena_seed_start"
-    )
-    if reused:
-        print(
-            f"[WARN] arena seed_start={seed_start} was already used by an earlier generation! "
-            f"Omit --seed-start to auto-rotate fresh promotion deals (keep 600000 for historical regression only).",
-            flush=True,
-        )
+    reg_pre = load_registry(args.registry) if args.registry else None
+    pre_champion_id = reg_pre.get("current_champion") if reg_pre else None
 
     arena_json = args.arena_json
+    imported_json = arena_json is not None
     if arena_json is None:
+        seed_start, reused = choose_fresh_seed_start(
+            reg_pre,
+            args.seed_start,
+            span=args.deals,
+            gen_id=args.gen_id,
+            base=ARENA_SEED_BASE,
+            stride=ARENA_SEED_STRIDE,
+            key="arena_seed_start",
+            range_key="arena_seed_range",
+        )
+        if reused:
+            print(
+                f"[WARN] arena seed range [{seed_start}, {seed_start + args.deals - 1}] overlaps an earlier generation! "
+                "Omit --seed-start to auto-rotate fresh promotion deals.",
+                flush=True,
+            )
         if not args.candidate_ckpt or not args.champion_ckpt or not args.out:
             raise SystemExit("Running arena requires --candidate-ckpt, --champion-ckpt, and --out (or pass --arena-json)")
         cmd = [
@@ -497,7 +791,23 @@ def _cmd_arena(args: argparse.Namespace) -> None:
         arena_json = args.out
 
     data = json.loads(arena_json.read_text(encoding="utf-8"))
-    games = data.get("games", [])
+    games = data.get("games") if isinstance(data, dict) else []
+    if not isinstance(games, list):
+        games = []
+
+    comp = validate_arena_payload(
+        data if isinstance(data, dict) else {},
+        candidate_policy=args.candidate_policy,
+        champion_policy=args.champion_policy,
+        min_deals=args.min_deals,
+        min_paired_deals=args.min_paired_deals,
+        require_full_rotation=args.require_full_rotation,
+    )
+    # Always record the ACTUAL seed bounds from the arena JSON (never invent a new seed for imported JSON)
+    actual_seed_min = comp["seed_min"]
+    actual_seed_max = comp["seed_max"]
+    actual_seed_start = data.get("seed_start") if isinstance(data, dict) and data.get("seed_start") is not None else actual_seed_min
+
     cand_stats = summarize_arena_policy(games, args.candidate_policy)
     champ_stats = summarize_arena_policy(games, args.champion_policy)
     vs_champ = paired_margin_from_arena(games, args.candidate_policy, args.champion_policy)
@@ -506,43 +816,190 @@ def _cmd_arena(args: argparse.Namespace) -> None:
     champ_vs_asst = paired_margin_from_arena(games, args.champion_policy, "assistant_det")
     champ_vs_v9 = paired_margin_from_arena(games, args.champion_policy, "v9_flush_push_cal_det")
 
-    # Pull Tier 1 neural gate result from the same gen_id entry in registry (two-stage gate)
-    neural_score = None
-    neural_ci95 = None
-    missing_neural = False
-    if reg and args.gen_id:
-        existing = next((g for g in reg.get("generations", []) if g.get("gen_id") == args.gen_id), None)
-        if existing and isinstance(existing.get("neural_gate"), dict):
-            ng = existing["neural_gate"]
-            neural_score = float(ng["score_vs_sl"])
-            neural_ci95 = float(ng["ci95"])
-        elif not args.allow_arena_only:
-            missing_neural = True
+    cli_cand_sha = file_sha256(args.candidate_ckpt)
+    cli_champ_sha = file_sha256(args.champion_ckpt)
+    json_hashes = (data.get("checkpoint_sha256") or {}) if isinstance(data, dict) else {}
+    json_cand_sha = json_hashes.get(args.candidate_policy)
+    json_champ_sha = json_hashes.get(args.champion_policy)
 
-    promoted, reasons = evaluate_promotion_decision(
-        neural_score=neural_score,
-        neural_ci95=neural_ci95,
-        arena_vs_champ=vs_champ,
-        arena_vs_assistant=vs_asst,
-        arena_vs_v9=vs_v9,
-        champ_vs_assistant=champ_vs_asst,
-        champ_vs_v9=champ_vs_v9,
-        cand_stats=cand_stats,
-        champ_stats=champ_stats,
-        min_arena_diff=args.min_diff,
-        require_arena_sig=args.require_arena_sig,
-        max_anchor_regression=args.max_anchor_regression,
-        max_blowup_regression=args.max_blowup_regression,
-    )
-    if missing_neural:
-        promoted = False
-        reasons.insert(
-            0,
-            f"FAIL Tier 1 prerequisite: no `neural_gate` found in registry for gen_id='{args.gen_id}' "
-            "(run `promote_v7_gen.py neural --gen-id ...` first, or pass --allow-arena-only)",
+    def _evaluate_against_registry(reg: dict[str, Any] | None) -> tuple[bool, list[str], str | None, str | None]:
+        extra_failures: list[str] = list(comp["errors"])
+        existing = (
+            next((g for g in reg.get("generations", []) if g.get("gen_id") == args.gen_id), None)
+            if (reg and args.gen_id)
+            else None
         )
 
-    print(f"[Tier 2 Arena Gate] {arena_json.name} ({len(games)} games, seed_start={seed_start})")
+        # 1) Protect already-promoted records from silent overwrite
+        eff_cand_sha = cli_cand_sha or json_cand_sha or (existing.get("candidate_sha256") if existing else None)
+        eff_champ_sha = cli_champ_sha or json_champ_sha or (existing.get("champion_sha256") if existing else None)
+
+        if existing and existing.get("promoted"):
+            if eff_cand_sha and existing.get("candidate_sha256") and eff_cand_sha != existing["candidate_sha256"]:
+                extra_failures.append(
+                    f"FAIL immutability: gen_id '{args.gen_id}' is already promoted with different weights "
+                    f"({existing['candidate_sha256'][:12]} vs {eff_cand_sha[:12]})"
+                )
+            elif args.candidate_ckpt and existing.get("checkpoint") and str(args.candidate_ckpt) != str(existing["checkpoint"]):
+                extra_failures.append(
+                    f"FAIL immutability: gen_id '{args.gen_id}' is already promoted with checkpoint '{existing['checkpoint']}'"
+                )
+
+        # 2) SHA-256 & path provenance checks across Tier 1, CLI, and arena JSON
+        if existing:
+            t1_cand_sha = existing.get("candidate_sha256")
+            t1_champ_sha = existing.get("champion_sha256")
+            t1_ckpt = existing.get("checkpoint")
+            if t1_cand_sha and cli_cand_sha and t1_cand_sha != cli_cand_sha:
+                extra_failures.append(
+                    f"FAIL provenance: --candidate-ckpt sha256 ({cli_cand_sha[:12]}) != Tier 1 ({t1_cand_sha[:12]})"
+                )
+            if t1_cand_sha and json_cand_sha and t1_cand_sha != json_cand_sha:
+                extra_failures.append(
+                    f"FAIL provenance: arena JSON candidate sha256 ({json_cand_sha[:12]}) != Tier 1 ({t1_cand_sha[:12]})"
+                )
+            if cli_cand_sha and json_cand_sha and cli_cand_sha != json_cand_sha:
+                extra_failures.append(
+                    f"FAIL provenance: --candidate-ckpt sha256 ({cli_cand_sha[:12]}) != arena JSON ({json_cand_sha[:12]})"
+                )
+            if (
+                not t1_cand_sha
+                and t1_ckpt
+                and args.candidate_ckpt
+                and Path(t1_ckpt).name != Path(args.candidate_ckpt).name
+            ):
+                extra_failures.append(
+                    f"FAIL provenance: --candidate-ckpt ({args.candidate_ckpt}) != Tier 1 checkpoint ({t1_ckpt})"
+                )
+            if t1_champ_sha and cli_champ_sha and t1_champ_sha != cli_champ_sha:
+                extra_failures.append(
+                    f"FAIL provenance: --champion-ckpt sha256 ({cli_champ_sha[:12]}) != Tier 1 ({t1_champ_sha[:12]})"
+                )
+            if t1_champ_sha and json_champ_sha and t1_champ_sha != json_champ_sha:
+                extra_failures.append(
+                    f"FAIL provenance: arena JSON champion sha256 ({json_champ_sha[:12]}) != Tier 1 ({t1_champ_sha[:12]})"
+                )
+
+        if imported_json and not json_cand_sha and not args.trust_legacy_arena:
+            extra_failures.append(
+                "FAIL provenance: imported arena JSON lacks checkpoint_sha256 metadata "
+                "(analysis-only; pass --trust-legacy-arena to explicitly trust legacy JSON)"
+            )
+
+        # 3) Concurrency guard: parent champion must still be current_champion
+        if reg:
+            expected_parent = (
+                existing.get("parent_champion_id") if (existing and existing.get("parent_champion_id")) else pre_champion_id
+            )
+            if expected_parent and reg.get("current_champion") != expected_parent and reg.get("current_champion") != args.gen_id:
+                extra_failures.append(
+                    f"FAIL concurrency guard: current_champion changed from '{expected_parent}' to '{reg.get('current_champion')}'"
+                )
+
+        # 4) Seed overlap check on actual seed interval when promoting
+        if reg and actual_seed_min is not None and actual_seed_max is not None:
+            other_ivs = _extract_seed_intervals(
+                reg,
+                exclude_gen_id=args.gen_id,
+                start_key="arena_seed_start",
+                range_key="arena_seed_range",
+                default_span=max(1, comp["unique_deals"]),
+            )
+            for b_lo, b_hi, b_gid in other_ivs:
+                if intervals_overlap(int(actual_seed_min), int(actual_seed_max), b_lo, b_hi):
+                    if not args.allow_reused_seeds:
+                        extra_failures.append(
+                            f"FAIL seed isolation: arena seeds [{actual_seed_min}..{actual_seed_max}] "
+                            f"overlap '{b_gid}' [{b_lo}..{b_hi}] (pass --allow-reused-seeds for regression-only)"
+                        )
+                    break
+
+        # 5) Tier 1 neural gate inheritance (strictly preserves original pass/fail & min_lcb)
+        neural_score = None
+        neural_ci95 = None
+        neural_passed = None
+        neural_deals = None
+        neural_min_lcb = 0.0
+        if reg and args.gen_id:
+            if existing and isinstance(existing.get("neural_gate"), dict):
+                ng = existing["neural_gate"]
+                neural_score = float(ng["score_vs_sl"])
+                neural_ci95 = float(ng["ci95"])
+                neural_deals = int(ng.get("deals", 0)) if ng.get("deals") is not None else None
+                neural_min_lcb = float(existing.get("neural_min_lcb", 0.0))
+                if "neural_passed" in existing:
+                    neural_passed = bool(existing["neural_passed"])
+            elif not args.allow_arena_only:
+                extra_failures.append(
+                    f"FAIL Tier 1 prerequisite: no `neural_gate` found in registry for gen_id='{args.gen_id}' "
+                    "(run `promote_v7_gen.py neural --gen-id ...` first, or pass --allow-arena-only)"
+                )
+
+        gate_ok, reasons = evaluate_promotion_decision(
+            neural_score=neural_score,
+            neural_ci95=neural_ci95,
+            neural_passed=neural_passed,
+            neural_deals=neural_deals,
+            min_neural_lcb=neural_min_lcb,
+            arena_vs_champ=vs_champ,
+            arena_vs_assistant=vs_asst if vs_asst.get("deals", 0) > 0 else None,
+            arena_vs_v9=vs_v9 if vs_v9.get("deals", 0) > 0 else None,
+            champ_vs_assistant=champ_vs_asst if champ_vs_asst.get("deals", 0) > 0 else None,
+            champ_vs_v9=champ_vs_v9 if champ_vs_v9.get("deals", 0) > 0 else None,
+            cand_stats=cand_stats if cand_stats.get("n", 0) > 0 else None,
+            champ_stats=champ_stats if champ_stats.get("n", 0) > 0 else None,
+            min_arena_diff=args.min_diff,
+            min_paired_deals=args.min_paired_deals,
+            require_arena_sig=args.require_arena_sig,
+            max_anchor_regression=args.max_anchor_regression,
+            max_blowup_regression=args.max_blowup_regression,
+        )
+        all_reasons = extra_failures + reasons
+        final_ok = gate_ok and len(extra_failures) == 0
+        return final_ok, all_reasons, eff_cand_sha, eff_champ_sha
+
+    if args.registry and args.gen_id:
+        with registry_lock(args.registry):
+            reg = load_registry(args.registry)
+            promoted, reasons, eff_cand_sha, eff_champ_sha = _evaluate_against_registry(reg)
+            existing = next((g for g in reg.get("generations", []) if g.get("gen_id") == args.gen_id), None)
+            already_promoted = bool(existing and existing.get("promoted"))
+            can_write_entry = not (already_promoted and not promoted)
+            if can_write_entry:
+                patch = {
+                    "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "checkpoint": str(args.candidate_ckpt or ""),
+                    "candidate_sha256": eff_cand_sha,
+                    "champion_sha256": eff_champ_sha,
+                    "arena_json": str(arena_json),
+                    "arena_games": len(games),
+                    "arena_deals": comp["unique_deals"],
+                    "arena_seed_start": actual_seed_start,
+                    "arena_seed_range": (
+                        [int(actual_seed_min), int(actual_seed_max)]
+                        if (actual_seed_min is not None and actual_seed_max is not None)
+                        else None
+                    ),
+                    "candidate_stats": cand_stats,
+                    "paired_vs_champion": vs_champ,
+                    "paired_vs_assistant_det": vs_asst,
+                    "paired_vs_v9": vs_v9,
+                    "promoted": promoted,
+                    "gate_reasons": reasons,
+                }
+                upsert_generation(reg, args.gen_id, patch)
+                if promoted:
+                    reg["current_champion"] = args.gen_id
+                save_registry(args.registry, reg)
+            cur_champ_out = reg.get("current_champion")
+    else:
+        promoted, reasons, _, _ = _evaluate_against_registry(None)
+        cur_champ_out = None
+
+    print(
+        f"[Tier 2 Arena Gate] {arena_json.name} ({len(games)} games, {comp['unique_deals']} deals, "
+        f"seeds=[{actual_seed_min}..{actual_seed_max}])"
+    )
     print(f"  candidate ({args.candidate_policy}): {cand_stats}")
     print(f"  champion  ({args.champion_policy}): {champ_stats}")
     print(f"  paired vs champion     : {vs_champ}")
@@ -551,27 +1008,8 @@ def _cmd_arena(args: argparse.Namespace) -> None:
     print(f"  PROMOTE={promoted}")
     for r in reasons:
         print("  -", r)
-
     if args.registry and args.gen_id:
-        assert reg is not None
-        patch = {
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "checkpoint": str(args.candidate_ckpt or ""),
-            "arena_json": str(arena_json),
-            "arena_games": len(games),
-            "arena_seed_start": seed_start,
-            "candidate_stats": cand_stats,
-            "paired_vs_champion": vs_champ,
-            "paired_vs_assistant_det": vs_asst,
-            "paired_vs_v9": vs_v9,
-            "promoted": promoted,
-            "gate_reasons": reasons,
-        }
-        upsert_generation(reg, args.gen_id, patch)
-        if promoted:
-            reg["current_champion"] = args.gen_id
-        save_registry(args.registry, reg)
-        print(f"Updated registry: {args.registry} (current_champion={reg['current_champion']})")
+        print(f"Registry: {args.registry} (current_champion={cur_champ_out})")
 
 
 def _cmd_diagnose(args: argparse.Namespace) -> None:
@@ -580,13 +1018,24 @@ def _cmd_diagnose(args: argparse.Namespace) -> None:
     report = diagnose_arena_losses(games, args.target, top_worst=args.top_worst)
     print(f"=== Loss Diagnostic: {args.target} ({report['total_seats']} seats) ===")
     print("Overall:", report["overall"])
-    print(f"Negative games: {report['negative_seats']} ({report['negative_total_pts']:+.1f} pts), blowups(<= -6): {report['blowup_seats']}")
+    print(
+        f"Negative games: {report['negative_seats']} ({report['negative_total_pts']:+.1f} pts), "
+        f"blowups(<= -6): {report['blowup_seats']}"
+    )
+    if "event_breakdown_per_game" in report:
+        print("Exact per-game event breakdown:", report["event_breakdown_per_game"])
     print("Loss buckets:")
     for k, b in report["loss_buckets"].items():
-        print(f"  - {k:20s} ({b['desc']}): count={b['count']:4d} | pts={b['pts']:+7.1f} | share={b['share_of_neg_pts']*100:5.1f}%")
+        print(
+            f"  - {k:20s} ({b['desc']}): count={b['count']:4d} | pts={b['pts']:+7.1f} | "
+            f"share={b['share_of_neg_pts']*100:5.1f}%"
+        )
     print(f"Top {len(report['worst_cases'])} worst seats:")
     for w in report["worst_cases"]:
-        print(f"  seed={w['seed']} dealer={w['dealer']} seat={w['seat']} sc={w['score']:+.0f} bucket={w['bucket']} dealt_in={w['dealt_in']} opp_flush={w['opp_flush']}")
+        print(
+            f"  seed={w['seed']} dealer={w['dealer']} seat={w['seat']} sc={w['score']:+.0f} "
+            f"bucket={w['bucket']} dealt_in={w['dealt_in']} opp_flush={w['opp_flush']}"
+        )
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -615,8 +1064,14 @@ def main() -> None:
     p_neu.add_argument("--candidate", type=Path, required=True)
     p_neu.add_argument("--champion", type=Path, required=True)
     p_neu.add_argument("--deals", type=int, default=2500, help="Deals (x4 rotations = 10,000 games)")
+    p_neu.add_argument("--min-deals", type=int, default=200, help="Minimum required completed deals")
     p_neu.add_argument("--num-envs", type=int, default=512)
-    p_neu.add_argument("--seed-start", type=int, default=None, help="Omit to auto-rotate unused seed block from 700000")
+    p_neu.add_argument(
+        "--seed-start",
+        type=int,
+        default=None,
+        help="Omit to auto-rotate disjoint seed block from 3,000,000 (stride 100,000)",
+    )
     p_neu.add_argument("--min-lcb", type=float, default=0.0, help="Require score - ci95 > min_lcb")
     p_neu.add_argument("--device", type=str, default="auto")
     p_neu.add_argument("--no-amp", action="store_true")
@@ -636,11 +1091,14 @@ def main() -> None:
     p_ar.add_argument("--candidate-policy", type=str, default="v7_ppo")
     p_ar.add_argument("--champion-policy", type=str, default="v7_sl")
     p_ar.add_argument("--deals", type=int, default=1200, help="Independent deals (x4 = 4,800 games)")
+    p_ar.add_argument("--min-deals", type=int, default=200, help="Minimum unique completed deals for promotion")
+    p_ar.add_argument("--min-paired-deals", type=int, default=100, help="Minimum paired deals vs champion")
+    p_ar.add_argument("--require-full-rotation", action="store_true", help="Require every deal to have all 4 rotations")
     p_ar.add_argument(
         "--seed-start",
         type=int,
         default=None,
-        help="Omit to auto-rotate a fresh unused seed block (610000, 620000, ...); keep 600000 for historical regression",
+        help="Omit to auto-rotate disjoint seed block from 4,000,000 (stride 100,000); keep 600000 for fixed regression",
     )
     p_ar.add_argument("--workers", type=int, default=8)
     p_ar.add_argument("--min-diff", type=float, default=-0.02, help="Min non-regression margin vs champion in 4-way arena")
@@ -651,6 +1109,16 @@ def main() -> None:
         "--allow-arena-only",
         action="store_true",
         help="Allow promotion check without a prior Tier 1 neural_gate entry for the same gen_id",
+    )
+    p_ar.add_argument(
+        "--trust-legacy-arena",
+        action="store_true",
+        help="Allow promotion from an imported arena JSON lacking checkpoint_sha256 provenance",
+    )
+    p_ar.add_argument(
+        "--allow-reused-seeds",
+        action="store_true",
+        help="Allow seed interval overlap with an earlier generation (for historical regression only)",
     )
     p_ar.add_argument("--out", type=Path, default=None)
     p_ar.add_argument("--gen-id", type=str, default=None)

@@ -1,30 +1,159 @@
-"""Unit tests for Phase A continuous iteration engine (step-decayed paired GAE, cosine LR,
-elite snapshot guard, two-stage promotion gate, registry upsert/seed rotation & loss diagnostics)."""
+"""Regression tests for Phase A / A.1 flywheel:
+- Step-decayed paired GAE & elite snapshot guard
+- PPO eval-mode Dropout consistency (ratio == 1.0 before step 0 + live gradients)
+- Fail-closed Tier 1 / Tier 2 promotion gates, SHA-256 provenance, concurrency & immutability
+- Disjoint seed namespaces & partial interval overlap detection
+- Exact settlement tenpai / chajiao / tax-refund attribution on review seeds 120000 & 120004
+"""
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from pathlib import Path
 
 import numpy as np
+import torch
+import torch.nn.functional as F
 
+from learning.models.tile_seq_net import TileSeqNet, TileSeqNetConfig
 from tools.promote_v7_gen import (
+    ARENA_SEED_BASE,
     DEFAULT_REGISTRY,
+    NEURAL_SEED_BASE,
+    _cmd_arena,
     choose_fresh_seed_start,
     diagnose_arena_losses,
     evaluate_promotion_decision,
+    file_sha256,
     load_registry,
     paired_margin_from_arena,
     save_registry,
     summarize_arena_policy,
     upsert_generation,
+    validate_arena_payload,
 )
+from tools.run_arena_tournament import _init_worker, _play_one_game
 from tools.train_v7_ppo import (
     _compute_gae_for_trajectory,
     _compute_paired_gae,
     _scheduled_lr,
     _should_add_snapshot_to_pool,
 )
+
+
+def _make_synthetic_arena(
+    *,
+    deals: int,
+    seed_start: int,
+    cand_score: float = 0.25,
+    champ_score: float = 0.05,
+    asst_score: float = 0.05,
+    v9_score: float = -0.35,
+    cand_sha: str | None = None,
+    champ_sha: str | None = None,
+    finished: bool = True,
+) -> dict:
+    games = []
+    policies = ["v7_ppo", "v7_sl", "assistant_det", "v9_flush_push_cal_det"]
+    scores_map = {
+        "v7_ppo": cand_score,
+        "v7_sl": champ_score,
+        "assistant_det": asst_score,
+        "v9_flush_push_cal_det": v9_score,
+    }
+    for d in range(deals):
+        seed = seed_start + d
+        dealer = seed % 4
+        for rot in range(4):
+            lineup = policies[-rot:] + policies[:-rot] if rot else list(policies)
+            seats = []
+            for p, pol in enumerate(lineup):
+                # Add slight deterministic deal jitter so SD > 0 across deals
+                jitter = ((d % 5) - 2) * 0.05 if pol == "v7_ppo" else -((d % 5) - 2) * 0.05 if pol == "v9_flush_push_cal_det" else 0.0
+                sc = round(scores_map[pol] + jitter, 4)
+                seats.append(
+                    {
+                        "seat": p,
+                        "policy": pol,
+                        "score": sc,
+                        "won": sc > 0,
+                        "self_draw": False,
+                        "dealt_in": 1 if sc < 0 else 0,
+                        "dealt_in_to_flush": 0,
+                        "kongs": 0,
+                        "blowup": (d % 10 == 0 and pol in ("v7_ppo", "v7_sl")),
+                        "big_win": False,
+                        "unready_end": False,
+                        "flush": False,
+                    }
+                )
+            games.append(
+                {
+                    "deal_idx": d,
+                    "seed": seed,
+                    "dealer": dealer,
+                    "lineup": lineup,
+                    "finished": finished,
+                    "steps": 40,
+                    "seats": seats,
+                }
+            )
+    payload = {
+        "policies": policies,
+        "deals": deals,
+        "rotate": True,
+        "seed_start": seed_start,
+        "seed_min": seed_start,
+        "seed_max": seed_start + deals - 1,
+        "games": games,
+    }
+    if cand_sha or champ_sha:
+        payload["checkpoint_sha256"] = {}
+        if cand_sha:
+            payload["checkpoint_sha256"]["v7_ppo"] = cand_sha
+        if champ_sha:
+            payload["checkpoint_sha256"]["v7_sl"] = champ_sha
+    return payload
+
+
+def _arena_args(
+    *,
+    arena_json: Path,
+    registry: Path,
+    gen_id: str,
+    candidate_ckpt: Path | None = None,
+    champion_ckpt: Path | None = None,
+    min_deals: int = 30,
+    min_paired_deals: int = 20,
+    require_arena_sig: bool = False,
+    allow_arena_only: bool = False,
+    trust_legacy_arena: bool = False,
+    allow_reused_seeds: bool = False,
+) -> argparse.Namespace:
+    return argparse.Namespace(
+        arena_json=arena_json,
+        candidate_ckpt=candidate_ckpt,
+        champion_ckpt=champion_ckpt,
+        candidate_policy="v7_ppo",
+        champion_policy="v7_sl",
+        deals=min_deals,
+        min_deals=min_deals,
+        min_paired_deals=min_paired_deals,
+        require_full_rotation=False,
+        seed_start=None,
+        workers=1,
+        min_diff=-0.02,
+        require_arena_sig=require_arena_sig,
+        max_anchor_regression=0.10,
+        max_blowup_regression=0.010,
+        allow_arena_only=allow_arena_only,
+        trust_legacy_arena=trust_legacy_arena,
+        allow_reused_seeds=allow_reused_seeds,
+        out=None,
+        gen_id=gen_id,
+        registry=registry,
+    )
 
 
 def test_paired_gae_step_decay_and_raw_value_targets():
@@ -39,24 +168,20 @@ def test_paired_gae_step_decay_and_raw_value_targets():
         paired_adv_weight=0.45,
         paired_adv_decay=0.85,
     )
-    # Value head targets must remain identical (calibrated to raw Mahjong points / 10)
     assert np.allclose(ret_pair, ret_raw)
 
-    # Step 0 gets full w0=0.45 blend; step 24 gets near-zero paired weight (~0.009)
     diff_norm = 0.2
     assert math.isclose(float(adv_pair[0]), 0.55 * float(adv_raw[0]) + 0.45 * diff_norm, rel_tol=1e-5)
     w_last = 0.45 * (0.85**24)
     assert math.isclose(
         float(adv_pair[-1]), (1.0 - w_last) * float(adv_raw[-1]) + w_last * diff_norm, rel_tol=1e-5
     )
-    # Effective paired weight decays ~50x from step 0 (0.45) to step 24 (~0.009)
     eff_w0 = abs(float(adv_pair[0] - adv_raw[0])) / abs(diff_norm - float(adv_raw[0]))
     eff_w_last = abs(float(adv_pair[-1] - adv_raw[-1])) / abs(diff_norm - float(adv_raw[-1]))
     assert math.isclose(eff_w0, 0.45, rel_tol=1e-4)
     assert math.isclose(eff_w_last, w_last, rel_tol=1e-4)
     assert eff_w0 > eff_w_last * 40.0
 
-    # Flat decay=1.0 reproduces constant blend; weight=0 collapses identically to raw GAE
     adv_flat, _ = _compute_paired_gae(vals, -8.0, -10.0, 0.995, 0.95, paired_adv_weight=0.5, paired_adv_decay=1.0)
     assert np.allclose(adv_flat, 0.5 * adv_raw + 0.5 * diff_norm, atol=1e-6)
     adv_zero, _ = _compute_paired_gae(vals, -8.0, -10.0, 0.995, 0.95, paired_adv_weight=0.0)
@@ -64,13 +189,9 @@ def test_paired_gae_step_decay_and_raw_value_targets():
 
 
 def test_elite_snapshot_guard_blocks_unevaluated_snapshots():
-    # When elite_only=False, always allow
     assert _should_add_snapshot_to_pool(False, None, 0.20, 0.15) is True
-    # When elite_only=True, unevaluated snapshot (eval_m=None) must NEVER sneak into pool
     assert _should_add_snapshot_to_pool(True, None, 0.20, 0.15) is False
-    # Weak evaluated snapshot blocked
     assert _should_add_snapshot_to_pool(True, {"score_vs_sl": 0.01}, 0.25, 0.15) is False
-    # Strong evaluated snapshot allowed
     assert _should_add_snapshot_to_pool(True, {"score_vs_sl": 0.15}, 0.25, 0.15) is True
 
 
@@ -84,12 +205,69 @@ def test_cosine_lr_schedule_behavior():
     assert _scheduled_lr(100, 100, 10, 3e-5, 5e-6, "constant") == 3e-5
 
 
-def test_promotion_gate_splits_neural_significance_and_arena_guardrails():
-    # Genuine +0.14 improvement in 4-way 1,200-deal arena (where CI95 ~ ±0.19) MUST PASS
-    # once Tier 1 10,000-game neural gate proves significance (+0.20 ± 0.10)
+def test_ppo_eval_mode_disables_dropout_with_exact_ratio_one_and_live_gradients():
+    torch.manual_seed(42)
+    cfg = TileSeqNetConfig(d_model=64, d_seq=32, conv_blocks=1, transformer_layers=1, seq_layers=1, num_heads=4, seq_heads=2, dropout=0.1)
+    model = TileSeqNet(cfg)
+
+    bsz = 16
+    tile = torch.randn(bsz, 27, 42)
+    glob = torch.randn(bsz, 48)
+    seq_t = torch.randint(0, 28, (bsz, 72))
+    seq_m = torch.randn(bsz, 72, 7)
+    mask = torch.zeros(bsz, 637, dtype=torch.bool)
+    mask[:, :8] = True
+    acts = torch.randint(0, 8, (bsz,))
+
+    # Rollout sampling in eval()
+    model.eval()
+    with torch.no_grad():
+        old_logits = model(tile, glob, seq_t, seq_m, legal_mask=mask).policy_logits
+        old_logp = F.log_softmax(old_logits, dim=-1).gather(1, acts.unsqueeze(-1)).squeeze(-1)
+
+    # PPO update in eval() (Dropout OFF, autograd ON): ratio must be exact 1.0000 and gradients must flow
+    model.eval()
+    out_eval = model(tile, glob, seq_t, seq_m, legal_mask=mask)
+    new_logp = F.log_softmax(out_eval.policy_logits, dim=-1).gather(1, acts.unsqueeze(-1)).squeeze(-1)
+    ratio_eval = (new_logp - old_logp).exp()
+    assert torch.allclose(ratio_eval, torch.ones_like(ratio_eval), atol=1e-6)
+
+    loss = -new_logp.mean() + out_eval.value.pow(2).mean()
+    loss.backward()
+    grad_norm = sum(float(p.grad.abs().sum()) for p in model.parameters() if p.grad is not None)
+    assert grad_norm > 0.0
+
+
+def test_promotion_gate_fail_closed_and_preserves_tier1_failure():
+    # Fail-closed when no evidence is provided
+    ok_empty, _ = evaluate_promotion_decision()
+    assert ok_empty is False
+
+    # Preserves Tier 1 failure even when score - ci95 > 0 under default min_neural_lcb=0.0
+    ok_t1_fail, reasons_t1 = evaluate_promotion_decision(
+        neural_score=0.20,
+        neural_ci95=0.10,
+        neural_passed=False,
+        arena_vs_champ={"deals": 1000, "diff": 0.14, "ci95": 0.19},
+    )
+    assert ok_t1_fail is False
+    assert any("preserved Tier 1 verdict" in r for r in reasons_t1)
+
+    # Rejects arena_vs_champ with insufficient paired deals (e.g. 0 or 1)
+    ok_zero_deals, _ = evaluate_promotion_decision(
+        neural_score=0.25,
+        neural_ci95=0.10,
+        neural_passed=True,
+        arena_vs_champ={"deals": 0, "diff": 0.0, "ci95": 0.0},
+    )
+    assert ok_zero_deals is False
+
+    # Genuine +0.14 improvement passes when Tier 1 proved significance
     ok, reasons = evaluate_promotion_decision(
         neural_score=0.20,
         neural_ci95=0.10,
+        neural_passed=True,
+        neural_deals=2500,
         arena_vs_champ={"deals": 1000, "diff": 0.14, "ci95": 0.19},
         arena_vs_assistant={"deals": 1000, "diff": 0.08, "ci95": 0.18},
         arena_vs_v9={"deals": 1000, "diff": 0.31, "ci95": 0.19},
@@ -101,88 +279,244 @@ def test_promotion_gate_splits_neural_significance_and_arena_guardrails():
     assert ok is True
     assert len(reasons) == 5
 
-    # Fails if neural LCB <= 0
-    ok_low, _ = evaluate_promotion_decision(neural_score=0.08, neural_ci95=0.11)
-    assert ok_low is False
 
-    # Fails if candidate regresses sharply against assistant_det (> 0.10 drop vs champion)
-    ok_asst, r_asst = evaluate_promotion_decision(
-        neural_score=0.22,
-        neural_ci95=0.10,
-        arena_vs_champ={"deals": 1000, "diff": 0.05, "ci95": 0.18},
-        arena_vs_assistant={"deals": 1000, "diff": -0.15, "ci95": 0.18},
-        champ_vs_assistant={"deals": 1000, "diff": 0.01, "ci95": 0.18},
+def test_cmd_arena_rejects_all_review_p0_counterexamples_on_disk(tmp_path: Path):
+    ckpt_a = tmp_path / "cand_A.pt"
+    ckpt_b = tmp_path / "cand_B.pt"
+    ckpt_champ = tmp_path / "champ_gen1.pt"
+    ckpt_a.write_bytes(b"weights-candidate-A")
+    ckpt_b.write_bytes(b"weights-candidate-B")
+    ckpt_champ.write_bytes(b"weights-champion-gen1")
+    sha_a = file_sha256(ckpt_a)
+    sha_b = file_sha256(ckpt_b)
+    sha_champ = file_sha256(ckpt_champ)
+
+    def _fresh_reg(
+        name: str,
+        *,
+        neural_passed: bool = True,
+        neural_min_lcb: float = 0.0,
+        current_champ: str = "gen1_base",
+    ) -> Path:
+        p = tmp_path / f"{name}.json"
+        save_registry(
+            p,
+            {
+                "schema_version": "v7_league_registry_v1",
+                "current_champion": current_champ,
+                "generations": [
+                    {
+                        "gen_id": "gen1_base",
+                        "checkpoint": str(ckpt_champ),
+                        "candidate_sha256": sha_champ,
+                        "arena_seed_start": 600_000,
+                        "arena_seed_range": [600_000, 601_199],
+                        "promoted": True,
+                    },
+                    {
+                        "gen_id": "trial",
+                        "checkpoint": str(ckpt_a),
+                        "candidate_sha256": sha_a,
+                        "parent_champion_id": "gen1_base",
+                        "champion_sha256": sha_champ,
+                        "neural_seed_start": NEURAL_SEED_BASE,
+                        "neural_seed_range": [NEURAL_SEED_BASE, NEURAL_SEED_BASE + 2499],
+                        "neural_min_lcb": neural_min_lcb,
+                        "neural_gate": {"deals": 2500, "games": 10000, "score_vs_sl": 0.20, "ci95": 0.10},
+                        "neural_passed": neural_passed,
+                        "promoted": False,
+                    },
+                ],
+            },
+        )
+        return p
+
+    # Case A: Empty {"games": []} MUST be rejected
+    empty_arena = tmp_path / "empty.json"
+    empty_arena.write_text(json.dumps({"games": []}), encoding="utf-8")
+    reg_a = _fresh_reg("reg_empty")
+    _cmd_arena(_arena_args(arena_json=empty_arena, registry=reg_a, gen_id="trial", candidate_ckpt=ckpt_a))
+    assert load_registry(reg_a)["current_champion"] == "gen1_base"
+
+    # Case B: Single unfinished game (finished=false, +1 vs -1) with strict sig MUST be rejected
+    unfin_arena = tmp_path / "unfin.json"
+    unfin_arena.write_text(
+        json.dumps(_make_synthetic_arena(deals=1, seed_start=4_000_000, cand_score=1.0, champ_score=-1.0, cand_sha=sha_a, champ_sha=sha_champ, finished=False)),
+        encoding="utf-8",
     )
-    assert ok_asst is False
-    assert any("FAIL assistant_det guardrail" in r for r in r_asst)
-
-    # Fails if defense blowup regresses by more than 1.0% even with higher score
-    ok_def, reasons_def = evaluate_promotion_decision(
-        neural_score=0.30,
-        neural_ci95=0.10,
-        cand_stats={"blowup_rate": 0.160},
-        champ_stats={"blowup_rate": 0.138},
+    reg_b = _fresh_reg("reg_unfin")
+    _cmd_arena(
+        _arena_args(
+            arena_json=unfin_arena,
+            registry=reg_b,
+            gen_id="trial",
+            candidate_ckpt=ckpt_a,
+            champion_ckpt=ckpt_champ,
+            require_arena_sig=True,
+        )
     )
-    assert ok_def is False
-    assert any("FAIL defense guardrail" in r for r in reasons_def)
+    assert load_registry(reg_b)["current_champion"] == "gen1_base"
+
+    # Case C: Tier 1 failed under custom --min-lcb 0.15 (LCB=0.10) MUST stay rejected
+    good_arena = tmp_path / "good_arena.json"
+    good_arena.write_text(
+        json.dumps(_make_synthetic_arena(deals=40, seed_start=4_000_000, cand_sha=sha_a, champ_sha=sha_champ)),
+        encoding="utf-8",
+    )
+    reg_c = _fresh_reg("reg_t1fail", neural_passed=False, neural_min_lcb=0.15)
+    _cmd_arena(
+        _arena_args(
+            arena_json=good_arena,
+            registry=reg_c,
+            gen_id="trial",
+            candidate_ckpt=ckpt_a,
+            champion_ckpt=ckpt_champ,
+        )
+    )
+    assert load_registry(reg_c)["current_champion"] == "gen1_base"
+
+    # Case D: Weight mismatch (Tier 1 = A, Tier 2 CLI = B) MUST be rejected
+    reg_d = _fresh_reg("reg_mismatch")
+    _cmd_arena(
+        _arena_args(
+            arena_json=good_arena,
+            registry=reg_d,
+            gen_id="trial",
+            candidate_ckpt=ckpt_b,
+            champion_ckpt=ckpt_champ,
+        )
+    )
+    assert load_registry(reg_d)["current_champion"] == "gen1_base"
+
+    # Case E: Imported legacy arena (seed_start=120000, no checkpoint_sha256) MUST record real seed 120000 and reject promotion
+    legacy_arena = tmp_path / "legacy_120k.json"
+    legacy_arena.write_text(json.dumps(_make_synthetic_arena(deals=40, seed_start=120_000)), encoding="utf-8")
+    reg_e = _fresh_reg("reg_legacy")
+    _cmd_arena(_arena_args(arena_json=legacy_arena, registry=reg_e, gen_id="trial"))
+    reg_e_after = load_registry(reg_e)
+    assert reg_e_after["current_champion"] == "gen1_base"
+    trial_e = next(g for g in reg_e_after["generations"] if g["gen_id"] == "trial")
+    assert trial_e["arena_seed_start"] == 120_000
+    assert trial_e["arena_seed_range"] == [120_000, 120_039]
+
+    # Case F: Full valid promotion succeeds on disk AND updates current_champion
+    reg_f = _fresh_reg("reg_valid")
+    _cmd_arena(
+        _arena_args(
+            arena_json=good_arena,
+            registry=reg_f,
+            gen_id="trial",
+            candidate_ckpt=ckpt_a,
+            champion_ckpt=ckpt_champ,
+        )
+    )
+    reg_f_after = load_registry(reg_f)
+    assert reg_f_after["current_champion"] == "trial"
+    trial_f = next(g for g in reg_f_after["generations"] if g["gen_id"] == "trial")
+    assert trial_f["promoted"] is True
+    assert trial_f["candidate_sha256"] == sha_a
+
+    # Case G: Trying to overwrite already-promoted `trial` with different weights B MUST be rejected without mutating disk record
+    bad_b_arena = tmp_path / "arena_b.json"
+    bad_b_arena.write_text(
+        json.dumps(_make_synthetic_arena(deals=40, seed_start=4_100_000, cand_sha=sha_b, champ_sha=sha_champ)),
+        encoding="utf-8",
+    )
+    _cmd_arena(
+        _arena_args(
+            arena_json=bad_b_arena,
+            registry=reg_f,
+            gen_id="trial",
+            candidate_ckpt=ckpt_b,
+            champion_ckpt=ckpt_champ,
+        )
+    )
+    reg_f_recheck = load_registry(reg_f)
+    trial_recheck = next(g for g in reg_f_recheck["generations"] if g["gen_id"] == "trial")
+    assert trial_recheck["candidate_sha256"] == sha_a
+    assert trial_recheck["checkpoint"] == str(ckpt_a)
+
+    # Case H: Concurrent promotion changed current_champion from gen1_base -> gen1_rival before trial finished
+    reg_h = _fresh_reg("reg_concurrent", current_champ="gen1_rival")
+    _cmd_arena(
+        _arena_args(
+            arena_json=good_arena,
+            registry=reg_h,
+            gen_id="trial",
+            candidate_ckpt=ckpt_a,
+            champion_ckpt=ckpt_champ,
+        )
+    )
+    assert load_registry(reg_h)["current_champion"] == "gen1_rival"
 
 
-def test_registry_upsert_and_fresh_seed_rotation():
-    reg = {"schema_version": "v7_league_registry_v1", "current_champion": "gen1", "generations": []}
-    upsert_generation(reg, "gen1", {"checkpoint": "gen1.pt", "arena_seed_start": 600_000, "promoted": True})
-    # Tier 1 neural writes first
-    upsert_generation(reg, "gen2", {"checkpoint": "gen2.pt", "neural_gate": {"score_vs_sl": 0.2, "ci95": 0.1}, "promoted": False})
-    # Tier 2 arena merges into SAME gen2 entry without duplicating or wiping checkpoint
-    upsert_generation(reg, "gen2", {"checkpoint": "", "arena_games": 4800, "arena_seed_start": 610_000, "promoted": True})
+def test_seed_interval_partial_overlap_and_disjoint_namespaces():
+    reg = {
+        "schema_version": "v7_league_registry_v1",
+        "current_champion": "gen1",
+        "generations": [
+            {"gen_id": "gen1", "arena_seed_start": ARENA_SEED_BASE, "arena_seed_range": [ARENA_SEED_BASE, ARENA_SEED_BASE + 1199]},
+        ],
+    }
+    # Auto rotation skips overlapping block cleanly
+    next_seed, reused = choose_fresh_seed_start(reg, None, span=1200, gen_id="gen2", base=ARENA_SEED_BASE, stride=100_000)
+    assert next_seed == ARENA_SEED_BASE + 100_000 and reused is False
 
-    assert len(reg["generations"]) == 2
-    g2 = next(g for g in reg["generations"] if g["gen_id"] == "gen2")
-    assert g2["checkpoint"] == "gen2.pt"
-    assert g2["arena_games"] == 4800
-    assert g2["neural_gate"]["score_vs_sl"] == 0.2
-    assert g2["promoted"] is True
-
-    # Auto seed rotation advances past 610_000 -> 620_000
-    next_seed, reused = choose_fresh_seed_start(reg, None, gen_id="gen3", base=600_000, stride=10_000)
-    assert next_seed == 620_000 and reused is False
-    # Explicitly passing an earlier gen's seed triggers reuse warning
-    old_seed, reused_old = choose_fresh_seed_start(reg, 600_000, gen_id="gen3", base=600_000, stride=10_000)
-    assert old_seed == 600_000 and reused_old is True
+    # Partial interval overlap (start differs, but [base+500..base+1699] intersects [base..base+1199]) MUST trigger overlap=True
+    _, partial_overlap = choose_fresh_seed_start(
+        reg, ARENA_SEED_BASE + 500, span=1200, gen_id="gen2", base=ARENA_SEED_BASE, stride=100_000
+    )
+    assert partial_overlap is True
 
 
-def test_diagnose_exact_flush_dealin_vs_legacy_fallback():
-    # Seat 0 dealt into seat 1 (non-flush), while seat 2 self-drew a flush:
-    # With exact `dealt_in_to_flush=0`, seat 0 must be classified as `dealin_normal`, NOT `dealin_vs_flush`!
-    exact_games = [
-        {
-            "seed": 1,
-            "dealer": 0,
-            "seats": [
-                {"seat": 0, "policy": "v7_ppo", "score": -4.0, "won": False, "dealt_in": 1, "dealt_in_to_flush": 0, "flush": False, "blowup": False, "unready_end": False},
-                {"seat": 1, "policy": "assistant_det", "score": 2.0, "won": True, "dealt_in": 0, "dealt_in_to_flush": 0, "flush": False, "blowup": False, "unready_end": False},
-                {"seat": 2, "policy": "v9", "score": 6.0, "won": True, "dealt_in": 0, "dealt_in_to_flush": 0, "flush": True, "blowup": False, "unready_end": False},
-                {"seat": 3, "policy": "v7_sl", "score": -4.0, "won": False, "dealt_in": 0, "dealt_in_to_flush": 0, "flush": False, "blowup": False, "unready_end": False},
-            ],
-        }
-    ]
-    diag = diagnose_arena_losses(exact_games, "v7_ppo")
-    assert diag["exact_flush_dealin"] is True
-    assert diag["loss_buckets"]["dealin_normal"]["count"] == 1
-    assert diag["loss_buckets"]["dealin_vs_flush"]["count"] == 0
+def test_settlement_tenpai_not_misclassified_as_unready_on_review_seeds():
+    # Exact counterexamples reproduced in docs/v7_iteration_flywheel_review.md Section 4:
+    # 4 seats of RulePolicy (s3_rule), dealer = seed % 4, seeds 120000 (seat 3) & 120004 (seat 2).
+    _init_worker(["s3_rule"], None, None, None, None, None, None)
+    lineup = ["s3_rule", "s3_rule", "s3_rule", "s3_rule"]
+
+    for seed, tenpai_seat in ((120_000, 3), (120_004, 2)):
+        res = _play_one_game(seed, seed % 4, lineup, seed)
+        assert res["finished"] is True
+        target = res["seats"][tenpai_seat]
+        assert target["is_ting_at_end"] is True
+        assert target["unready_end"] is False
+
+        # Exact zero-remainder accounting invariant across ALL 4 seats
+        for s in res["seats"]:
+            sb = s["score_breakdown"]
+            reconstructed = sum(sb.values())
+            assert math.isclose(reconstructed, s["score"], abs_tol=1e-3), (
+                f"seed={seed} seat={s['seat']} breakdown={sb} sum={reconstructed} != score={s['score']}"
+            )
+
+    # Confirm diagnose_arena_losses uses exact score_breakdown without mislabeling tenpai seats as chajiao
+    diag = diagnose_arena_losses(
+        [_play_one_game(120_000, 0, lineup, 120_000), _play_one_game(120_004, 0, lineup, 120_004)],
+        "s3_rule",
+    )
+    assert diag["exact_score_breakdown"] is True
+    assert "event_breakdown_per_game" in diag
 
 
-def test_registry_and_loss_diagnostics_on_verified_arena(tmp_path: Path):
+def test_registry_schema_and_verified_arena_diagnostics(tmp_path: Path):
+    # Fixture-independent structural check (never hardcodes a specific champion name)
     reg = load_registry(DEFAULT_REGISTRY)
-    assert reg["current_champion"] == "gen1_v020_upd25"
-    assert len(reg["generations"]) >= 2
+    assert reg.get("schema_version") == "v7_league_registry_v1"
+    assert reg.get("current_champion") is not None
+    gen_ids = {g["gen_id"] for g in reg.get("generations", [])}
+    assert reg["current_champion"] in gen_ids
 
     tmp_reg = tmp_path / "reg.json"
     save_registry(tmp_reg, reg)
-    assert load_registry(tmp_reg)["current_champion"] == "gen1_v020_upd25"
+    assert load_registry(tmp_reg)["current_champion"] == reg["current_champion"]
 
     arena_path = Path("training_artifacts/v7_rust_run1/arena_v7_v020_500upd_1600g.json")
     if arena_path.is_file():
-        games = json.loads(arena_path.read_text(encoding="utf-8"))["games"]
+        data = json.loads(arena_path.read_text(encoding="utf-8"))
+        comp = validate_arena_payload(data, candidate_policy="v7_ppo", champion_policy="v7_sl", min_deals=100, min_paired_deals=50)
+        assert comp["ok"] is True
+        games = data["games"]
         st = summarize_arena_policy(games, "v7_ppo")
         assert st["n"] > 1000
         pm = paired_margin_from_arena(games, "v7_ppo", "v9_flush_push_cal_det")

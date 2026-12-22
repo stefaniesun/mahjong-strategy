@@ -852,8 +852,23 @@ def main() -> None:
     parser.add_argument("--pool-size", type=int, default=16, help="Max dynamic historical snapshots kept in pool")
     parser.add_argument("--eval-every", type=int, default=25)
     parser.add_argument("--eval-deals", type=int, default=250, help="Paired deals (x4 rotations = 1000 games)")
-    parser.add_argument("--eval-seed-start", type=int, default=900_000)
-    parser.add_argument("--seed", type=int, default=100_000)
+    parser.add_argument(
+        "--eval-seed-start",
+        type=int,
+        default=2_000_000,
+        help="Isolated internal eval seed block (default 2,000,000; disjoint from training >=10M & promotion 3M/4M)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=10_000_000,
+        help="Training rollout seed start (default 10,000,000; disjoint from eval 2M and promotion 3M/4M)",
+    )
+    parser.add_argument(
+        "--ppo-enable-dropout",
+        action="store_true",
+        help="Keep Dropout active during PPO optimization (OFF by default so rollout eval() and update logprobs match exactly)",
+    )
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--resume", action="store_true")
@@ -959,11 +974,23 @@ def main() -> None:
             flush=True,
         )
 
+    # Verify training seed range will not collide with internal eval seed range
+    rots_per_deal = (2 if args.learner_seats == 2 else 4) if args.paired_rollout else 1
+    planned_train_seeds = args.updates * max(1, args.games_per_update // rots_per_deal)
+    train_lo, train_hi = args.seed, args.seed + max(1, planned_train_seeds) - 1
+    eval_lo, eval_hi = args.eval_seed_start, args.eval_seed_start + max(1, args.eval_deals) - 1
+    if train_lo <= eval_hi and eval_lo <= train_hi:
+        raise ValueError(
+            f"Training seed interval [{train_lo}, {train_hi}] overlaps internal eval interval "
+            f"[{eval_lo}, {eval_hi}]. Pass disjoint --seed and --eval-seed-start."
+        )
+
     print(
         f"TileSeqNet PPO | device={device} amp={use_amp}({amp_dtype}) | envs={args.num_envs} | "
         f"games/upd={args.games_per_update} | updates={start_update}..{args.updates} | "
         f"lr={args.lr:.1e}->{min_lr:.1e}({args.lr_schedule}) "
         f"paired={args.paired_rollout}(w0={args.paired_adv_weight},decay={args.paired_adv_decay}) | "
+        f"ppo_dropout={args.ppo_enable_dropout} seeds=[{train_lo}..{train_hi}] eval=[{eval_lo}..{eval_hi}] | "
         f"ent={args.ent_coef} ref_kl={args.ref_kl_coef} seats={args.learner_seats} | "
         f"anchor={anchor_path.name} fixed_league={len(fixed_league_paths)}",
         flush=True,
@@ -1032,9 +1059,14 @@ def main() -> None:
         n_samples = len(batch["actions"])
         is_warmup = upd <= args.critic_warmup
 
-        # PPO update
+        # PPO update: keep learner in eval() mode by default so Dropout is disabled consistently
+        # with rollout sampling (TileSeqNet uses LayerNorm/GroupNorm only, no BatchNorm),
+        # guaranteeing exact ratio=1.0 before the first gradient step while keeping full autograd.
         t_opt0 = time.time()
-        learner.train()
+        if args.ppo_enable_dropout:
+            learner.train()
+        else:
+            learner.eval()
         if is_warmup:
             for name, p in learner.named_parameters():
                 p.requires_grad_("value_head" in name)
