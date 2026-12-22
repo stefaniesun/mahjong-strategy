@@ -20,7 +20,7 @@ from engine.meld import Meld, MeldKind
 from engine.tiles import SUITS, Suit
 
 import assistant.counting as counting
-from assistant.counting import TileCounts, wait_mass, wall_backed_count
+from assistant.counting import TileCounts, p_draw_any, wait_mass, wall_backed_count
 from assistant.opponent_read import OpponentRead
 from assistant.own_hand import fast_shanten_hand, fast_useful_indices, my_remaining_draws
 from assistant.state import AssistantState
@@ -106,6 +106,31 @@ def _kong_refund_exposure(state: AssistantState) -> float:
         if m.kind == "kong" and not m.added and m.income is not None:
             total += float(m.income)
     return total
+
+
+def _endgame_chajiao_state(
+    state: AssistantState,
+    config: DiscardV2Config,
+    reads: dict[int, OpponentRead],
+    base_score: int,
+) -> tuple[float, float]:
+    """残局(牌墙 <= 18 张)的查叫保底价值与死听罚分衰减系数。
+
+    - 查叫价值: 听牌(含死听)在流局时免赔查叫并保住杠钱退税, 作为听牌端红利用。
+    - 死听罚分衰减: 死听仍算有叫, 但中盘听死口没有胡牌率, 要扣 `w_dead_wait_pen`;
+      残局剩余摸牌机会越少, "改回活听"的机会成本越低, 罚分按剩余摸牌次数线性衰减到 0。
+    返回 `(endgame_chajiao_value, dead_wait_pen_scale)`。
+    """
+    if not (0 < state.wall_count <= 18):
+        return 0.0, 1.0
+    exp_chajiao = sum(r.tenpai_prob * _opp_expected_deal_in_payout(r, base_score) for r in reads.values())
+    refund = _kong_refund_exposure(state) / base_score
+    value = config.w_endgame_chajiao * (exp_chajiao + refund)
+    if value <= 0.0:
+        # 场上没有查叫/退税风险时死听没有保叫收益, 维持中盘罚分
+        return 0.0, 1.0
+    draws = my_remaining_draws(state)
+    return value, min(1.0, max(0.0, draws / 4.0))
 
 
 def _centrality_penalty(tile_idx: int) -> int:
@@ -738,14 +763,17 @@ def score_discard_candidates_v2(
     active_n = max(1, len(state.active_opponents()))
 
     # 动态攻防系数: 按自身进度、大番价值与残局阶段平滑缩放防守权重
-    if best_sh == 0 and best_live_at_min_sh > 0:
+    if best_sh == 0:
+        # 有 0 向听选项(含只有死听可选)时统一按听牌档防守: 死听仍算有叫,
+        # 不能因为"无活听口"掉进 2+ 向听残局 2.5x 的惩罚档, 否则会硬拆死听变无叫赔查叫。
         def_mult = 0.72 if state.wall_count > 16 else 0.90
-        if best_tenpai_fan >= 2:
-            # 听大番(2番+): 进攻回报远大于一般点炮, 适度压低保守度
-            def_mult *= 0.80
-        elif best_tenpai_fan == 0 and best_live_at_min_sh <= 3:
-            # 仅听 0 番窄口(<=3张): 不要为了1分平胡硬冲对手大牌炮口
-            def_mult *= 1.22
+        if best_live_at_min_sh > 0:
+            if best_tenpai_fan >= 2:
+                # 听大番(2番+): 进攻回报远大于一般点炮, 适度压低保守度
+                def_mult *= 0.80
+            elif best_tenpai_fan == 0 and best_live_at_min_sh <= 3:
+                # 仅听 0 番窄口(<=3张): 不要为了1分平胡硬冲对手大牌炮口
+                def_mult *= 1.22
     elif best_sh == 1:
         def_mult = 1.00 if state.wall_count > 18 else 1.25
     else:
@@ -757,12 +785,8 @@ def score_discard_candidates_v2(
         else:
             def_mult = 1.20
 
-    # 残局查叫保底价值
-    endgame_chajiao_value = 0.0
-    if 0 < state.wall_count <= 18:
-        exp_chajiao = sum(r.tenpai_prob * _opp_expected_deal_in_payout(r, base_score) for r in reads.values())
-        refund = _kong_refund_exposure(state) / base_score
-        endgame_chajiao_value = config.w_endgame_chajiao * (exp_chajiao + refund)
+    # 残局查叫保底价值 + 死听罚分衰减(死听仍算有叫, 没摸牌机会时保叫价值主导)
+    endgame_chajiao_value, dead_wait_pen_scale = _endgame_chajiao_state(state, config, reads, base_score)
 
     # 预统计各门总张数(含副露)以判断清一色苗头
     suit_totals = [sum(hand.counts[s * 9 : (s + 1) * 9]) for s in range(3)]
@@ -835,6 +859,7 @@ def score_discard_candidates_v2(
         # 情况 B: 已清缺门 -> 攻防一体综合 EV
         sh = c["shanten_after"]
         live = c["live"]
+        unready_chajiao_pen = 0.0
 
         # 1) 进攻分
         if sh == 0:
@@ -863,13 +888,23 @@ def score_discard_candidates_v2(
                     raw_win_ev += mass * q_mult * (ron_w * ron_s + tsumo_w * tsumo_s)
                 offense = config.w_tenpai_ev * math.log1p(raw_win_ev) + endgame_chajiao_value
             else:
-                # 死听: 中盘大扣分, 但残局仍保留保叫价值(不赔查叫不退税)
-                offense = -config.w_dead_wait_pen + endgame_chajiao_value
+                # 死听: 中盘大扣分, 残局仍保留保叫价值(不赔查叫不退税);
+                # 罚分随剩余摸牌机会衰减, 已无摸牌机会时只剩保叫正价值
+                offense = -config.w_dead_wait_pen * dead_wait_pen_scale + endgame_chajiao_value
         else:
             eff_live = _weighted_useful_live(
                 c.get("useful"), live, suit_void_counts, config.w_void_suit_live
             )
             offense = -config.w_shanten * sh + config.w_live_log * math.log1p(eff_live)
+            # 残局未听牌 = 流局没叫, 要倒赔对手查叫(与听牌端的 +endgame_chajiao_value 对称)。
+            # 按"到流局前仍听不了牌"的概率折算: 1 向听摸到任一有效进张即算有叫, 2+ 向听残局视为听不了。
+            if endgame_chajiao_value > 0.0:
+                if sh <= 1:
+                    p_tenpai_by_end = min(1.0, max(0.0, float(c.get("p_before_end") or 0.0)))
+                else:
+                    p_tenpai_by_end = 0.0
+                unready_chajiao_pen = endgame_chajiao_value * (1.0 - p_tenpai_by_end)
+                offense -= unready_chajiao_pen
 
         # 2) 大番潜力与牌形微调(含 1 向听听牌好型率、碰牌提速进张与 0 向听换听改良/摸杠潜力)
         base_counts[idx] -= 1
@@ -973,6 +1008,8 @@ def score_discard_candidates_v2(
                     reasons.append(f"牌全在墙外·靠残局保叫({endgame_chajiao_value:.2f})占优")
         else:
             reasons.append(f"{sh}向听·{live}进张")
+            if unready_chajiao_pen >= 0.10:
+                reasons.append(f"未听赔查叫(扣{unready_chajiao_pen:.2f})")
         if good_wait_term >= 0.42:
             reasons.append("好型听口")
         if fan_pot >= 0.3:
@@ -1032,11 +1069,7 @@ def evaluate_hand_ev_state(
     useful = [{"index": u, "remaining": eff_unseen[u]} for u in useful_idxs]
     live = sum(u["remaining"] for u in useful)
 
-    endgame_chajiao_value = 0.0
-    if 0 < state.wall_count <= 18:
-        exp_chajiao = sum(r.tenpai_prob * _opp_expected_deal_in_payout(r, base_score) for r in reads.values())
-        refund = _kong_refund_exposure(state) / base_score
-        endgame_chajiao_value = config.w_endgame_chajiao * (exp_chajiao + refund)
+    endgame_chajiao_value, dead_wait_pen_scale = _endgame_chajiao_state(state, config, reads, base_score)
 
     max_fan: int | None = None
     if sh == 0:
@@ -1070,12 +1103,19 @@ def evaluate_hand_ev_state(
                 list(hand.counts), hand.melds, void_idx, live, w_set, eff_unseen, state.wall_count, config
             )
         else:
-            offense = -config.w_dead_wait_pen + endgame_chajiao_value
+            offense = -config.w_dead_wait_pen * dead_wait_pen_scale + endgame_chajiao_value
         return offense, sh, live, max_fan
 
     suit_void_counts = _suit_void_counts(state)
     eff_live = _weighted_useful_live(useful, live, suit_void_counts, config.w_void_suit_live)
     offense = -config.w_shanten * sh + config.w_live_log * math.log1p(eff_live)
+    if endgame_chajiao_value > 0.0:
+        # 与 discard 评分同口径: 残局未听牌要倒赔查叫, 按流局前仍听不了牌的概率折算
+        if sh <= 1 and live > 0:
+            p_tenpai_by_end = p_draw_any(float(sum(eff_unseen)), float(live), my_remaining_draws(state))
+        else:
+            p_tenpai_by_end = 0.0
+        offense -= endgame_chajiao_value * (1.0 - p_tenpai_by_end)
     base_counts = list(hand.counts)
 
     # 大番潜力(清一色 / 七对 / 对对胡 / 根)

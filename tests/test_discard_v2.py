@@ -9,7 +9,7 @@ import pytest
 from assistant.analyzer import analyze
 from assistant.discard_v2 import discard_v2_sampling_probs, sample_discard_v2_index
 from engine.tiles import full_wall, tile_to_str
-from assistant_fixtures import make_state, pong
+from assistant_fixtures import kong, make_state, pong
 
 
 def test_discard_v2_always_clears_void_tiles_first():
@@ -270,3 +270,63 @@ def test_flush_situation_discounts_contested_and_depleted_suit():
         config=replace(DEFAULT_DISCARD_V2_CONFIG, w_flush_situation=0.0),
     )
     assert off == 1.0 and off_note == ""
+
+
+def _wall_exhausted_state(wall_cut: int = 2):
+    """2026-12-22 第 4 局现场(wall=2, 自己 0 次摸牌)的张数守恒构造。
+
+    own: 碰 8万 + 2万 3万×2 9万×3 2筒 3筒 5筒 6筒 7筒(缺条); 对家明杠 9条, 上家碰 2筒。
+    wall_cut 用来把牌墙人为压到 <18(残局)或拉回 >=19(中盘)做对照。
+    """
+    own = "2W 3W 3W 9W 9W 9W 2B 3B 5B 6B 7B".split()
+    rivers = {
+        0: "6T 2T 1T 7T 4T 8T 5T 9B 8B 6W 5B 1T 8T".split(),
+        1: "4B 5B 3B 1B 4B 3B 6B 4B 8B 1B 7B 1T".split(),
+        2: "7B 9B 4B 2T 9B 6B 2T 1B 9B 3T 3T 5T 8B".split(),
+        3: "4T 7T 4T 6T 6T 1T 2T 3T 1B 5T 8B 4T 1W 7T".split(),
+    }
+    # 满底(wall=2)时对手暗手合计 13+10+10=33 张; 每压低 3 张暗手就把牌墙补厚 1 张
+    delta = wall_cut - 2
+    hidden = {1: 13 - delta // 3, 2: 10 - delta // 3, 3: 10 - delta // 3}
+    st = make_state(
+        own,
+        voids={0: "T", 1: "B", 2: "B", 3: "T"},
+        melds={0: [pong("8W")], 2: [kong("9T")], 3: [pong("2B")]},
+        rivers=rivers,
+        hidden=hidden,
+    )
+    return st
+
+
+def test_discard_v2_keeps_dead_wait_for_chajiao_when_no_draws_left():
+    """残局牌墙剩 2 张且轮不到自己摸: 死听(仍算有叫)必须优先于安全但未听的 1 向听。
+
+    旧评分: 打 2筒(未听, 100%安全) -0.1688 > 打 2万(死听保叫) -1.9492 ——
+    死听被中盘罚分 w_dead_wait_pen=1.65 压死、且只有死听时防守乘数掉进 2+向听残局的 2.50 档;
+    而 sh>=1 未听候选没有扣"流局没叫要赔查叫"的期望损失。
+    修复后: 未听按流局前仍听不了牌的概率扣查叫赔付, 死听罚分随剩余摸牌机会衰减到 0,
+    且 best_sh==0 统一按听牌档防守 -> 打 2万排第一。
+    """
+    st = _wall_exhausted_state(wall_cut=2)
+    assert st.wall_count == 2
+    rep = analyze(st)
+    assert not rep.errors
+    assert rep.own_info["my_draws_left"] == 0
+    assert rep.own_info["discard_v2_pick"] == "2万"
+    ev = {c["tile"]: c for c in rep.own_info["discard_v2_options"]}
+    assert ev["2万"]["shanten_after"] == 0 and ev["2万"]["live"] == 0
+    assert ev["2筒"]["shanten_after"] == 1
+    assert ev["2万"]["ev_score"] > ev["2筒"]["ev_score"]
+    assert "未听赔查叫" in ev["2筒"]["ev_reason"]
+
+
+def test_discard_v2_midgame_still_penalizes_dead_wait():
+    """同一手牌在中盘(牌墙 20 张、还有 5 次摸牌)不能因为残局修复就反过来乱听死口。"""
+    st = _wall_exhausted_state(wall_cut=20)
+    assert st.wall_count == 20
+    rep = analyze(st)
+    assert not rep.errors
+    assert rep.own_info["discard_v2_pick"] == "2筒"
+    ev = {c["tile"]: c for c in rep.own_info["discard_v2_options"]}
+    assert ev["2筒"]["ev_score"] > ev["2万"]["ev_score"]
+    assert "未听赔查叫" not in ev["2筒"]["ev_reason"]
