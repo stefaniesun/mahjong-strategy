@@ -11,7 +11,7 @@ from policies.rule_policy import RulePolicy
 
 ROOT = Path(__file__).resolve().parents[1]
 S4_POLICY = ROOT / "training_artifacts" / "S4" / "v5_20260718_encoder_v4" / "checkpoints" / "policy_s4.pt"
-DEFAULT_V7_PPO = ROOT / "training_artifacts" / "v7_rust_run1" / "best_v7_ppo_500upd.pt"
+DEFAULT_V7_PPO = ROOT / "training_artifacts" / "v7_rust_run1" / "best_v7_ppo_v020_500upd.pt"
 
 # 仅保留万局实测头部强策略(完全剔除 s3_rule / s3_plus / s4_v5 / v2 等弱策略)
 TOP_MIX_ROSTER: tuple[tuple[str, bool, str], ...] = (
