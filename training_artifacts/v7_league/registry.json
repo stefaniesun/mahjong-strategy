@@ -1,0 +1,63 @@
+{
+  "schema_version": "v7_league_registry_v1",
+  "current_champion": "gen1_v020_upd25",
+  "generations": [
+    {
+      "gen_id": "gen0_sl_mix30k",
+      "timestamp": "2026-12-21 12:58:00",
+      "checkpoint": "drive://mahjong_s4_v2/v7_rust_run1/sl_run1/best_v7_sl.pt",
+      "lineage": "SL 30k games (1/3 assistant_det + 1/3 v7_winchoice_det + 1/3 v9_flush_push_cal_det), val_acc=0.9454",
+      "candidate_stats": {
+        "net_score": -0.117,
+        "ci95": 0.198,
+        "hu_rate": 0.71,
+        "self_draw_rate": 0.31,
+        "dealin_per_game": 0.407,
+        "big_win_rate": 0.143,
+        "flush_rate": 0.084,
+        "blowup_rate": 0.152
+      },
+      "promoted": true,
+      "notes": "Initial v7 TileSeqNet warm-start baseline."
+    },
+    {
+      "gen_id": "gen1_v020_upd25",
+      "timestamp": "2026-12-22 14:15:05",
+      "checkpoint": "training_artifacts/v7_rust_run1/best_v7_ppo_v020_500upd.pt",
+      "parent_champion": "gen0_sl_mix30k",
+      "lineage": "Zero-bug Rust v0.2.0 PPO (unpaired, lr=1e-4 const, peak at upd 25)",
+      "arena_games": 4800,
+      "arena_seed_start": 600000,
+      "candidate_stats": {
+        "net_score": 0.1214,
+        "ci95": 0.1129,
+        "hu_rate": 0.729,
+        "self_draw_rate": 0.309,
+        "dealin_per_game": 0.43,
+        "big_win_rate": 0.159,
+        "flush_rate": 0.099,
+        "blowup_rate": 0.138
+      },
+      "paired_vs_assistant_det": {
+        "deals": 1000,
+        "diff": -0.0065,
+        "ci95": 0.1882,
+        "significant": false
+      },
+      "paired_vs_v7_winchoice_det": {
+        "deals": 1000,
+        "diff": 0.2506,
+        "ci95": 0.1926,
+        "significant": true
+      },
+      "paired_vs_v9": {
+        "deals": 1000,
+        "diff": 0.2728,
+        "ci95": 0.1997,
+        "significant": true
+      },
+      "promoted": true,
+      "notes": "Verified on 1,200 independent deals (4,800 games, seed 600000). Tied with assistant_det, significantly ahead of v7_winchoice_det (+0.251) and v9 (+0.273)."
+    }
+  ]
+}
