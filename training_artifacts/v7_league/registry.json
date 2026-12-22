@@ -24,6 +24,7 @@
       "gen_id": "gen1_v020_upd25",
       "timestamp": "2026-12-22 14:15:05",
       "checkpoint": "training_artifacts/v7_rust_run1/best_v7_ppo_v020_500upd.pt",
+      "candidate_sha256": "869177cbcc98458cb68f220c94914518b16dc235efdbb3dc68dff702197125ac",
       "parent_champion": "gen0_sl_mix30k",
       "lineage": "Zero-bug Rust v0.2.0 PPO (unpaired, lr=1e-4 const, peak at upd 25)",
       "arena_games": 4800,

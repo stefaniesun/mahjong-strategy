@@ -36,6 +36,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools.arena_integrity import completed_deals
+
 DEFAULT_REGISTRY = ROOT / "training_artifacts" / "v7_league" / "registry.json"
 
 # Disjoint seed namespaces (training >= 10,000,000; internal eval = 2,000,000;
@@ -57,6 +59,24 @@ def file_sha256(path: Path | str | None) -> str | None:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _champion_hash(reg: dict, parent_id: str | None) -> str:
+    """Resolve the registered champion independently of the supplied opponent."""
+    if not parent_id or reg.get("current_champion") != parent_id:
+        raise ValueError("missing or changed current champion")
+    records = [g for g in reg["generations"] if g.get("gen_id") == parent_id]
+    if len(records) != 1 or records[0].get("promoted") is not True:
+        raise ValueError("missing or ambiguous champion record")
+    record = records[0]
+    pinned = record.get("candidate_sha256")
+    path = Path(record.get("checkpoint") or "")
+    local = file_sha256(path if path.is_absolute() else ROOT / path)
+    if pinned and local and pinned != local:
+        raise ValueError("registered champion file changed")
+    if not (pinned or local):
+        raise ValueError("cannot verify champion weights")
+    return pinned or local
 
 
 @contextlib.contextmanager
@@ -168,6 +188,11 @@ def _extract_seed_intervals(
         gid = str(g.get("gen_id", ""))
         if exclude_gen_id is not None and gid == exclude_gen_id:
             continue
+        if range_key == "arena_seed_range":
+            for attempt in g.get("arena_failures", []):
+                bounds = attempt.get("seed_range")
+                if bounds:
+                    intervals.append((int(bounds[0]), int(bounds[1]), gid))
         rng = g.get(range_key)
         if isinstance(rng, (list, tuple)) and len(rng) == 2 and rng[0] is not None and rng[1] is not None:
             intervals.append((int(rng[0]), int(rng[1]), gid))
@@ -249,7 +274,7 @@ def validate_arena_payload(
     policies_seen: set[str] = set()
 
     for g in games:
-        if g.get("finished") is False:
+        if g.get("finished") is not True:
             unfinished += 1
         seed = g.get("seed")
         if seed is not None:
@@ -275,8 +300,15 @@ def validate_arena_payload(
         errors.append(f"FAIL completeness: {duplicates} duplicate game record(s)")
     if unique_deals < min_deals:
         errors.append(f"FAIL completeness: only {unique_deals} unique deals (need >= {min_deals})")
-    if require_full_rotation and incomplete_rotations > 0:
-        errors.append(f"FAIL completeness: {incomplete_rotations} deal(s) missing 4-seat rotation")
+    if require_full_rotation:
+        try:
+            if data.get("rotate") is not True:
+                raise ValueError("four rotations required")
+            completed = completed_deals(games, seed_start=data.get("seed_start"), deals=data.get("deals"), rotate=True)
+            if len(completed) != data["deals"]:
+                raise ValueError("report is missing scheduled deals")
+        except (ValueError, TypeError, AttributeError) as exc:
+            errors.append(f"FAIL completeness: {exc}")
     for req_pol in (candidate_policy, champion_policy):
         if req_pol not in policies_seen:
             errors.append(f"FAIL completeness: required policy '{req_pol}' missing from arena games")
@@ -655,6 +687,11 @@ def _cmd_neural(args: argparse.Namespace) -> None:
 
     reg_init = load_registry(args.registry) if args.registry else None
     parent_champ_id = reg_init.get("current_champion") if reg_init else None
+    if args.registry and args.gen_id:
+        if not cand_sha or champ_sha != _champion_hash(reg_init, parent_champ_id):
+            raise ValueError("Tier 1 requires the registered champion and readable candidate weights")
+        if any(g.get("gen_id") == args.gen_id for g in reg_init["generations"]):
+            raise ValueError("Tier 1 generation already exists. Use a new --gen-id.")
     seed_start, reused = choose_fresh_seed_start(
         reg_init,
         args.seed_start,
@@ -666,6 +703,8 @@ def _cmd_neural(args: argparse.Namespace) -> None:
         range_key="neural_seed_range",
     )
     if reused:
+        if args.registry and args.gen_id:
+            raise ValueError("Tier 1 seeds overlap a previous generation")
         print(
             f"[WARN] neural seed range [{seed_start}, {seed_start + args.deals - 1}] overlaps an earlier generation!",
             flush=True,
@@ -685,6 +724,8 @@ def _cmd_neural(args: argparse.Namespace) -> None:
         use_amp=use_amp,
         amp_dtype=amp_dtype,
     )
+    if res["deals"] != args.deals or res["games"] != 4 * args.deals:
+        raise ValueError("Incomplete Tier 1 rotations")
     neural_ok, reasons = evaluate_promotion_decision(
         neural_score=res["score_vs_sl"],
         neural_ci95=res["ci95"],
@@ -704,6 +745,14 @@ def _cmd_neural(args: argparse.Namespace) -> None:
     if args.registry and args.gen_id:
         with registry_lock(args.registry):
             reg = load_registry(args.registry)
+            if any(g.get("gen_id") == args.gen_id for g in reg["generations"]):
+                raise ValueError("Tier 1 generation already exists. Use a new --gen-id.")
+            if (champ_sha != _champion_hash(reg, parent_champ_id)
+                    or file_sha256(args.champion) != champ_sha or file_sha256(args.candidate) != cand_sha):
+                raise ValueError("Tier 1 weights changed during evaluation")
+            _, overlap = choose_fresh_seed_start(reg, seed_start, span=args.deals, key="neural_seed_start")
+            if overlap:
+                raise ValueError("Tier 1 seeds already used by a concurrent evaluation")
             patch: dict[str, Any] = {
                 "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "checkpoint": str(args.candidate),
@@ -720,17 +769,10 @@ def _cmd_neural(args: argparse.Namespace) -> None:
                 "neural_gate_reasons": reasons,
             }
             if args.promote_without_arena:
-                if parent_champ_id and reg.get("current_champion") != parent_champ_id:
-                    neural_ok = False
-                    reasons.append(
-                        f"FAIL concurrency guard: champion changed from '{parent_champ_id}' to '{reg.get('current_champion')}'"
-                    )
                 patch["promoted"] = neural_ok
                 patch["gate_reasons"] = reasons
             else:
-                existing = next((g for g in reg.get("generations", []) if g.get("gen_id") == args.gen_id), None)
-                if existing is None or "promoted" not in existing:
-                    patch["promoted"] = False
+                patch["promoted"] = False
             upsert_generation(reg, args.gen_id, patch)
             if args.promote_without_arena and neural_ok:
                 reg["current_champion"] = args.gen_id
@@ -748,7 +790,7 @@ def _cmd_arena(args: argparse.Namespace) -> None:
     pre_champion_id = reg_pre.get("current_champion") if reg_pre else None
 
     arena_json = args.arena_json
-    imported_json = arena_json is not None
+    formal = bool(args.registry and args.gen_id)
     if arena_json is None:
         seed_start, reused = choose_fresh_seed_start(
             reg_pre,
@@ -801,12 +843,11 @@ def _cmd_arena(args: argparse.Namespace) -> None:
         champion_policy=args.champion_policy,
         min_deals=args.min_deals,
         min_paired_deals=args.min_paired_deals,
-        require_full_rotation=args.require_full_rotation,
+        require_full_rotation=formal or args.require_full_rotation,
     )
     # Always record the ACTUAL seed bounds from the arena JSON (never invent a new seed for imported JSON)
     actual_seed_min = comp["seed_min"]
     actual_seed_max = comp["seed_max"]
-    actual_seed_start = data.get("seed_start") if isinstance(data, dict) and data.get("seed_start") is not None else actual_seed_min
 
     cand_stats = summarize_arena_policy(games, args.candidate_policy)
     champ_stats = summarize_arena_policy(games, args.champion_policy)
@@ -816,87 +857,57 @@ def _cmd_arena(args: argparse.Namespace) -> None:
     champ_vs_asst = paired_margin_from_arena(games, args.champion_policy, "assistant_det")
     champ_vs_v9 = paired_margin_from_arena(games, args.champion_policy, "v9_flush_push_cal_det")
 
-    cli_cand_sha = file_sha256(args.candidate_ckpt)
-    cli_champ_sha = file_sha256(args.champion_ckpt)
     json_hashes = (data.get("checkpoint_sha256") or {}) if isinstance(data, dict) else {}
     json_cand_sha = json_hashes.get(args.candidate_policy)
     json_champ_sha = json_hashes.get(args.champion_policy)
 
-    def _evaluate_against_registry(reg: dict[str, Any] | None) -> tuple[bool, list[str], str | None, str | None]:
+    def _evaluate_against_registry(reg: dict[str, Any] | None) -> tuple[bool, list[str]]:
         extra_failures: list[str] = list(comp["errors"])
         existing = (
-            next((g for g in reg.get("generations", []) if g.get("gen_id") == args.gen_id), None)
-            if (reg and args.gen_id)
-            else None
+            next((g for g in reg["generations"] if g.get("gen_id") == args.gen_id), None)
+            if reg and args.gen_id else None
         )
+        if formal:
+            assert reg is not None
+            if comp["unique_deals"] != args.deals or len(games) != args.deals * 4:
+                extra_failures.append(f"FAIL completeness: expected {args.deals} deals with four rotations")
+            if args.seed_start is not None and actual_seed_min != args.seed_start:
+                extra_failures.append("FAIL completeness: seed_start does not match request")
+            anchors = {"assistant_det", "v9_flush_push_cal_det"}
+            required = anchors | {args.candidate_policy, args.champion_policy}
+            if len(required) != 4 or set(comp.get("policies_seen", [])) != required:
+                extra_failures.append("FAIL completeness: expected candidate, champion and both rule anchors")
+            for name, margin in (("candidate/assistant", vs_asst), ("candidate/v9", vs_v9),
+                                 ("champion/assistant", champ_vs_asst), ("champion/v9", champ_vs_v9)):
+                if margin["deals"] < max(1, args.min_paired_deals):
+                    extra_failures.append(f"FAIL completeness: insufficient paired deals for {name}")
 
-        # 1) Protect already-promoted records from silent overwrite
-        eff_cand_sha = cli_cand_sha or json_cand_sha or (existing.get("candidate_sha256") if existing else None)
-        eff_champ_sha = cli_champ_sha or json_champ_sha or (existing.get("champion_sha256") if existing else None)
-
-        if existing and existing.get("promoted"):
-            if eff_cand_sha and existing.get("candidate_sha256") and eff_cand_sha != existing["candidate_sha256"]:
-                extra_failures.append(
-                    f"FAIL immutability: gen_id '{args.gen_id}' is already promoted with different weights "
-                    f"({existing['candidate_sha256'][:12]} vs {eff_cand_sha[:12]})"
-                )
-            elif args.candidate_ckpt and existing.get("checkpoint") and str(args.candidate_ckpt) != str(existing["checkpoint"]):
-                extra_failures.append(
-                    f"FAIL immutability: gen_id '{args.gen_id}' is already promoted with checkpoint '{existing['checkpoint']}'"
-                )
-
-        # 2) SHA-256 & path provenance checks across Tier 1, CLI, and arena JSON
-        if existing:
-            t1_cand_sha = existing.get("candidate_sha256")
-            t1_champ_sha = existing.get("champion_sha256")
-            t1_ckpt = existing.get("checkpoint")
-            if t1_cand_sha and cli_cand_sha and t1_cand_sha != cli_cand_sha:
-                extra_failures.append(
-                    f"FAIL provenance: --candidate-ckpt sha256 ({cli_cand_sha[:12]}) != Tier 1 ({t1_cand_sha[:12]})"
-                )
-            if t1_cand_sha and json_cand_sha and t1_cand_sha != json_cand_sha:
-                extra_failures.append(
-                    f"FAIL provenance: arena JSON candidate sha256 ({json_cand_sha[:12]}) != Tier 1 ({t1_cand_sha[:12]})"
-                )
-            if cli_cand_sha and json_cand_sha and cli_cand_sha != json_cand_sha:
-                extra_failures.append(
-                    f"FAIL provenance: --candidate-ckpt sha256 ({cli_cand_sha[:12]}) != arena JSON ({json_cand_sha[:12]})"
-                )
-            if (
-                not t1_cand_sha
-                and t1_ckpt
-                and args.candidate_ckpt
-                and Path(t1_ckpt).name != Path(args.candidate_ckpt).name
+            # Compare each source independently. Never substitute a CLI hash for missing report evidence.
+            evidence = existing or {}
+            parent_id = evidence.get("parent_champion_id")
+            if args.allow_arena_only and not evidence.get("neural_gate"):
+                parent_id = pre_champion_id
+            try:
+                champion_sha = _champion_hash(reg, parent_id)
+            except ValueError as exc:
+                extra_failures.append(f"FAIL champion: {exc}")
+                champion_sha = None
+            candidate_path = args.candidate_ckpt or evidence.get("checkpoint")
+            candidate_sha = file_sha256(candidate_path)
+            if not candidate_sha or json_cand_sha != candidate_sha:
+                extra_failures.append("FAIL provenance: report must match readable candidate weights")
+            if not champion_sha or json_champ_sha != champion_sha:
+                extra_failures.append("FAIL provenance: report must match registered champion weights")
+            if args.champion_ckpt and file_sha256(args.champion_ckpt) != champion_sha:
+                extra_failures.append("FAIL provenance: --champion-ckpt is not the registered champion")
+            if evidence.get("neural_gate") and (
+                evidence.get("candidate_sha256") != candidate_sha or evidence.get("champion_sha256") != champion_sha
             ):
-                extra_failures.append(
-                    f"FAIL provenance: --candidate-ckpt ({args.candidate_ckpt}) != Tier 1 checkpoint ({t1_ckpt})"
-                )
-            if t1_champ_sha and cli_champ_sha and t1_champ_sha != cli_champ_sha:
-                extra_failures.append(
-                    f"FAIL provenance: --champion-ckpt sha256 ({cli_champ_sha[:12]}) != Tier 1 ({t1_champ_sha[:12]})"
-                )
-            if t1_champ_sha and json_champ_sha and t1_champ_sha != json_champ_sha:
-                extra_failures.append(
-                    f"FAIL provenance: arena JSON champion sha256 ({json_champ_sha[:12]}) != Tier 1 ({t1_champ_sha[:12]})"
-                )
+                extra_failures.append("FAIL provenance: weights differ from Tier 1")
+            if existing and existing.get("promoted"):
+                extra_failures.append("FAIL immutability: generation already promoted")
 
-        if imported_json and not json_cand_sha and not args.trust_legacy_arena:
-            extra_failures.append(
-                "FAIL provenance: imported arena JSON lacks checkpoint_sha256 metadata "
-                "(analysis-only; pass --trust-legacy-arena to explicitly trust legacy JSON)"
-            )
-
-        # 3) Concurrency guard: parent champion must still be current_champion
-        if reg:
-            expected_parent = (
-                existing.get("parent_champion_id") if (existing and existing.get("parent_champion_id")) else pre_champion_id
-            )
-            if expected_parent and reg.get("current_champion") != expected_parent and reg.get("current_champion") != args.gen_id:
-                extra_failures.append(
-                    f"FAIL concurrency guard: current_champion changed from '{expected_parent}' to '{reg.get('current_champion')}'"
-                )
-
-        # 4) Seed overlap check on actual seed interval when promoting
+        # Use actual seed bounds. Historical replay cannot elect a champion.
         if reg and actual_seed_min is not None and actual_seed_max is not None:
             other_ivs = _extract_seed_intervals(
                 reg,
@@ -907,14 +918,13 @@ def _cmd_arena(args: argparse.Namespace) -> None:
             )
             for b_lo, b_hi, b_gid in other_ivs:
                 if intervals_overlap(int(actual_seed_min), int(actual_seed_max), b_lo, b_hi):
-                    if not args.allow_reused_seeds:
-                        extra_failures.append(
-                            f"FAIL seed isolation: arena seeds [{actual_seed_min}..{actual_seed_max}] "
-                            f"overlap '{b_gid}' [{b_lo}..{b_hi}] (pass --allow-reused-seeds for regression-only)"
-                        )
+                    extra_failures.append(
+                        f"FAIL seed isolation: arena seeds [{actual_seed_min}..{actual_seed_max}] "
+                        f"overlap '{b_gid}' [{b_lo}..{b_hi}]"
+                    )
                     break
 
-        # 5) Tier 1 neural gate inheritance (strictly preserves original pass/fail & min_lcb)
+        # Preserve the Tier 1 verdict and threshold.
         neural_score = None
         neural_ci95 = None
         neural_passed = None
@@ -927,8 +937,9 @@ def _cmd_arena(args: argparse.Namespace) -> None:
                 neural_ci95 = float(ng["ci95"])
                 neural_deals = int(ng.get("deals", 0)) if ng.get("deals") is not None else None
                 neural_min_lcb = float(existing.get("neural_min_lcb", 0.0))
-                if "neural_passed" in existing:
-                    neural_passed = bool(existing["neural_passed"])
+                neural_passed = existing.get("neural_passed") is True
+                if not neural_deals or ng.get("games") != neural_deals * 4:
+                    extra_failures.append("FAIL Tier 1: missing or incomplete rotations")
             elif not args.allow_arena_only:
                 extra_failures.append(
                     f"FAIL Tier 1 prerequisite: no `neural_gate` found in registry for gen_id='{args.gen_id}' "
@@ -956,25 +967,20 @@ def _cmd_arena(args: argparse.Namespace) -> None:
         )
         all_reasons = extra_failures + reasons
         final_ok = gate_ok and len(extra_failures) == 0
-        return final_ok, all_reasons, eff_cand_sha, eff_champ_sha
+        return final_ok, all_reasons
 
     if args.registry and args.gen_id:
         with registry_lock(args.registry):
             reg = load_registry(args.registry)
-            promoted, reasons, eff_cand_sha, eff_champ_sha = _evaluate_against_registry(reg)
+            promoted, reasons = _evaluate_against_registry(reg)
             existing = next((g for g in reg.get("generations", []) if g.get("gen_id") == args.gen_id), None)
-            already_promoted = bool(existing and existing.get("promoted"))
-            can_write_entry = not (already_promoted and not promoted)
-            if can_write_entry:
+            if promoted or (existing and not existing.get("promoted")):
                 patch = {
-                    "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "checkpoint": str(args.candidate_ckpt or ""),
-                    "candidate_sha256": eff_cand_sha,
-                    "champion_sha256": eff_champ_sha,
+                    "arena_timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "arena_json": str(arena_json),
                     "arena_games": len(games),
                     "arena_deals": comp["unique_deals"],
-                    "arena_seed_start": actual_seed_start,
+                    "arena_seed_start": actual_seed_min,
                     "arena_seed_range": (
                         [int(actual_seed_min), int(actual_seed_max)]
                         if (actual_seed_min is not None and actual_seed_max is not None)
@@ -987,13 +993,25 @@ def _cmd_arena(args: argparse.Namespace) -> None:
                     "promoted": promoted,
                     "gate_reasons": reasons,
                 }
-                upsert_generation(reg, args.gen_id, patch)
                 if promoted:
+                    patch.update(
+                        candidate_sha256=json_cand_sha, champion_sha256=json_champ_sha,
+                        checkpoint=str(args.candidate_ckpt or existing["checkpoint"]),
+                        parent_champion_id=reg["current_champion"],
+                    )
                     reg["current_champion"] = args.gen_id
+                else:
+                    # Keep the original Tier 1 identity and verdict intact across failed retries.
+                    existing.setdefault("arena_failures", []).append({
+                        "timestamp": patch["arena_timestamp"], "arena_json": str(arena_json),
+                        "candidate_sha256": json_cand_sha, "champion_sha256": json_champ_sha,
+                        "seed_range": patch["arena_seed_range"], "reasons": reasons,
+                    })
+                upsert_generation(reg, args.gen_id, patch)
                 save_registry(args.registry, reg)
             cur_champ_out = reg.get("current_champion")
     else:
-        promoted, reasons, _, _ = _evaluate_against_registry(None)
+        promoted, reasons = _evaluate_against_registry(None)
         cur_champ_out = None
 
     print(
@@ -1093,7 +1111,7 @@ def main() -> None:
     p_ar.add_argument("--deals", type=int, default=1200, help="Independent deals (x4 = 4,800 games)")
     p_ar.add_argument("--min-deals", type=int, default=200, help="Minimum unique completed deals for promotion")
     p_ar.add_argument("--min-paired-deals", type=int, default=100, help="Minimum paired deals vs champion")
-    p_ar.add_argument("--require-full-rotation", action="store_true", help="Require every deal to have all 4 rotations")
+    p_ar.add_argument("--require-full-rotation", action="store_true", help="Check all 4 rotations during analysis (always required for promotion)")
     p_ar.add_argument(
         "--seed-start",
         type=int,
@@ -1113,12 +1131,12 @@ def main() -> None:
     p_ar.add_argument(
         "--trust-legacy-arena",
         action="store_true",
-        help="Allow promotion from an imported arena JSON lacking checkpoint_sha256 provenance",
+        help="Legacy reports are analysis-only. Formal promotion always requires both weight hashes.",
     )
     p_ar.add_argument(
         "--allow-reused-seeds",
         action="store_true",
-        help="Allow seed interval overlap with an earlier generation (for historical regression only)",
+        help="Legacy option for regression analysis. Promotion always requires fresh seeds.",
     )
     p_ar.add_argument("--out", type=Path, default=None)
     p_ar.add_argument("--gen-id", type=str, default=None)

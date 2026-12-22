@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+from dataclasses import asdict
 import hashlib
 import json
 import math
@@ -43,6 +44,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools.arena_integrity import completed_deals as validate_completed_deals
 from assistant.bot import AssistantPolicy
 from engine.config import active_rule_config
 from engine.settlement import _is_ting_for_drawn_game
@@ -633,22 +635,6 @@ def main() -> None:
     completed_deals: set[int] = set()
     all_games: list[dict] = []
 
-    if args.resume and ckpt_path.exists():
-        ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
-        if ckpt.get("policies") == policies and ckpt.get("rotate") == rotate:
-            all_games = ckpt.get("games", [])
-            completed_deals = {g["deal_idx"] for g in all_games}
-            print(f"已从断点恢复: 完成 {len(completed_deals)}/{args.deals} 副牌 ({len(all_games)} 场对局)", flush=True)
-
-    pending = [item for item in schedule if item[0] not in completed_deals]
-    print(
-        f"参赛策略({len(policies)}): {', '.join(policies)} | 计划 {args.deals} 副牌 x {'4轮转' if rotate else '1次'} "
-        f"= {args.deals * (4 if rotate else 1)} 场 | 待跑 {len(pending)} 副 | workers={args.workers}",
-        flush=True,
-    )
-
-    t0 = time.time()
-    args.out.parent.mkdir(parents=True, exist_ok=True)
     s4_arg = str(args.s4_checkpoint) if "s4_v5" in policies else None
     s4_v2_arg = str(args.s4_v2_checkpoint) if "s4_v2" in policies else None
     s5_arg = str(args.s5_checkpoint) if ("s5" in policies and args.s5_checkpoint) else None
@@ -674,6 +660,50 @@ def main() -> None:
     if "v7_ppo" in policies and v7_ppo_arg is None:
         raise SystemExit("策略 v7_ppo 需要同时传入 --v7-ppo-checkpoint")
 
+    paths = {
+        "v7_ppo": v7_ppo_arg, "v7_sl": v7_sl_arg, "s4_v5": s4_arg,
+        "s4_v2": s4_v2_arg, "s5": s5_arg, "s5_v2": s5_v2_arg,
+    }
+
+    def weight_hashes() -> dict[str, str]:
+        hashes = {}
+        for policy, path in paths.items():
+            if policy in policies:
+                digest = _sha256_file(path)
+                if not digest:
+                    raise SystemExit(f"Missing checkpoint for {policy}: {path}")
+                hashes[policy] = digest
+        return hashes
+
+    identity = {
+        "policies": policies, "rotate": rotate, "deals": args.deals, "seed_start": args.seed_start,
+        "checkpoint_sha256": weight_hashes(), "rule_config": asdict(active_rule_config()),
+    }
+    if args.resume and ckpt_path.exists():
+        ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        changed = [key for key, value in identity.items() if ckpt.get(key) != value]
+        if changed:
+            raise SystemExit(f"Cannot resume: missing or different {', '.join(changed)}. Use a new --out.")
+        all_games = ckpt.get("games")
+        if not isinstance(all_games, list):
+            raise SystemExit("Cannot resume: invalid games")
+        try:
+            completed_deals = validate_completed_deals(
+                all_games, seed_start=args.seed_start, deals=args.deals, rotate=rotate, schedule=schedule,
+            )
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise SystemExit(f"Cannot resume: {exc}") from exc
+        print(f"Resumed {len(completed_deals)}/{args.deals} deals ({len(all_games)} games)", flush=True)
+
+    pending = [item for item in schedule if item[0] not in completed_deals]
+    print(
+        f"参赛策略({len(policies)}): {', '.join(policies)} | 计划 {args.deals} 副牌 x {'4轮转' if rotate else '1次'} "
+        f"= {args.deals * (4 if rotate else 1)} 场 | 待跑 {len(pending)} 副 | workers={args.workers}",
+        flush=True,
+    )
+
+    t0 = time.time()
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     if pending:
         # 切分成小任务块, 每跑完一批 workers*chunk 即写 checkpoint
         chunk = max(1, args.batch_deals // max(1, args.workers))
@@ -690,10 +720,11 @@ def main() -> None:
                     all_games.extend(games_chunk)
                     for g in games_chunk:
                         completed_deals.add(g["deal_idx"])
-                ckpt_path.write_text(
-                    json.dumps({"policies": policies, "rotate": rotate, "games": all_games}, ensure_ascii=False),
-                    encoding="utf-8",
-                )
+                if weight_hashes() != identity["checkpoint_sha256"]:
+                    raise SystemExit("Checkpoint changed during arena evaluation")
+                tmp = ckpt_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps({**identity, "games": all_games}, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(ckpt_path)
                 elapsed = time.time() - t0
                 done_d = len(completed_deals)
                 rate = done_d / max(0.1, elapsed)
@@ -705,26 +736,10 @@ def main() -> None:
 
     summary = summarize_tournament(all_games, policies)
     seeds_seen = [int(g["seed"]) for g in all_games if "seed" in g]
-    ckpt_hashes: dict[str, str] = {}
-    for pname, cpath in (
-        ("v7_ppo", v7_ppo_arg),
-        ("v7_sl", v7_sl_arg),
-        ("s4_v5", s4_arg),
-        ("s4_v2", s4_v2_arg),
-        ("s5", s5_arg),
-        ("s5_v2", s5_v2_arg),
-    ):
-        h = _sha256_file(cpath)
-        if h:
-            ckpt_hashes[pname] = h
     payload = {
-        "policies": policies,
-        "deals": args.deals,
-        "rotate": rotate,
-        "seed_start": args.seed_start,
+        **identity,
         "seed_min": min(seeds_seen) if seeds_seen else None,
         "seed_max": max(seeds_seen) if seeds_seen else None,
-        "checkpoint_sha256": ckpt_hashes,
         "elapsed_sec": round(time.time() - t0, 2),
         "workers": args.workers,
         "summary": summary,

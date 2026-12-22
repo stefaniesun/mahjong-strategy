@@ -791,6 +791,24 @@ def _save_policy_ckpt(path: Path, model: TileSeqNet, update: int, eval_metrics: 
     os.replace(tmp, path)
 
 
+def _training_seed_range(args: argparse.Namespace, start_update: int, seed_cursor: int) -> tuple[int, int]:
+    """Budget remaining rollouts from the actual cursor, including in-flight tables."""
+    if args.paired_rollout and args.learner_seats in (1, 2):
+        per_update = max(1, args.games_per_update // (4 // args.learner_seats))
+    else:
+        # Each update initializes every env and resets until the last completion.
+        per_update = args.num_envs + args.games_per_update - 1
+    remaining = max(0, args.updates - start_update + 1)
+    train_lo, train_hi = seed_cursor, seed_cursor + remaining * per_update - 1
+    eval_lo, eval_hi = args.eval_seed_start, args.eval_seed_start + max(1, args.eval_deals) - 1
+    if remaining and train_lo <= eval_hi and eval_lo <= train_hi:
+        raise ValueError(
+            f"Training seed interval [{train_lo}, {train_hi}] overlaps internal eval interval "
+            f"[{eval_lo}, {eval_hi}]. Pass disjoint --seed and --eval-seed-start."
+        )
+    return train_lo, train_hi
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Vectorized GPU Self-Play PPO for TileSeqNet (encoder.v7).")
     parser.add_argument("--init", type=Path, required=True, help="Initial checkpoint (SL or previous generation champion)")
@@ -975,15 +993,8 @@ def main() -> None:
         )
 
     # Verify training seed range will not collide with internal eval seed range
-    rots_per_deal = (2 if args.learner_seats == 2 else 4) if args.paired_rollout else 1
-    planned_train_seeds = args.updates * max(1, args.games_per_update // rots_per_deal)
-    train_lo, train_hi = args.seed, args.seed + max(1, planned_train_seeds) - 1
+    train_lo, train_hi = _training_seed_range(args, start_update, seed_cursor)
     eval_lo, eval_hi = args.eval_seed_start, args.eval_seed_start + max(1, args.eval_deals) - 1
-    if train_lo <= eval_hi and eval_lo <= train_hi:
-        raise ValueError(
-            f"Training seed interval [{train_lo}, {train_hi}] overlaps internal eval interval "
-            f"[{eval_lo}, {eval_hi}]. Pass disjoint --seed and --eval-seed-start."
-        )
 
     print(
         f"TileSeqNet PPO | device={device} amp={use_amp}({amp_dtype}) | envs={args.num_envs} | "

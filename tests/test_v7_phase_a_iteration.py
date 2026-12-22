@@ -10,9 +10,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -91,6 +93,7 @@ def _make_synthetic_arena(
             games.append(
                 {
                     "deal_idx": d,
+                    "rot": rot,
                     "seed": seed,
                     "dealer": dealer,
                     "lineup": lineup,
@@ -137,7 +140,7 @@ def _arena_args(
         champion_ckpt=champion_ckpt,
         candidate_policy="v7_ppo",
         champion_policy="v7_sl",
-        deals=min_deals,
+        deals=40,
         min_deals=min_deals,
         min_paired_deals=min_paired_deals,
         require_full_rotation=False,
@@ -448,6 +451,181 @@ def test_cmd_arena_rejects_all_review_p0_counterexamples_on_disk(tmp_path: Path)
         )
     )
     assert load_registry(reg_h)["current_champion"] == "gen1_rival"
+
+
+@pytest.fixture
+def promotion(tmp_path):
+    a, b, c = [tmp_path / f"{name}.pt" for name in "ABC"]
+    for path in (a, b, c):
+        path.write_bytes(path.name.encode())
+    args = _arena_args(arena_json=tmp_path / "arena.json", registry=tmp_path / "reg.json",
+                       gen_id="trial", candidate_ckpt=a, champion_ckpt=c)
+    save_registry(args.registry, {
+        "current_champion": "base",
+        "generations": [
+            dict(gen_id="base", checkpoint=str(c), candidate_sha256=file_sha256(c), promoted=True),
+            dict(gen_id="trial", checkpoint=str(a), candidate_sha256=file_sha256(a),
+                 parent_champion_id="base", champion_sha256=file_sha256(c), neural_passed=True,
+                 neural_gate=dict(deals=2500, games=10000, score_vs_sl=0.20, ci95=0.10), promoted=False),
+        ],
+    })
+    data = _make_synthetic_arena(deals=args.deals, seed_start=ARENA_SEED_BASE,
+                                 cand_sha=file_sha256(a), champ_sha=file_sha256(c))
+    return args, data, b
+
+
+def test_rejected_arena_cannot_rebind_tier1_on_retry(promotion):
+    args, data, b = promotion
+    original = load_registry(args.registry)["generations"][1]
+    data["checkpoint_sha256"]["v7_ppo"] = file_sha256(b)
+    args.candidate_ckpt = b
+    args.arena_json.write_text(json.dumps(data))
+    for _ in range(2):
+        _cmd_arena(args)
+    reg = load_registry(args.registry)
+    assert reg["current_champion"] == "base"
+    for key in original:
+        assert reg["generations"][1][key] == original[key]
+    assert len(reg["generations"][1]["arena_failures"]) == 2
+
+
+def test_neural_checks_champion_before_simulation_and_rechecks_seed_on_commit(promotion, monkeypatch):
+    from policies import tile_seq_policy
+    from tools import promote_v7_gen, train_v7_ppo
+
+    args, _, b = promotion
+    argv = ["promote", "neural", "--candidate", str(args.candidate_ckpt), "--registry", str(args.registry),
+            "--gen-id", "new", "--device", "cpu", "--champion"]
+    reg = load_registry(args.registry)
+    monkeypatch.setattr(tile_seq_policy, "load_tile_seq_model", lambda *args: (None, {}))
+
+    def simulate(**kwargs):
+        concurrent = load_registry(args.registry)
+        concurrent["generations"].append(dict(gen_id="rival", neural_seed_range=[3_000_010, 3_002_509]))
+        save_registry(args.registry, concurrent)
+        return dict(deals=2500, games=10000, score_vs_sl=0.20, ci95=0.10, elapsed_sec=1)
+
+    monkeypatch.setattr(train_v7_ppo, "_evaluate_paired_vs_anchor", simulate)
+    monkeypatch.setattr(sys, "argv", argv + [str(b)])
+    with pytest.raises(ValueError, match="registered champion"):
+        promote_v7_gen.main()
+    assert load_registry(args.registry) == reg
+    monkeypatch.setattr(sys, "argv", argv + [str(args.champion_ckpt)])
+    with pytest.raises(ValueError, match="concurrent"):
+        promote_v7_gen.main()
+    assert all(g["gen_id"] != "new" for g in load_registry(args.registry)["generations"])
+
+
+def test_training_seed_budget_uses_resume_cursor_and_all_started_tables():
+    from tools import train_v7_ppo
+
+    args = argparse.Namespace(seed=10_000_000, eval_seed_start=2_000_000, eval_deals=250,
+                              updates=10, games_per_update=512, learner_seats=2,
+                              num_envs=256, paired_rollout=False)
+    # The last update starts 256 tables and resets another 511.
+    with pytest.raises(ValueError, match="overlap"):
+        train_v7_ppo._training_seed_range(args, start_update=10, seed_cursor=1_999_400)
+    args.paired_rollout = True
+    assert train_v7_ppo._training_seed_range(args, start_update=10, seed_cursor=1_999_400) == (1_999_400, 1_999_655)
+
+
+def test_history_of_failed_attempts_is_not_lost_on_retry(promotion):
+    args, data, _ = promotion
+    for start in [ARENA_SEED_BASE, ARENA_SEED_BASE + 100_000]:
+        failed = _make_synthetic_arena(deals=args.deals, seed_start=start, cand_score=-1,
+                                        cand_sha=file_sha256(args.candidate_ckpt),
+                                        champ_sha=file_sha256(args.champion_ckpt))
+        args.arena_json.write_text(json.dumps(failed))
+        _cmd_arena(args)
+    reg = load_registry(args.registry)
+    assert choose_fresh_seed_start(reg, ARENA_SEED_BASE, gen_id="next")[1] is True
+
+
+@pytest.mark.parametrize("case", [
+    "wrong_parent", "missing_champ_hash", "missing_candidate_hash", "stale_candidate",
+    "short_plan", "single_rotation", "rotation_disabled", "wrong_rot", "wrong_dealer",
+    "single_seed", "missing_finished", "no_anchors", "sparse_anchors", "bad_seed_start",
+    "incomplete_neural",
+])
+def test_formal_promotion_requires_complete_bound_evidence(promotion, case):
+    args, data, b = promotion
+    reg = load_registry(args.registry)
+    trial = reg["generations"][1]
+    games = data["games"]
+    if case == "wrong_parent":
+        args.champion_ckpt = b
+        data["checkpoint_sha256"]["v7_sl"] = trial["champion_sha256"] = file_sha256(b)
+    elif case == "missing_champ_hash":
+        del data["checkpoint_sha256"]["v7_sl"]
+    elif case == "missing_candidate_hash":
+        del data["checkpoint_sha256"]["v7_ppo"]
+    elif case == "stale_candidate":
+        args.candidate_ckpt.write_bytes(b"new weights")
+        args.candidate_ckpt = None
+    elif case == "short_plan":
+        args.deals = 1200
+    elif case in ("single_rotation", "rotation_disabled"):
+        data["games"] = games[::4]
+        if case == "rotation_disabled":
+            args.require_full_rotation = True
+            data["rotate"] = False
+    elif case == "wrong_rot":
+        games[1]["rot"] = 0
+    elif case == "wrong_dealer":
+        games[1]["dealer"] = 1
+    elif case == "single_seed":
+        for g in games:
+            g["seed"] = ARENA_SEED_BASE
+    elif case == "missing_finished":
+        del games[1]["finished"]
+    elif case in ("no_anchors", "sparse_anchors"):
+        for g in games[4 if case == "sparse_anchors" else 0:]:
+            for s in g["seats"]:
+                s["policy"] = {"assistant_det": "v7_ppo", "v9_flush_push_cal_det": "v7_sl"}.get(s["policy"], s["policy"])
+            g["lineup"] = [s["policy"] for s in g["seats"]]
+    elif case == "bad_seed_start":
+        data["seed_start"] += 10
+    elif case == "incomplete_neural":
+        trial["neural_gate"]["games"] -= 1
+    save_registry(args.registry, reg)
+    args.arena_json.write_text(json.dumps(data))
+    _cmd_arena(args)
+    assert load_registry(args.registry)["current_champion"] == "base"
+
+
+def test_arena_resume_binds_weights_and_schedule(tmp_path, monkeypatch):
+    from tools import run_arena_tournament as tour
+
+    out = tmp_path / "arena.json"
+    weight = tmp_path / "model.pt"
+    weight.write_bytes(b"A")
+    argv = ["arena", "--policies", "v7_ppo,s3_rule,s3_plus,assistant_det", "--deals", "1",
+            "--v7-ppo-checkpoint", str(weight), "--out", str(out), "--workers", "1"]
+    # Only the expensive game simulation is replaced. Exercise actual checkpoint IO and resume.
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.setattr(tour.concurrent.futures, "ProcessPoolExecutor",
+                        lambda max_workers, **kw: ThreadPoolExecutor(max_workers=max_workers))
+    def simulated_batch(args):
+        batch, _ = args
+        return [dict(seed=seed, deal_idx=d, dealer=dealer, rot=i, finished=True,
+                     lineup=lineup[-i:] + lineup[:-i], seats=[dict(seat=p, policy=name, score=0,
+                         won=False, self_draw=False, dealt_in=0, kongs=0, big_win=False, blowup=False)
+                         for p, name in enumerate(lineup[-i:] + lineup[:-i])])
+                for d, seed, dealer, lineup in batch for i in range(4)]
+    monkeypatch.setattr(tour, "_worker_run_deal_batch", simulated_batch)
+    monkeypatch.setattr(sys, "argv", argv)
+    tour.main()
+    monkeypatch.setattr(sys, "argv", argv + ["--resume"])
+    tour.main()
+    before = out.read_bytes()
+    weight.write_bytes(b"B")
+    with pytest.raises(SystemExit, match="resume"):
+        tour.main()
+    weight.write_bytes(b"A")
+    monkeypatch.setattr(sys, "argv", argv + ["--resume", "--seed-start", "4900000"])
+    with pytest.raises(SystemExit, match="resume"):
+        tour.main()
+    assert out.read_bytes() == before
 
 
 def test_seed_interval_partial_overlap_and_disjoint_namespaces():
