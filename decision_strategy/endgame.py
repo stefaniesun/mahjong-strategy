@@ -111,12 +111,35 @@ def _codes(hand: np.ndarray) -> list[str]:
     return [ttext(t) for t, count in enumerate(hand) for _ in range(count)]
 
 
+_LOG_FACT = np.array([0.0, 0.0, np.log(2.0), np.log(6.0), np.log(24.0)], dtype=np.float64)
+
+
+def _world_probabilities(domains: list[_Domain], indices: np.ndarray, wall: np.ndarray) -> np.ndarray:
+    """Exact hypergeometric multiplicity weights over valid worlds.
+
+    Because every unseen copy of tile t is drawn from a uniform shuffle, the number of
+    physical micro-assignments realizing (h_0, h_1, h_2, wall) is proportional to
+    prod_t 1 / (h_{0,t}! * h_{1,t}! * h_{2,t}! * wall_t!).
+    """
+    log_w = -_LOG_FACT[wall].sum(axis=1)
+    for domain, ids in zip(domains, indices.T):
+        log_w -= _LOG_FACT[domain.hands[ids]].sum(axis=1)
+    log_w -= log_w.max()
+    weights = np.exp(log_w)
+    total = float(weights.sum())
+    return weights / total if total > 0.0 else np.full(len(indices), 1.0 / max(1, len(indices)), dtype=np.float64)
+
+
 def _summary(domains: list[_Domain], supply: np.ndarray, indices: np.ndarray) -> dict:
     wall = np.broadcast_to(supply, (len(indices), 27)).copy()
     for domain, ids in zip(domains, indices.T):
         wall -= domain.hands[ids]
+    probs = _world_probabilities(domains, indices, wall)
     suits = wall.reshape(-1, 3, 9).sum(axis=2)
     in_wall = (wall > 0) @ (1 << np.arange(27, dtype=np.int64))
+    bit_positions = np.arange(27, dtype=np.int64)[None, :]
+    ron_counts = np.zeros((len(indices), 27), dtype=np.int8)
+    dealin_by_seat: dict[int, list[float]] = {}
     seats = []
     for domain, ids in zip(domains, indices.T):
         distinct = np.unique(ids)
@@ -124,24 +147,40 @@ def _summary(domains: list[_Domain], supply: np.ndarray, indices: np.ndarray) ->
                 "independent": len(domain.hands), "compatible": len(distinct)}
         if not domain.player.won:
             masks = np.asarray(domain.waits, dtype=np.int64)
+            world_masks = masks[ids]
+            hits = ((world_masks[:, None] >> bit_positions) & 1).astype(np.int8)
+            ron_counts += hits
+            dealin_by_seat[str(domain.player.seat)] = [round(float(v), 6) for v in (probs @ hits)]
             groups = Counter(int(m) for m in masks[distinct])
             seat["wait_groups"] = len(groups)
-            seat["no_wall_outs"] = int(np.count_nonzero((masks[ids] & in_wall) == 0))
+            seat["no_wall_outs"] = int(np.count_nonzero((world_masks & in_wall) == 0))
             seat["waits"] = [
                 {"tiles": [ttext(t) for t in _indices(m)], "hands": count}
                 for m, count in sorted(groups.items(), key=lambda item: (-item[1], item[0]))
             ]
         seats.append(seat)
+
+    weighted_wall_prob = [round(float(v), 6) for v in (probs @ (wall > 0).astype(np.float64))]
+    expected_wall_copies = [round(float(v), 6) for v in (probs @ wall.astype(np.float64))]
+    weighted_dealin_prob = [round(float(v), 6) for v in (probs @ (ron_counts >= 1).astype(np.float64))]
+    weighted_multi_ron_prob = [round(float(v), 6) for v in (probs @ (ron_counts >= 2).astype(np.float64))]
+
     result = {
         "status": "complete", "worlds": len(indices), "seats": seats,
         "walls": len(set(map(bytes, wall))),
         "suit_ranges": [[int(col.min()), int(col.max())] for col in suits.T],
         "certain_wall": _codes(wall.min(axis=0)),
+        "weighted_wall_prob": weighted_wall_prob,
+        "expected_wall_copies": expected_wall_copies,
+        "weighted_dealin_prob": weighted_dealin_prob,
+        "weighted_multi_ron_prob": weighted_multi_ron_prob,
+        "dealin_by_seat": dealin_by_seat,
     }
     if len(indices) <= 12:
         result["allocations"] = [
-            {"hands": [_codes(d.hands[i]) for d, i in zip(domains, row)], "wall": _codes(rest)}
-            for row, rest in zip(indices, wall)
+            {"hands": [_codes(d.hands[i]) for d, i in zip(domains, row)], "wall": _codes(rest),
+             "weight": round(float(prob), 6)}
+            for row, rest, prob in zip(indices, wall, probs)
         ]
     return result
 

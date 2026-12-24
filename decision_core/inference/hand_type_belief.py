@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import exp
 
 from decision_core.inference.hand_structure import HandStructureBelief
 from decision_core.inference.suit_pressure import SuitPressureTable
@@ -67,8 +68,11 @@ def infer_hand_type_beliefs(
         all_triplets = max(0.0, min(0.85, structure.triplet_probability * 0.8))
         ordinary = max(0.0, min(0.95, structure.sequence_probability * 0.7 + structure.isolated_probability * 0.1))
         expected_fan = min(4.0, sum(pure_suit) * 2.0 + seven_pairs * 2.0 + all_triplets)
-        completion = wait.tenpai_probability * max(0.1, 1.0 - 0.04 * int(public.wall_count.value or 0) / 4.0)
-        before_wall = wait.tenpai_probability * max(0.05, min(0.95, 1.0 - (public.wall_count.value or 0) / 108.0))
+        wall_count = max(0, int(public.wall_count.value or 0))
+        # More remaining wall tiles -> strictly higher chance of completing before wall exhaustion.
+        wall_rem_factor = 0.0 if wall_count == 0 else min(0.98, 1.0 - exp(-wall_count / 24.0))
+        completion = wait.tenpai_probability * max(0.05, min(0.98, 0.25 + 0.75 * wall_rem_factor))
+        before_wall = min(1.0, wait.tenpai_probability * wall_rem_factor)
         result.append(
             HandTypeBelief(
                 player_id=player.player_id,

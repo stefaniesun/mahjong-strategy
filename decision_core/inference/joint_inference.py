@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from math import isfinite
+from math import exp, isfinite
 from typing import Any, Mapping
 
 from decision_core.inference.hand_structure import HandStructureBelief
@@ -12,7 +12,11 @@ from decision_core.inference.hand_enumeration import (
 from decision_core.inference.hand_enumeration import HiddenHandCandidate
 from decision_core.inference.hand_type_belief import HandTypeBelief
 from decision_core.inference.opponent_evidence import OpponentDiscardEvidence
-from decision_core.inference.tile_location import LOCATION_ORDER, TileLocationBelief
+from decision_core.inference.tile_location import (
+    LOCATION_ORDER,
+    TileLocationBelief,
+    compute_swap_floors_by_slot,
+)
 from decision_core.inference.trace import InferenceTrace
 from decision_core.inference.wait_belief import OpponentWaitBelief, WaitPattern
 from decision_core.types import PublicGameState
@@ -131,7 +135,7 @@ def run_joint_inference(
         )
         enumeration_count += step_enumeration_count
         current_candidates = enumerated_candidates
-        updated_waits = _propagate_waits(public, updated_locations, structures, current_waits)
+        updated_waits = _propagate_waits(public, updated_locations, structures, current_waits, evidence)
         updated_types = _propagate_hand_types(public, updated_waits, current_types, updated_locations)
         location_delta = _location_delta(current_locations, updated_locations)
         wait_delta = _wait_delta(current_waits, updated_waits)
@@ -202,12 +206,22 @@ def _propagate_locations(
         "across": next((p for p in public.players if p.relative_position == 2), None),
         "previous": next((p for p in public.players if p.relative_position == 3), None),
     }
+    swap_floors = compute_swap_floors_by_slot(public)
     updated: list[TileLocationBelief] = []
     for location in locations[:max_states]:
         if location.unresolved_count <= 0:
             updated.append(location)
             continue
         tile = Tile.from_index(location.tile_index)
+        suit_base = (location.tile_index // 9) * 9
+        rank_in_suit = location.tile_index % 9
+        fixed_for_tile = {
+            slot: min(location.unresolved_count, vec[location.tile_index])
+            for slot, vec in swap_floors.items()
+            if vec[location.tile_index] > 0
+        }
+        fixed_sum = min(location.unresolved_count, sum(fixed_for_tile.values()))
+        free_unresolved = max(0, location.unresolved_count - fixed_sum)
         scores: dict[str, float] = {}
         for slot in LOCATION_ORDER:
             prior = max(0.0, float(location.probabilities.get(slot, 0.0)))
@@ -231,6 +245,15 @@ def _propagate_locations(
                         if wait is not None
                         else 0.0
                     )
+                    # Adjacent wait tiles imply holding neighboring shape tiles, whereas
+                    # waiting on tile T itself lowers the likelihood T is already in hand.
+                    adj_wait = 0.0
+                    if wait is not None:
+                        if rank_in_suit > 0:
+                            adj_wait += wait.tile_probabilities[suit_base + rank_in_suit - 1]
+                        if rank_in_suit < 8:
+                            adj_wait += wait.tile_probabilities[suit_base + rank_in_suit + 1]
+                    wait_absent_factor = max(0.30, 1.0 - 0.60 * wait_weight)
                     void = player.void_suit.value
                     void_factor = 0.12 if void == tile.suit.value else 1.0
                     retention_factor = _retention_factor(item_evidence, tile.suit.value)
@@ -247,14 +270,22 @@ def _propagate_locations(
                         if expected_counts is not None
                         else 0.0
                     )
-                    # A wait raises the chance that the tile is being held as
-                    # part of a live shape. Dingque and release evidence lower
-                    # it. Every term remains a soft likelihood.
-                    likelihood = void_factor * retention_factor * (
-                        0.35 + 0.65 * suit_weight + 1.5 * wait_weight
-                    ) * max(0.25, 0.55 + 1.4 * occupancy)
+                    likelihood = (
+                        void_factor
+                        * retention_factor
+                        * wait_absent_factor
+                        * (0.35 + 0.65 * suit_weight + 0.35 * adj_wait)
+                        * max(0.25, 0.55 + 1.4 * occupancy)
+                    )
             scores[slot] = prior * max(0.0, likelihood)
-        probabilities = _normalize(scores)
+        free_probs = _normalize(scores)
+        if fixed_sum > 0:
+            probabilities = {
+                slot: (fixed_for_tile.get(slot, 0) + free_unresolved * free_probs[slot]) / location.unresolved_count
+                for slot in LOCATION_ORDER
+            }
+        else:
+            probabilities = free_probs
         updated.append(
             replace(
                 location,
@@ -265,7 +296,7 @@ def _propagate_locations(
             )
         )
 
-    updated = _project_slot_totals(public, tuple(updated))
+    updated = _project_slot_totals(public, tuple(updated), swap_floors=swap_floors)
     return tuple(updated), enumeration_count, enumerated
 
 
@@ -274,17 +305,24 @@ def _propagate_waits(
     locations: tuple[TileLocationBelief, ...],
     structures: tuple[HandStructureBelief, ...],
     waits: tuple[OpponentWaitBelief, ...],
+    evidence: tuple[OpponentDiscardEvidence, ...] = (),
 ) -> tuple[OpponentWaitBelief, ...]:
     location_by_index = {item.tile_index: item for item in locations}
     structures_by_player = {item.player_id: item for item in structures}
+    evidence_by_player = {item.player_id: item for item in evidence}
     result: list[OpponentWaitBelief] = []
     for wait in waits:
         structure = structures_by_player.get(wait.player_id)
+        item_evidence = evidence_by_player.get(wait.player_id)
+        discard_counts = item_evidence.tile_discard_counts if item_evidence is not None else ()
         tile_scores: list[float] = []
         location_name = _relative_location(wait.relative_position)
         for index in range(27):
             old = max(0.0, wait.tile_probabilities[index])
             location = location_by_index.get(index)
+            if location is not None and location.unresolved_count <= 0:
+                tile_scores.append(0.0)
+                continue
             wall_probability = location.probabilities.get("wall", 0.0) if location else 0.0
             own_slot_probability = location.probabilities.get(location_name, 0.0) if location else 0.0
             suit_weight = (
@@ -292,11 +330,12 @@ def _propagate_waits(
                 if structure is not None
                 else 1.0 / 3.0
             )
-            # A wait needs the tile to remain outside the opponent's concealed
-            # hand. Wall probability is the strongest public signal, while a
-            # high own-slot probability suppresses impossible waits softly.
+            # Keep genbutsu (opponent's own discarded tiles) strictly suppressed so
+            # reduced own_slot_probability can never boost a discarded tile's wait risk.
+            discarded = discard_counts[index] if index < len(discard_counts) else 0
+            discard_factor = max(0.02, 0.12 ** discarded) if discarded > 0 else 1.0
             availability = max(0.0, 0.2 + 0.8 * wall_probability + 0.2 * suit_weight - 0.5 * own_slot_probability)
-            tile_scores.append(old * availability)
+            tile_scores.append(old * availability * discard_factor)
         total_old = sum(max(0.0, value) for value in wait.tile_probabilities)
         total_new = sum(tile_scores)
         if total_new > 0.0 and total_old > 0.0:
@@ -332,6 +371,8 @@ def _propagate_hand_types(
 ) -> tuple[HandTypeBelief, ...]:
     waits_by_player = {item.player_id: item for item in waits}
     wall_probability = sum(item.probabilities.get("wall", 0.0) for item in locations) / max(1, len(locations))
+    wall_count = max(0, _wall_count(public))
+    wall_rem_factor = 0.0 if wall_count == 0 else min(0.98, 1.0 - exp(-wall_count / 24.0))
     result: list[HandTypeBelief] = []
     for item in hand_types:
         wait = waits_by_player.get(item.player_id)
@@ -339,7 +380,7 @@ def _propagate_hand_types(
             result.append(item)
             continue
         completion = min(1.0, wait.tenpai_probability * (0.35 + 0.65 * wall_probability))
-        before_wall = min(1.0, completion * max(0.05, min(0.95, 1.0 - _wall_count(public) / 108.0)))
+        before_wall = min(1.0, completion * wall_rem_factor)
         result.append(
             replace(
                 item,
@@ -351,13 +392,19 @@ def _propagate_hand_types(
     return tuple(result)
 
 
-def _project_slot_totals(public: PublicGameState, locations: tuple[TileLocationBelief, ...]) -> tuple[TileLocationBelief, ...]:
+def _project_slot_totals(
+    public: PublicGameState,
+    locations: tuple[TileLocationBelief, ...],
+    *,
+    swap_floors: Mapping[str, tuple[int, ...]] | None = None,
+) -> tuple[TileLocationBelief, ...]:
     target = _slot_targets(public)
     unresolved_total = sum(item.unresolved_count for item in locations)
     target_total = sum(target.values())
     if unresolved_total <= 0 or target_total <= 0:
         return locations
     target = {key: value * unresolved_total / target_total for key, value in target.items()}
+    floors = swap_floors or {}
     projected = list(locations)
     for _ in range(2):
         current = {
@@ -367,11 +414,26 @@ def _project_slot_totals(public: PublicGameState, locations: tuple[TileLocationB
         for index, item in enumerate(projected):
             if item.unresolved_count <= 0:
                 continue
+            fixed = {
+                slot: min(item.unresolved_count, vec[item.tile_index])
+                for slot, vec in floors.items()
+                if vec[item.tile_index] > 0
+            }
+            fixed_sum = min(item.unresolved_count, sum(fixed.values()))
+            free_unres = max(0, item.unresolved_count - fixed_sum)
             scaled = {
                 slot: item.probabilities.get(slot, 0.0) * (target[slot] / current[slot] if current[slot] > 1e-9 else 1.0)
                 for slot in LOCATION_ORDER
             }
-            projected[index] = replace(item, probabilities=_normalize(scaled))
+            norm = _normalize(scaled)
+            if fixed_sum > 0:
+                probs = {
+                    slot: (fixed.get(slot, 0) + free_unres * norm[slot]) / item.unresolved_count
+                    for slot in LOCATION_ORDER
+                }
+            else:
+                probs = norm
+            projected[index] = replace(item, probabilities=probs)
     return tuple(projected)
 
 

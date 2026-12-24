@@ -6,12 +6,18 @@ from decision_core.contract import decision_contract_v1
 from decision_core.opening_assist import compare_openings
 from decision_core.types import DecisionSnapshot
 from decision_strategy.discard import MAX_GAP, discard_rows, select_discard
+from decision_strategy.endgame import enumerate_endgame
 from decision_strategy.opening import opening_scores
 from decision_strategy.projection import assistant_view
 from decision_strategy.tactics import PlayAnalysis, win_choice
 
 
-def recommend(snapshot: DecisionSnapshot, *, openings: list[dict] | None = None) -> dict:
+def recommend(
+    snapshot: DecisionSnapshot,
+    *,
+    openings: list[dict] | None = None,
+    endgame: dict | None = None,
+) -> dict:
     """Return versioned decisions and evidence keyed by legal action ID.
 
     The optional precomputed opening comparison only supplies the simple
@@ -88,13 +94,16 @@ def recommend(snapshot: DecisionSnapshot, *, openings: list[dict] | None = None)
     legacy = rows[0]["action_id"]
     own = snapshot.derived["own_hand_structure"]
     eligible = rows
+    if endgame is None and state.wall_count is not None and state.wall_count <= 12:
+        endgame = enumerate_endgame(snapshot.public)
     if own.void_suit and own.void_tile_count:
         eligible = [r for r in rows if legal[r["action_id"]].action["tile"].endswith(own.void_suit)] or rows
         pick, reason = eligible[0]["action_id"], "clear_void"
     else:
-        pick, reason = select_discard(rows, candidates, mode=assist.recommended_mode)
+        pick, reason = select_discard(rows, candidates, mode=assist.recommended_mode, endgame=endgame)
     result["arbitration"] = {
         "reason": reason, "mode": assist.recommended_mode, "max_gap": MAX_GAP,
+        "endgame_used": bool(isinstance(endgame, dict) and endgame.get("status") == "complete"),
         "gap": round(rows[0]["ev_score"] - rows[1]["ev_score"], 4) if len(rows) > 1 else None,
     }
     ids = [pick] + [r["action_id"] for r in eligible if r["action_id"] != pick]

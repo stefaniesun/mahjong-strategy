@@ -93,20 +93,28 @@ def simulate_big_hand_assist(snapshot: DecisionSnapshot) -> BigHandDecision:
     if endgame is not None:
         risk = max(risk, endgame.max_wait_tile_risk, endgame.multi_ron_risk)
     horizon = 1.0 - (endgame.wall_count / 108.0) if endgame is not None else 0.0
+    rule_cfg = snapshot.public.rule_config.value if snapshot.public.rule_config.value is not None else {}
+    max_fan = float(rule_cfg.get("max_fan", 3) if isinstance(rule_cfg, dict) else 3)
+    pure_suit_fan = min(max_fan, 2.5)
+    seven_pairs_fan = min(max_fan, 2.0)
+    all_triplets_fan = min(max_fan, 1.2)
     routes: list[BigHandRoute] = []
     for index, suit in enumerate(("W", "T", "B")):
         item = pressure.get(suit)
         probability = own_type.pure_suit[index]
         completion = own_type.completion_probability * probability
+        # SuitPressure.defense_value is high when a suit is heavily voided/discarded (safe).
+        # Therefore suit danger scales with (1 - defense_value), not +defense_value.
+        suit_danger = max(0.0, min(1.0, 1.0 - item.defense_value))
         routes.append(
             BigHandRoute(
                 route=f"pure_suit_{suit}",
                 probability=probability,
-                expected_fan=4.0,
+                expected_fan=pure_suit_fan,
                 completion_probability=completion,
                 speed_value=completion * (1.0 - 0.45 * horizon),
-                risk_penalty=risk * (1.0 + 0.35 * item.defense_value),
-                score_value=completion * 4.0 - risk * 0.7,
+                risk_penalty=risk * (1.0 + 0.35 * suit_danger),
+                score_value=completion * pure_suit_fan - risk * 0.7,
                 reasons=_suit_reasons(own_hand, item, suit),
             )
         )
@@ -115,31 +123,31 @@ def simulate_big_hand_assist(snapshot: DecisionSnapshot) -> BigHandDecision:
             BigHandRoute(
                 route="seven_pairs",
                 probability=own_type.seven_pairs,
-                expected_fan=2.0,
+                expected_fan=seven_pairs_fan,
                 completion_probability=own_type.completion_probability * own_type.seven_pairs,
                 speed_value=own_type.completion_probability * own_type.seven_pairs * 0.9,
                 risk_penalty=risk,
-                score_value=own_type.completion_probability * own_type.seven_pairs * 2.0 - risk * 0.55,
+                score_value=own_type.completion_probability * own_type.seven_pairs * seven_pairs_fan - risk * 0.55,
                 reasons=(f"pair_count={own_hand.pair_count}",),
             ),
             BigHandRoute(
                 route="all_triplets",
                 probability=own_type.all_triplets,
-                expected_fan=2.0,
+                expected_fan=all_triplets_fan,
                 completion_probability=own_type.completion_probability * own_type.all_triplets,
                 speed_value=own_type.completion_probability * own_type.all_triplets * 0.75,
                 risk_penalty=risk,
-                score_value=own_type.completion_probability * own_type.all_triplets * 2.0 - risk * 0.6,
+                score_value=own_type.completion_probability * own_type.all_triplets * all_triplets_fan - risk * 0.6,
                 reasons=(f"triplet_count={own_hand.triplet_count}",),
             ),
             BigHandRoute(
                 route="ordinary_fast_win",
                 probability=own_type.ordinary_fast_win,
-                expected_fan=0.8,
+                expected_fan=0.6,
                 completion_probability=own_type.completion_probability * own_type.ordinary_fast_win,
                 speed_value=own_type.completion_probability * own_type.ordinary_fast_win,
                 risk_penalty=risk * 0.75,
-                score_value=own_type.completion_probability * own_type.ordinary_fast_win * 0.8 - risk * 0.35,
+                score_value=own_type.completion_probability * own_type.ordinary_fast_win * 0.6 - risk * 0.35,
                 reasons=(f"shanten={own_hand.shanten}", f"useful_tiles={len(own_hand.useful_tiles)}"),
             ),
         ]

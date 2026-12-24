@@ -61,6 +61,7 @@ def infer_wait_beliefs(
         if public.wall_count.value is not None and public.wall_count.value <= 24:
             tenpai = min(0.96, tenpai + 0.08)
         tile_scores: list[float] = []
+        discard_counts = river_evidence.tile_discard_counts
         for index in range(27):
             tile = Tile.from_index(index)
             if player.void_suit.value == tile.suit.value:
@@ -69,7 +70,12 @@ def infer_wait_beliefs(
             location = locations[index]
             remaining = max(0.0, float(location.unresolved_count))
             suit_weight = structure.suit_distribution[SUITS.index(tile.suit)]
-            tile_scores.append(remaining * (0.25 + suit_weight))
+            # Genbutsu / own-discard evidence: a player who already discarded tile T
+            # is far less likely to be waiting on T (soft decay, never hard zero because
+            # Sichuan Mahjong allows wait-changes without permanent furiten).
+            discarded = discard_counts[index] if index < len(discard_counts) else 0
+            discard_factor = max(0.02, 0.12 ** discarded) if discarded > 0 else 1.0
+            tile_scores.append(remaining * (0.25 + suit_weight) * discard_factor)
         total = sum(tile_scores)
         probabilities = tuple(score / total * tenpai for score in tile_scores) if total else (0.0,) * 27
         changed = min(

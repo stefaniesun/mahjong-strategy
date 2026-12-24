@@ -216,9 +216,10 @@ class DecisionReviewSession:
                 "melds": [m.to_dict() for m in player.melds.value],
             })
         opening = compare_openings(snapshot)
-        strategy = recommend(snapshot, openings=opening)
+        enumeration = enumerate_endgame(snapshot.public)
+        strategy = recommend(snapshot, openings=opening, endgame=enumeration)
         position = Position(view, snapshot.to_dict(), opening, strategy, session._ground_truth_snapshot(),
-                            enumeration=enumerate_endgame(snapshot.public))
+                            enumeration=enumeration)
         self.positions[position_id] = position
         return position
 

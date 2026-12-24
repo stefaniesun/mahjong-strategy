@@ -8,6 +8,7 @@ from engine.tiles import SUITS, Tile, tile_to_str
 
 
 LOCATION_ORDER = ("wall", "next", "across", "previous")
+RELATIVE_TO_SLOT = {1: "next", 2: "across", 3: "previous"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,16 +49,83 @@ class TileLocationBelief:
         }
 
 
-def infer_tile_location_beliefs(public: PublicGameState) -> tuple[TileLocationBelief, ...]:
-    """Infer unresolved tile locations from public counts and dingque slots.
+def compute_swap_floors_by_slot(public: PublicGameState) -> dict[str, tuple[int, ...]]:
+    """Deterministic lower bound on tiles known to remain in the swap recipient's hand.
 
-    This is a conservative prior. It never claims an exact opponent holding.
-    Later opponent-hand inference can update the same structured objects with
-    evidence from discard sequences and candidate hand shapes.
+    Uses only the perspective player's own swapped-out tiles and public events/melds/rivers
+    of the recipient seat (zero hidden-state leakage).
     """
+    if public.phase.value != "play":
+        return {}
+    direction = public.swap_direction.value
+    if direction is None:
+        return {}
+    actor = public.perspective_player
+    if actor >= len(public.swap_choices):
+        return {}
+    own_swap = public.swap_choices[actor]
+    if own_swap.status is ObservationStatus.UNKNOWN or not own_swap.value:
+        return {}
+    recipient_id = (actor - int(direction)) % 4
+    if recipient_id == actor:
+        return {}
+    recipient = next((p for p in public.players if p.player_id == recipient_id), None)
+    if recipient is None:
+        return {}
+    slot = RELATIVE_TO_SLOT.get(recipient.relative_position)
+    if slot is None:
+        return {}
+
+    floor = [0] * 27
+    for tile_text in own_swap.value:
+        floor[_tile_index(tile_text)] += 1
+
+    # Subtract tiles publicly released by the recipient (events include claimed discards)
+    river = tuple(recipient.river.value or ())
+    event_discards = tuple(
+        e.tile for e in public.events
+        if e.kind == "discard" and e.player_id == recipient_id and e.tile and e.sequence is not None
+    )
+    discards = event_discards if len(event_discards) >= len(river) else river
+    for tile_text in discards:
+        floor[_tile_index(tile_text)] -= 1
+
+    for meld in recipient.melds.value or ():
+        if not meld.tiles:
+            continue
+        idx = _tile_index(meld.tiles[0])
+        if meld.kind == "pong":
+            from_hand = 2
+        elif not meld.exposed:
+            from_hand = 4
+        else:
+            from_hand = 3
+        floor[idx] -= from_hand
+
+    for event in public.events:
+        if event.kind == "rob_kong" and event.from_player == recipient_id and event.tile:
+            floor[_tile_index(event.tile)] -= 1
+
+    floor = [max(0, c) for c in floor]
+    concealed = recipient.concealed_count.value
+    if not any(floor) or (concealed is not None and sum(floor) > int(concealed)):
+        return {}
+    return {slot: tuple(floor)}
+
+
+def infer_tile_location_beliefs(public: PublicGameState) -> tuple[TileLocationBelief, ...]:
+    """Infer unresolved tile locations from public counts, dingque slots, and swap floors."""
 
     visible = _visible_counts(public)
     hidden_slots = _hidden_slots(public)
+    swap_floors = compute_swap_floors_by_slot(public)
+    # Clamp swap floors to unresolved counts so inconsistent inputs never violate conservation.
+    clamped_floors: dict[str, list[int]] = {}
+    for slot, vec in swap_floors.items():
+        if slot in hidden_slots:
+            clamped_floors[slot] = [min(vec[i], max(0, 4 - min(4, visible[i]))) for i in range(27)]
+    floor_totals = {slot: sum(vec) for slot, vec in clamped_floors.items()}
+
     result: list[TileLocationBelief] = []
     for index in range(27):
         tile = Tile.from_index(index)
@@ -74,25 +142,40 @@ def infer_tile_location_beliefs(public: PublicGameState) -> tuple[TileLocationBe
             confidence = 0.0
             evidence = ("concealed slot sizes are unavailable",)
         else:
-            # Keep a stable four-location schema even after a player has won
-            # and therefore no longer contributes a concealed slot. Missing
-            # locations receive zero weight instead of disappearing from the
-            # posterior object.
+            fixed_for_tile = {
+                slot: clamped_floors[slot][index]
+                for slot in clamped_floors
+                if clamped_floors[slot][index] > 0
+            }
+            fixed_sum = min(unresolved, sum(fixed_for_tile.values()))
+            free_unresolved = max(0, unresolved - fixed_sum)
+
             weights = {location: 0.0 for location in LOCATION_ORDER}
             weights["wall"] = max(0.0, float(public.wall_count.value or 0))
             for location, player in hidden_slots.items():
                 void = player.void_suit.value if player.void_suit.status is not ObservationStatus.UNKNOWN else None
                 suit_factor = 0.18 if void == tile.suit.value else 1.0
-                weights[location] = max(0.0, float(player.concealed_count.value or 0)) * suit_factor
+                free_cap = max(0.0, float(player.concealed_count.value or 0) - float(floor_totals.get(location, 0)))
+                weights[location] = free_cap * suit_factor
             total = sum(weights.values())
-            probabilities = (
+            free_probs = (
                 {location: weight / total for location, weight in weights.items()}
                 if total > 0.0
                 else {location: 0.25 for location in LOCATION_ORDER}
             )
-            status = ObservationStatus.ESTIMATED
-            confidence = 0.55 if total > 0.0 else 0.0
-            evidence = ("public count and dingque slot prior",)
+            if fixed_sum > 0:
+                probabilities = {
+                    location: (fixed_for_tile.get(location, 0) + free_unresolved * free_probs[location]) / unresolved
+                    for location in LOCATION_ORDER
+                }
+                status = ObservationStatus.OBSERVED if free_unresolved == 0 else ObservationStatus.ESTIMATED
+                confidence = 1.0 if free_unresolved == 0 else min(0.95, 0.55 + 0.4 * (fixed_sum / unresolved))
+                evidence = ("public count and dingque slot prior", "known swap holding floor")
+            else:
+                probabilities = free_probs
+                status = ObservationStatus.ESTIMATED
+                confidence = 0.55 if total > 0.0 else 0.0
+                evidence = ("public count and dingque slot prior",)
         result.append(
             TileLocationBelief(
                 tile_index=index,
@@ -124,9 +207,6 @@ def _visible_counts(public: PublicGameState) -> list[int]:
     own = next(player for player in public.players if player.relative_position == 0)
     for event in public.events:
         if event.kind in {"discard", "self_draw", "rob_kong"} and event.tile is not None:
-            # Discards are already counted from rivers. Win tiles are included
-            # only when they are not already represented by the perspective
-            # player's observed concealed hand.
             if event.kind != "discard":
                 if (
                     event.kind == "self_draw"
@@ -142,12 +222,9 @@ def _visible_counts(public: PublicGameState) -> list[int]:
 def _hidden_slots(public: PublicGameState) -> dict[str, object]:
     by_relative: dict[str, object] = {}
     for player in public.players:
-        # A won player's concealed hand remains unknown unless the public
-        # adapter explicitly supplies a revealed hand. Their known hand size
-        # still occupies tile slots and must participate in conservation.
         if player.relative_position == 0:
             continue
-        relative = {1: "next", 2: "across", 3: "previous"}.get(player.relative_position)
+        relative = RELATIVE_TO_SLOT.get(player.relative_position)
         if relative is not None and player.concealed_count.status is not ObservationStatus.UNKNOWN:
             by_relative[relative] = player
     return by_relative

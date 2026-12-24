@@ -91,33 +91,32 @@ def build_decision_snapshot(
     locations = joint.tile_locations
     waits = joint.waits
     hand_types = joint.hand_types
-    # The joint pass can alter wait risk and tile availability. Rebuild action
-    # consequences and strategy components from the propagated beliefs so all
-    # downstream consumers see one coherent posterior.
-    candidates = build_discard_candidate_table(
-        public,
-        tile_locations=locations,
-        opponent_waits=waits,
-        contract=contract,
-    )
-    endgame = analyze_endgame(
-        public,
-        waits=waits,
-        tile_locations=locations,
-        candidates=candidates,
-        chain_depth=joint.trace.depth,
-        confidence=joint.trace.confidence,
-    )
-    strategy = derive_strategy_context(
-        public,
-        candidates=candidates,
-        opponent_waits=waits,
-        hand_types=hand_types,
-        suit_pressure=pressure,
-        own_hand=own_hand,
-        endgame=endgame,
-    )
-    importance = assess_decision_importance(public, candidates, strategy)
+    # Only rebuild action consequences when the joint pass actually ran propagation steps.
+    if joint.steps:
+        candidates = build_discard_candidate_table(
+            public,
+            tile_locations=locations,
+            opponent_waits=waits,
+            contract=contract,
+        )
+        endgame = analyze_endgame(
+            public,
+            waits=waits,
+            tile_locations=locations,
+            candidates=candidates,
+            chain_depth=joint.trace.depth,
+            confidence=joint.trace.confidence,
+        )
+        strategy = derive_strategy_context(
+            public,
+            candidates=candidates,
+            opponent_waits=waits,
+            hand_types=hand_types,
+            suit_pressure=pressure,
+            own_hand=own_hand,
+            endgame=endgame,
+        )
+        importance = assess_decision_importance(public, candidates, strategy)
     # A tail state with credible multi-opponent wait risk upgrades itself to
     # the deep budget even when the first importance pass was conservative.
     if endgame.deep_analysis_required and joint.trace.budget != "deep":
