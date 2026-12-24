@@ -799,6 +799,94 @@ def test_classic_2t_vs_5t_vs_9t_dead_wait_beats_isolated_terminal_trap():
     assert rec["arbitration"]["reason"] == "exact_endgame_dead_wait_safety"
 
 
+def test_classic_puzzle5_isolated_suit_conservation_survives_world_limit():
+    """Exact reproduction of classic Sichuan Mahjong puzzle #5 (Y: 11 22 33 44 666 88, 13 < 14):
+    - Hero (seat 0, void W): 5T*3 + 22 34 678 9999.
+    - Across & Upper (seats 2, 3) are BOTH void TIAO and still live -> 3-seat joint enumeration hits `worlds` limit!
+    - Single-suit isolation analysis STILL fires in <1ms and proves:
+      * Right (seat 1, void W, 13 concealed) is the sole opponent who can hold TIAO;
+      * Unseen TIAO == 13 == Right's concealed count (`pure_zero_wall_outs`: pure TIAO leaves 0 wall outs);
+      * If Right really holds pure TIAO, Right waits exactly ['1T', '4T', '6T', '8T'] (4-fan 龙七对 on 6T!),
+        while 2T is 0% deal-in!
+    - Also verifies `recommend()` picks discard 2T after ponging 5T, and an-kong 9T when kong is legal.
+    """
+    def pong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.PONG, (t, t, t), exposed=True)
+
+    def make_hand(c: list[str], m: list[Meld]) -> Hand:
+        h = Hand.from_strings(c)
+        for x in m:
+            h.add_meld(x)
+        return h
+
+    h0 = make_hand(["2T", "2T", "3T", "4T", "6T", "7T", "8T", "9T", "9T", "9T", "9T"], [pong("5T")])
+    h1 = make_hand(["1T", "1T", "2T", "3T", "4T", "6T", "8T", "1B", "2B", "3B", "7B", "8B", "9B"], [])
+    h2 = make_hand(["1W", "2W", "3W", "4W", "5W", "7W", "8W", "9W", "5B", "5B"], [pong("4B")])
+    h3 = make_hand(["1W", "2W", "3W", "7W"], [pong("6W"), pong("2B"), pong("8B")])
+
+    rest = full_wall()
+    for h in (h0, h1, h2, h3):
+        for t in h.tiles():
+            rest.remove(t)
+        for m in h.melds:
+            for t in m.tiles:
+                rest.remove(t)
+    river_tiao_needed = ["1T", "1T", "3T", "4T", "5T", "7T", "7T", "7T", "8T"]
+    river_forced = []
+    for code in river_tiao_needed:
+        t = parse_tile(code)
+        rest.remove(t)
+        river_forced.append(t)
+    rem_tiaos = [t for t in rest if t.suit is Suit.TIAO]
+    rem_other = [t for t in rest if t.suit is not Suit.TIAO]
+    wall = (rem_tiaos + rem_other)[:6]
+    for t in wall:
+        rest.remove(t)
+    rivers = [river_forced + rest[0::4], rest[1::4], rest[2::4], rest[3::4]]
+
+    state = GameState(
+        hands=[h0, h1, h2, h3],
+        wall=wall,
+        phase="play",
+        current_player=0,
+        rivers=rivers,
+        void_suits=[Suit.WAN, Suit.WAN, Suit.TIAO, Suit.TIAO],
+        won=[False, False, False, False],
+        win_order=[],
+    )
+    legal_discards = [{"kind": "discard", "tile": t} for t in sorted({"2T", "3T", "4T", "6T", "7T", "8T", "9T"})]
+    snap = build_decision_snapshot(state, 0, legal_actions=legal_discards)
+    eg = enumerate_endgame(snap.public)
+    assert eg is not None
+    assert eg["status"] == "limit"
+    assert "isolated_suits" in eg and len(eg["isolated_suits"]) == 1
+    iso = eg["isolated_suits"][0]
+    assert iso["seat"] == 1 and iso["suit"] == "T"
+    assert iso["unseen_suit_count"] == 13 and iso["target_hidden_count"] == 13
+    assert iso["pure_suit_status"] == "pure_zero_wall_outs"
+    assert iso["pure_suit_wall_outs"] == 0
+    assert iso["pure_suit_waits"] == ["1T", "4T", "6T", "8T"]
+    assert iso["pure_suit_max_fan"] == 4
+    assert iso["pure_suit_dealin_prob"]["6T"] == pytest.approx(1.0)
+    assert "2T" not in iso["pure_suit_dealin_prob"]
+
+    from decision_strategy import recommend
+    rec = recommend(snap, endgame=eg)
+    id_to_act = {c.action_id: c.action for c in snap.candidates["table"].candidates}
+    assert id_to_act[rec["recommended_action_ids"][0]] == {"kind": "discard", "tile": "2T"}
+
+    # When 9T concealed kong is legal, recommends an-kong 9T immediately!
+    snap_k = build_decision_snapshot(
+        state, 0, legal_actions=[{"kind": "kong", "tile": "9T", "kong_kind": "concealed"}] + legal_discards
+    )
+    rec_k = recommend(snap_k, endgame=eg)
+    id_to_act_k = {c.action_id: c.action for c in snap_k.candidates["table"].candidates}
+    assert rec_k["source"] == "kong"
+    assert id_to_act_k[rec_k["recommended_action_ids"][0]] == {"kind": "kong", "tile": "9T", "kong_kind": "concealed"}
+
+
+
 
 
 

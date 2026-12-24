@@ -231,6 +231,17 @@ function unreadyBanner() {
     const opp=names[e.next_draw_seat];
     parts.push(`<div class="danger-banner"><div><span class="badge-danger">高危自摸预警</span> <b>${opp}</b></div><p>尾局精确枚举：若放过牌墙，${opp} 下巡摸牌自摸概率达 <b>${pct(e.next_draw_zimo_prob,0)}</b>${view.wall===1?"（海底牌）":""}！</p></div>`);
   }
+  for (const iso of (e.isolated_suits || [])) {
+    const opp=names[iso.seat], sName=suits[iso.suit], vWho=(iso.void_seats||[]).map(s=>names[s]).join("、");
+    if (iso.pure_suit_status==="impossible_insufficient_tiles") {
+      parts.push(`<div class="iso-banner"><div><span class="badge-iso">单门守恒 · 非清一色</span> <b>${opp}（${sName}）</b></div><p>${vWho}均缺${sName}，未见${sName}仅 ${iso.unseen_suit_count} 张 &lt; ${opp}暗牌 ${iso.target_hidden_count} 张，已证${opp}<b>绝非${sName}清一色</b>。</p></div>`);
+    } else if (iso.pure_suit_status==="pure_zero_wall_outs") {
+      const waits=(iso.pure_suit_waits||[]).map(tileName).join("、");
+      parts.push(`<div class="iso-banner"><div><span class="badge-iso">单门守恒</span> <b>${opp}（${sName}）</b></div><p>${vWho}均缺${sName}，未见${sName}恰好 ${iso.unseen_suit_count} 张 = ${opp}暗牌 ${iso.target_hidden_count} 张（${iso.unseen_suit_count} &lt; ${iso.target_hidden_count+1}）：若做${sName}清一色则牌墙 0 张活${sName}（大概率非清一色）；若真为清一色，必听 <b>${waits}</b>（最高 ${iso.pure_suit_max_fan} 番）。</p></div>`);
+    } else if (iso.pure_suit_status==="pure_unready") {
+      parts.push(`<div class="iso-banner"><div><span class="badge-iso">单门守恒</span> <b>${opp}（${sName}）</b></div><p>${vWho}均缺${sName}，未见 ${iso.unseen_suit_count} 张${sName}对${opp}暗牌 ${iso.target_hidden_count} 张<b>无任何清一色听牌组合</b>（若做清一色必无叫）。</p></div>`);
+    }
+  }
   return parts.join("");
 }
 function enumerationPanel(explain=false) {
@@ -321,6 +332,7 @@ function opponentsPanel() {
   const lookup=(key,id)=>ctx[key].find(r=>r.player_id===id);
   const unreadySeats=ctx.endgame_enumeration?.proven_unready_seats || [];
   const allTraps=ctx.endgame_enumeration?.pong_traps || [];
+  const allIso=ctx.endgame_enumeration?.isolated_suits || [];
   const data=view.seats.slice(1).map(s=>{
     const id=s.seat;
     const w=lookup("opponent_wait",id), b=lookup("opponent_hand_type",id), st=lookup("opponent_hand_structure",id), ev=lookup("opponent_discard_evidence",id);
@@ -331,12 +343,23 @@ function opponentsPanel() {
     const retained=Object.values(suits).filter((_,i)=>ev.early_suit_retention[i]===1);
     const known=s.melds.filter(m=>!m.exposed&&m.tiles.length).map(m=>tileName(m.tiles[0])).join("、");
     const seatTraps=allTraps.filter(t=>t.seat===id);
+    const seatIso=allIso.filter(x=>x.seat===id);
+    const isoNote=seatIso.map(iso=>{
+      const sName=suits[iso.suit];
+      if (iso.pure_suit_status==="impossible_insufficient_tiles")
+        return `<div class="iso-banner compact"><p>单门守恒：未见${sName}仅 ${iso.unseen_suit_count} 张 &lt; 暗牌 ${iso.target_hidden_count} 张，<b>绝非${sName}清一色</b>。</p></div>`;
+      if (iso.pure_suit_status==="pure_zero_wall_outs")
+        return `<div class="iso-banner compact"><p>单门守恒：未见${sName} ${iso.unseen_suit_count} 张 = 暗牌数，若做清一色则牌墙 0 活张且必听 <b>${(iso.pure_suit_waits||[]).map(tileName).join("、")}</b>（最高 ${iso.pure_suit_max_fan} 番）。</p></div>`;
+      if (iso.pure_suit_status==="pure_unready")
+        return `<div class="iso-banner compact"><p>单门守恒：未见 ${iso.unseen_suit_count} 张${sName}无法组成清一色听牌（若做清一色必无叫）。</p></div>`;
+      return "";
+    }).join("");
     const unreadyNote=isProvenUnready
       ? `<div class="unready-banner compact"><p>残局牌池守恒证明该家当前 <b>0 种听牌组合</b>，点炮风险 0%（启发式原估 ${pct(w.tenpai_probability)}）。</p>${
           seatTraps.length ? `<div class="pong-warn">⚠ 防喂碰进听：打出 ${seatTraps.map(t=>`${tileName(t.tile)}（${pct(t.prob,0)}${t.post_waits?.length?" → 听 "+t.post_waits.map(tileName).join("、"):""}）`).join("、")} 会让该家碰牌直接进听。</div>` : ""
         }</div>`
       : "";
-    return head+unreadyNote+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌",isProvenUnready?"0% · 未听":pct(w.tenpai_probability)],["换听",isProvenUnready?"0%":pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
+    return head+unreadyNote+isoNote+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌",isProvenUnready?"0% · 未听":pct(w.tenpai_probability)],["换听",isProvenUnready?"0%":pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
       grid(["花色","弃出","暗手占比","清一色倾向"],Object.values(suits).map((name,i)=>[name,ev.suit_counts[i],pct(st.suit_distribution[i]),pct(b.pure_suit[i])]))+
       hint(`手切 ${ev.tedashi_count} 次 · 摸切 ${ev.tsumogiri_count} 次 · 重复打出 ${ev.repeated_tile_count} 次`)+
       (retained.length && ev.discard_count>=4?hint(`前 ${Math.min(6,ev.discard_count)} 次出牌没有打过${retained.join("、")}。`):"")+

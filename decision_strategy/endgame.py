@@ -938,6 +938,142 @@ def _evaluate_legal_pong(
     }
 
 
+def _isolated_suit_analysis(
+    state: AssistantState,
+    supply: np.ndarray,
+) -> list[dict]:
+    """Exact <1ms single-suit conservation check when two opponents are void in the same suit.
+
+    Even when 3 live opponents have too many combined worlds for full joint enumeration,
+    if two opponents share a void suit S, only the single remaining live opponent + wall can
+    hold suit S. This immediately proves:
+      - `impossible_insufficient_tiles` when unseen(S) < opp.hidden_count (cannot be pure S);
+      - `pure_zero_wall_outs` when unseen(S) == opp.hidden_count (pure S leaves 0 wall tiles,
+        e.g. `13 < 14`, plus exact pure-S waits & max fan if they really are pure S!);
+      - `pure_unready` when unseen(S) <= opp.hidden_count + 3 yet 0 pure-S tenpai hands exist;
+      - `pure_bounded` when 1 <= unseen(S) - opp.hidden_count <= 3 (exact pure-S wait distribution).
+    """
+    opponents = state.opponents()
+    if len(opponents) != 3:
+        return []
+    rules = state.rule_config
+    results: list[dict] = []
+    for suit_code, s_idx in _SUIT_TO_IDX.items():
+        void_opps = [p for p in opponents if p.void_suit == suit_code]
+        non_void_opps = [p for p in opponents if p.void_suit != suit_code]
+        if len(void_opps) != 2 or len(non_void_opps) != 1:
+            continue
+        target = non_void_opps[0]
+        if target.won:
+            continue
+        # If target already exposed a meld outside suit_code, target is obviously not pure suit_code.
+        if any(m.tile[-1] != suit_code for m in target.melds):
+            continue
+        suit_counts = [int(supply[s_idx * 9 + r]) for r in range(9)]
+        unseen_total = sum(suit_counts)
+        hidden = target.hidden_count
+        void_seats = [p.seat for p in void_opps]
+        if unseen_total < hidden:
+            results.append({
+                "seat": target.seat,
+                "suit": suit_code,
+                "void_seats": void_seats,
+                "unseen_suit_count": unseen_total,
+                "target_hidden_count": hidden,
+                "pure_suit_possible": False,
+                "pure_suit_status": "impossible_insufficient_tiles",
+                "pure_suit_wall_outs": 0,
+                "pure_suit_waits": [],
+                "pure_suit_max_fan": 0,
+                "pure_suit_dealin_prob": {},
+            })
+            continue
+        slack = unseen_total - hidden
+        if slack > 3:
+            continue
+
+        # Enumerate all exact pure-suit hands of size `hidden` drawn from `suit_counts` (slack in 0..3).
+        target_melds = _engine_melds(target)
+        vs = None if target.void_suit is None else Tile.from_index(_SUIT_TO_IDX[target.void_suit] * 9).suit
+        active_ranks = [r for r in range(9) if suit_counts[r] > 0]
+        drop_combos: list[list[int]] = []
+
+        def _enum_drops(pos: int, rem_drop: int, cur: list[int]) -> None:
+            if rem_drop == 0:
+                drop_combos.append(cur.copy())
+                return
+            if pos == len(active_ranks):
+                return
+            r = active_ranks[pos]
+            for take in range(min(suit_counts[r], rem_drop) + 1):
+                cur[r] = take
+                _enum_drops(pos + 1, rem_drop - take, cur)
+            cur[r] = 0
+
+        _enum_drops(0, slack, [0] * 9)
+
+        total_weight = 0.0
+        wait_weights: dict[int, float] = {}
+        max_fan = 0
+        tenpai_hands = 0
+        for dropped in drop_combos:
+            kept9 = [suit_counts[r] - dropped[r] for r in range(9)]
+            c27 = [0] * 27
+            for r in range(9):
+                c27[s_idx * 9 + r] = kept9[r]
+            h = Hand(counts=c27, melds=list(target_melds))
+            ws = [wt.index for wt in ting_tiles(h, void_suit=vs) if wt.index // 9 == s_idx]
+            if not ws:
+                continue
+            tenpai_hands += 1
+            # Hypergeometric multiplicity: prod_r C(suit_counts[r], dropped[r])
+            mult = 1.0
+            for r in range(9):
+                n, k = suit_counts[r], dropped[r]
+                if k == 1:
+                    mult *= n
+                elif k == 2:
+                    mult *= n * (n - 1) / 2.0
+                elif k == 3:
+                    mult *= n * (n - 1) * (n - 2) / 6.0
+            total_weight += mult
+            for wt in ws:
+                wait_weights[wt] = wait_weights.get(wt, 0.0) + mult
+                trial = Hand(counts=list(c27), melds=list(target_melds))
+                trial.add(Tile.from_index(wt))
+                fan = calculate_fan(trial, WinContext(self_draw=False), rules).fan
+                if fan > max_fan:
+                    max_fan = fan
+
+        if tenpai_hands == 0:
+            status = "pure_unready"
+            dealin_map = {}
+            waits_list = []
+        else:
+            status = "pure_zero_wall_outs" if slack == 0 else "pure_bounded"
+            dealin_map = {
+                ttext(wt): round(w / total_weight, 4)
+                for wt, w in sorted(wait_weights.items(), key=lambda kv: (-kv[1], kv[0]))
+            }
+            waits_list = [ttext(wt) for wt in sorted(wait_weights)]
+
+        results.append({
+            "seat": target.seat,
+            "suit": suit_code,
+            "void_seats": void_seats,
+            "unseen_suit_count": unseen_total,
+            "target_hidden_count": hidden,
+            "pure_suit_possible": tenpai_hands > 0,
+            "pure_suit_status": status,
+            "pure_suit_wall_outs": slack,
+            "pure_suit_tenpai_hands": tenpai_hands,
+            "pure_suit_waits": waits_list,
+            "pure_suit_max_fan": max_fan,
+            "pure_suit_dealin_prob": dealin_map,
+        })
+    return results
+
+
 def _summary(
     public: PublicGameState,
     state: AssistantState,
@@ -1124,6 +1260,7 @@ def enumerate_endgame(public: PublicGameState, limits: EnumerationLimits = Enume
         _tighten_unconditional_caps(players, supply, mandatory, free, idx)
         for idx in range(len(players))
     ]
+    isolated_suits = _isolated_suit_analysis(state, supply)
     proven_unready_indices: set[int] = set()
     try:
         domains: list[_Domain] = []
@@ -1131,7 +1268,10 @@ def enumerate_endgame(public: PublicGameState, limits: EnumerationLimits = Enume
             domain = _domain(state, player, cap, floor, limits)
             if not len(domain.hands):
                 if player.won:
-                    return {"status": "no_match"}
+                    res_nm: dict = {"status": "no_match"}
+                    if isolated_suits:
+                        res_nm["isolated_suits"] = isolated_suits
+                    return res_nm
                 proven_unready_indices.add(idx)
             domains.append(domain)
 
@@ -1145,11 +1285,17 @@ def enumerate_endgame(public: PublicGameState, limits: EnumerationLimits = Enume
                     if not d.player.won and not _compatible_with_won_seats(d, won_domains, supply):
                         proven_unready_indices.add(idx)
                 if not proven_unready_indices:
-                    return {"status": "no_match"}
+                    res_nm2: dict = {"status": "no_match"}
+                    if isolated_suits:
+                        res_nm2["isolated_suits"] = isolated_suits
+                    return res_nm2
         elif not proven_unready_indices:
             indices = _join(domains, supply, limits)
             if not len(indices):
-                return {"status": "no_match"}
+                res_nm3: dict = {"status": "no_match"}
+                if isolated_suits:
+                    res_nm3["isolated_suits"] = isolated_suits
+                return res_nm3
 
         if proven_unready_indices:
             # Replace proven-unready live domains with their general concealed-hand domains so we can
@@ -1168,7 +1314,7 @@ def enumerate_endgame(public: PublicGameState, limits: EnumerationLimits = Enume
                 # Even if full unready joint enumeration exceeds budget or the unready player still
                 # holds a void-suit tile, never discard the mathematically proven unready fact!
                 unready_seats = [players[idx].seat for idx in sorted(proven_unready_indices)]
-                return {
+                res_ur: dict = {
                     "status": "unready_detected",
                     "proven_unready_seats": unready_seats,
                     "seats": [
@@ -1189,11 +1335,17 @@ def enumerate_endgame(public: PublicGameState, limits: EnumerationLimits = Enume
                     "pong_into_tenpai_by_seat": {},
                     "pong_traps": [],
                 }
+                if isolated_suits:
+                    res_ur["isolated_suits"] = isolated_suits
+                return res_ur
     except _Limit as exc:
-        return {"status": "limit", "reason": str(exc), "limit": limits.worlds}
+        res_lim: dict = {"status": "limit", "reason": str(exc), "limit": limits.worlds}
+        if isolated_suits:
+            res_lim["isolated_suits"] = isolated_suits
+        return res_lim
     ev_rows = analyze_opponent_discard_evidence(public) if limits.use_behavioral_likelihood else ()
     contexts_by_seat = {row.player_id: row.discard_contexts for row in ev_rows if row.discard_contexts}
-    return _summary(
+    out = _summary(
         public,
         state,
         domains,
@@ -1202,3 +1354,6 @@ def enumerate_endgame(public: PublicGameState, limits: EnumerationLimits = Enume
         discard_contexts_by_seat=contexts_by_seat,
         use_behavioral_likelihood=limits.use_behavioral_likelihood,
     )
+    if isolated_suits:
+        out["isolated_suits"] = isolated_suits
+    return out
