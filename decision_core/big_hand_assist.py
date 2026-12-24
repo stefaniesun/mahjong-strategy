@@ -333,6 +333,12 @@ def _recommend_actions(
             # entire improvement distribution. Keep the existing risk weight.
             draw = candidate.future.wall_draw_probability or 0.0
             return (-distance, draw - 2.0 * risk, useful, -candidate.action_id)
+        if preserve_route and route.startswith("pure_suit_"):
+            # A single-way route already decided the target suit. Within that
+            # suit constraint, keep the widest live wait and its draw/risk
+            # balance instead of letting low risk alone choose a narrow wait.
+            draw = candidate.future.wall_draw_probability or 0.0
+            return (-distance, draw - 2.0 * risk, useful, -candidate.action_id)
         tile = str(candidate.action.get("tile", ""))
         route_penalty = 0.0
         if route.startswith("pure_suit_"):

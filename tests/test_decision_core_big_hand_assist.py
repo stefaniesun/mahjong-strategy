@@ -143,6 +143,24 @@ def test_expected_route_score_uses_configured_base_score():
     assert score_three == pytest.approx(score_one * 3.0)
 
 
+def test_single_way_keeps_widest_same_suit_wait_when_every_discard_is_target_suit():
+    game = Game(seed=245)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.BING, Suit.TIAO, Suit.TIAO, Suit.WAN]
+    state.hands[0] = Hand.from_strings("1T 3T 4T 4T".split())
+    state.hands[0].add_meld(Meld(MeldKind.KONG, (parse_tile("9T"),) * 4, exposed=True, from_player=1))
+    state.hands[0].add_meld(Meld(MeldKind.KONG, (parse_tile("6T"),) * 4, exposed=True, from_player=3))
+    state.hands[0].add_meld(Meld(MeldKind.PONG, (parse_tile("5T"),) * 3, exposed=True, from_player=3))
+    state.last_drawn[0] = parse_tile("4T")
+    state.wall = state.wall[:34]
+    snapshot = build_decision_snapshot(state, 0, legal_actions=game.legal_actions(0))
+    own = snapshot.derived["own_hand_structure"]
+    ids = _recommend_actions(snapshot.candidates["table"], "pure_suit_T", own, preserve_route=True)
+    assert snapshot.candidates["table"].by_action_id(ids[0]).action["tile"] == "1T"
+
+
 def test_fast_win_compares_draws_and_risk_even_after_void_is_cleared():
     snapshot = _dealer_opening()
     table = snapshot.candidates["table"]

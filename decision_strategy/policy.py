@@ -105,11 +105,20 @@ def recommend(
             if action_id in legal and legal[action_id].kind == "discard"
         ]
         if assist.single_way and assist.recommended_mode == "pursue_big_hand" and route_ids:
-            # A high-confidence one-way route is a deliberate route choice.
-            # Let it override the legacy tie-breaker while keeping every
-            # candidate and its old score visible in the review table.
-            pick, reason = route_ids[0], "single_way_big_hand"
-            eligible = [r for r in rows if r["action_id"] in route_ids] or rows
+            # A high-confidence one-way route constrains the suit first. Once
+            # that constraint is satisfied, retain the established discard EV
+            # order so a 6-out 1T wait still beats a 3-out 3T wait.
+            target = assist.recommended_route[-1] if assist.recommended_route.startswith("pure_suit_") else None
+            route_candidates = [
+                candidate for candidate in candidates
+                if candidate.kind == "discard"
+                and (target is None or not str(candidate.action.get("tile", "")).endswith(target))
+            ]
+            if not route_candidates:
+                route_candidates = [candidate for candidate in candidates if candidate.kind == "discard"]
+            allowed_ids = {candidate.action_id for candidate in route_candidates}
+            eligible = [r for r in rows if r["action_id"] in allowed_ids] or rows
+            pick, reason = eligible[0]["action_id"], "single_way_big_hand_wait_priority"
         else:
             pick, reason = select_discard(rows, candidates, mode=assist.recommended_mode, endgame=endgame)
     result["arbitration"] = {

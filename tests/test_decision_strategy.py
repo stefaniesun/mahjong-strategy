@@ -269,4 +269,30 @@ def test_policy_single_way_route_keeps_target_suit_when_off_suit_discards_exist(
     table = snap.candidates["table"]
     first_tile = table.by_action_id(advice["recommended_action_ids"][0]).action["tile"]
     assert first_tile.endswith("W")
-    assert advice["arbitration"]["reason"] == "single_way_big_hand"
+    assert advice["arbitration"]["reason"] == "single_way_big_hand_wait_priority"
+
+
+def test_policy_single_way_uses_legacy_wait_ev_within_target_suit(monkeypatch):
+    game = Game(seed=245)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.BING, Suit.TIAO, Suit.TIAO, Suit.WAN]
+    state.hands[0] = Hand.from_strings("1T 3T 4T 4T".split())
+    state.hands[0].add_meld(Meld(MeldKind.KONG, (parse_tile("9T"),) * 4, exposed=True, from_player=1))
+    state.hands[0].add_meld(Meld(MeldKind.KONG, (parse_tile("6T"),) * 4, exposed=True, from_player=3))
+    state.hands[0].add_meld(Meld(MeldKind.PONG, (parse_tile("5T"),) * 3, exposed=True, from_player=3))
+    state.last_drawn[0] = parse_tile("4T")
+    state.wall = state.wall[:34]
+    snap = snapshot(game)
+    monkeypatch.setattr(
+        "decision_strategy.policy.PlayAnalysis.discards",
+        lambda self: [
+            {"index": parse_tile("1T").index, "ev_score": 4.15},
+            {"index": parse_tile("4T").index, "ev_score": 3.79},
+            {"index": parse_tile("3T").index, "ev_score": 3.76},
+        ],
+    )
+    advice = recommend(snap)
+    assert advice["recommended_action_ids"][0] == parse_tile("1T").index
+    assert advice["arbitration"]["reason"] == "single_way_big_hand_wait_priority"
