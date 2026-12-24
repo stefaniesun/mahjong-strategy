@@ -43,6 +43,25 @@ function tacticPanel() {
       ])+hint("碰后弃牌风险 "+pct(row.discard_risk)+"。综合判断另计碰牌后的出牌次序和手牌灵活性。");
     } else if (row.kind) {
       info=hint(`不杠 ${shanten(row.before)}，杠后补摸前 ${shanten(row.after)}。`);
+      if (row.endgame_kong) {
+        const k=row.endgame_kong;
+        const planRows=(k.draw_plan||[]).map(p=>[
+          tileName(p.draw),
+          pct(p.prob,1),
+          p.outcome==="win"?"杠上开花":(p.best_discard?"打 "+tileName(p.best_discard):"—"),
+          p.outcome==="win"?"直接自摸":p.outcome==="tenpai"?(p.waits?.length?p.waits.map(tileName).join("、"):"听牌"):"未听",
+          pct(p.dealin_prob,1)
+        ]);
+        const openPlan=k.next_draw_zimo_prob>=0.45 || row.endgame_override;
+        info+=metrics([
+          ["下巡对手自摸",pct(k.next_draw_zimo_prob,0)],
+          ["杠后安全保听",pct(k.post_kong_safe_tenpai_prob,0)],
+          ["杠上开花",pct(k.kong_win_prob,0)],
+          ["抢杠风险",pct(k.rob_kong_prob,0)]
+        ])+(planRows.length
+          ? `<details ${openPlan?"open":""}><summary>尾局杠后补摸推演（共 ${planRows.length} 种摸牌）</summary>${grid(["补摸","概率","安全应对","听口","点炮"],planRows,"scores")}</details>`
+          : "");
+      }
     } else if (row.ev) {
       info=hint(`直接胡 ${fixed(row.ev.ev_win)} 分，过牌估计 ${fixed(row.ev.ev_pass)} 分。`);
     }

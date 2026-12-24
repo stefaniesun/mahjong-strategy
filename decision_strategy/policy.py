@@ -68,15 +68,67 @@ def recommend(
         return finish("forced", skip.action_id)
 
     analysis = PlayAnalysis(state)
+    if endgame is None and state.wall_count is not None and state.wall_count <= 24:
+        endgame = enumerate_endgame(snapshot.public)
     # Preserve the engine's legal order for multiple kongs. The table itself
     # is sorted by action ID and may have reordered them.
     if "kong" in by_kind:
         kong_by_tile = {c.action["tile"]: c for c in candidates if c.kind == "kong"}
+        kong_lookahead = (
+            endgame.get("kong_lookahead", {})
+            if isinstance(endgame, dict) and endgame.get("status") == "complete"
+            else {}
+        )
+        recommend_verdict = {"concealed": "建议暗杠", "added": "建议补杠", "exposed": "建议明杠"}
         for action in snapshot.public.legal_actions.value:
             if action["kind"] != "kong" or action["tile"] not in kong_by_tile:
                 continue
             kong = kong_by_tile[action["tile"]]
             detail = analysis.kong(kong)
+            kong_kind = str(action.get("kong_kind", ""))
+            kl = kong_lookahead.get(f"{kong_kind}:{action['tile']}")
+            if kl is not None:
+                detail["endgame_kong"] = kl
+                rob_p = float(kl.get("rob_kong_prob", 0.0))
+                zimo_p = float(kl.get("next_draw_zimo_prob", 0.0))
+                safe_tenpai_p = float(kl.get("post_kong_safe_tenpai_prob", 0.0))
+                win_p = float(kl.get("kong_win_prob", 0.0))
+                denies_last = bool(kl.get("denies_last_wall"))
+                reasons = list(detail.get("reasons") or [])
+                if kong_kind == "added" and rob_p >= 0.25 and detail["verdict"] == "建议补杠":
+                    detail["verdict"] = "不建议补杠"
+                    detail["endgame_override"] = "rob_kong_guard"
+                    detail["summary"] = f"尾局精确枚举：补杠有 {rob_p * 100:.0f}% 抢杠胡风险，放弃补杠。"
+                    reasons.append(detail["summary"])
+                elif (
+                    rob_p <= 0.02
+                    and zimo_p >= 0.45
+                    and (denies_last or win_p >= 0.25)
+                    and safe_tenpai_p >= 0.70
+                    and detail["verdict"] not in {"建议明杠", "建议补杠", "建议暗杠"}
+                ):
+                    detail["verdict"] = recommend_verdict.get(kong_kind, "建议暗杠")
+                    detail["endgame_override"] = "deny_zimo"
+                    detail["summary"] = (
+                        f"尾局精确推演：不杠对手下巡自摸风险 {zimo_p * 100:.0f}%，"
+                        f"开杠补摸后 {safe_tenpai_p * 100:.0f}% 安全保听并截杀高危摸牌！"
+                    )
+                    reasons.append(detail["summary"])
+                elif (
+                    rob_p == 0.0
+                    and safe_tenpai_p >= 0.999
+                    and detail.get("before") == 0
+                    and detail.get("after", 0) >= 1
+                    and detail["verdict"] not in {"建议明杠", "建议补杠", "建议暗杠"}
+                ):
+                    detail["verdict"] = recommend_verdict.get(kong_kind, "建议暗杠")
+                    detail["endgame_override"] = "safe_tenpai_upgrade"
+                    detail["summary"] = (
+                        f"尾局精确推演：开杠补摸后 100% 安全保听"
+                        f"{f'（含 {win_p * 100:.0f}% 杠上开花）' if win_p > 0 else ''}，实际不拆听且白收杠钱。"
+                    )
+                    reasons.append(detail["summary"])
+                detail["reasons"] = reasons
             result["tactics"].append(detail)
             if detail["verdict"] in {"建议明杠", "建议补杠", "建议暗杠"}:
                 return finish("kong", kong.action_id)
@@ -94,8 +146,6 @@ def recommend(
     legacy = rows[0]["action_id"]
     own = snapshot.derived["own_hand_structure"]
     eligible = rows
-    if endgame is None and state.wall_count is not None and state.wall_count <= 24:
-        endgame = enumerate_endgame(snapshot.public)
     if own.void_suit and own.void_tile_count:
         eligible = [r for r in rows if legal[r["action_id"]].action["tile"].endswith(own.void_suit)] or rows
         pick, reason = eligible[0]["action_id"], "clear_void"

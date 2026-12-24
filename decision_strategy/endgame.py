@@ -103,6 +103,21 @@ def _waits_for_melded_hand(counts27: list[int], void_idx: int | None, meld_copie
     return mask
 
 
+def _is_melded_win(counts27: list[int], void_idx: int | None) -> bool:
+    """True iff `counts27` (with >=1 fixed meld) has 0 void tiles and forms 1 pair + melds."""
+    if void_idx is not None and sum(counts27[void_idx * 9:(void_idx + 1) * 9]) > 0:
+        return False
+    rem = [sum(counts27[0:9]) % 3, sum(counts27[9:18]) % 3, sum(counts27[18:27]) % 3]
+    if sorted(rem) != [0, 0, 2]:
+        return False
+    for s in range(3):
+        seg = tuple(counts27[s * 9:(s + 1) * 9])
+        ok = _suit_pair_and_melds(seg) if rem[s] == 2 else _suit_all_melds(seg)
+        if not ok:
+            return False
+    return True
+
+
 def _player_meld_copies(player: PlayerView) -> tuple[int, ...]:
     copies = [0] * 27
     for meld in player.melds:
@@ -427,7 +442,166 @@ def _world_probabilities(
     return post_probs, prior_probs
 
 
+def _evaluate_legal_kongs(
+    public: PublicGameState,
+    state: AssistantState,
+    wall: np.ndarray,
+    probs: np.ndarray,
+    ron_counts: np.ndarray,
+    weighted_dealin_prob: list[float],
+    next_draw_zimo_prob: float,
+) -> dict[str, dict]:
+    """Exact replacement-draw lookahead for every legal kong action at this endgame node."""
+    legal_kongs = [
+        a for a in (public.legal_actions.value or ())
+        if a.get("kind") == "kong" and a.get("tile") and a.get("kong_kind")
+    ]
+    if not legal_kongs or not len(wall):
+        return {}
+    wall_total = int(wall[0].sum())
+    if wall_total <= 0:
+        return {}
+    hero = state.players[state.perspective]
+    hero_void_idx = _SUIT_TO_IDX.get(hero.void_suit) if hero.void_suit else None
+    base_counts = [0] * 27
+    for tile in state.own_hand:
+        base_counts[tidx(tile)] += 1
+    base_meld_copies = list(_player_meld_copies(hero))
+    # Which tiles appear in the wall in at least one enumerated world
+    active_wall_tiles = [int(t) for t in np.flatnonzero(wall.any(axis=0))]
+    ron_any = ron_counts >= 1  # (W, 27) bool
+
+    results: dict[str, dict] = {}
+    for action in legal_kongs:
+        tile_code = str(action["tile"])
+        kong_kind = str(action["kong_kind"])
+        k_idx = tidx(tile_code)
+        counts_after = list(base_counts)
+        meld_after = list(base_meld_copies)
+        if kong_kind == "concealed":
+            if counts_after[k_idx] < 4:
+                continue
+            counts_after[k_idx] -= 4
+            meld_after[k_idx] += 4
+            rob_kong_prob = 0.0
+        elif kong_kind == "added":
+            if counts_after[k_idx] < 1:
+                continue
+            counts_after[k_idx] -= 1
+            meld_after[k_idx] += 1
+            rob_kong_prob = float(weighted_dealin_prob[k_idx])
+        elif kong_kind == "exposed":
+            if counts_after[k_idx] < 3:
+                continue
+            counts_after[k_idx] -= 3
+            meld_after[k_idx] += 4
+            rob_kong_prob = 0.0
+        else:
+            continue
+        meld_after_t = tuple(meld_after)
+
+        kong_win_prob = 0.0
+        tenpai_prob = 0.0
+        safe_tenpai_prob = 0.0
+        draw_plan: list[dict] = []
+
+        for w in active_wall_tiles:
+            w_weights = probs * (wall[:, w].astype(np.float64) / float(wall_total))
+            p_draw = float(w_weights.sum())
+            if p_draw <= 1e-12:
+                continue
+            hand_w = list(counts_after)
+            hand_w[w] += 1
+            if _is_melded_win(hand_w, hero_void_idx):
+                kong_win_prob += p_draw
+                tenpai_prob += p_draw
+                safe_tenpai_prob += p_draw
+                draw_plan.append({
+                    "draw": ttext(w),
+                    "prob": round(p_draw, 4),
+                    "outcome": "win",
+                    "best_discard": None,
+                    "dealin_prob": 0.0,
+                    "waits": [],
+                })
+                continue
+
+            # Legal discards from hand_w (must clear void suit if any void tile is present).
+            void_tiles = (
+                [t for t in range(hero_void_idx * 9, (hero_void_idx + 1) * 9) if hand_w[t] > 0]
+                if hero_void_idx is not None else []
+            )
+            discard_candidates = void_tiles if void_tiles else [t for t in range(27) if hand_w[t] > 0]
+            tenpai_discards: list[tuple[int, int]] = []
+            for d in discard_candidates:
+                hand_w[d] -= 1
+                if hero_void_idx is None or sum(hand_w[hero_void_idx * 9:(hero_void_idx + 1) * 9]) == 0:
+                    wmask = _waits_for_melded_hand(hand_w, hero_void_idx, meld_after_t)
+                    if wmask:
+                        tenpai_discards.append((d, wmask))
+                hand_w[d] += 1
+
+            if tenpai_discards:
+                tenpai_prob += p_draw
+                # For each world where w is drawn, can Hero pick a 0-dealin tenpai discard?
+                # Note: Hero observes `w` (NOT the hidden world), so Hero must pick ONE discard `d`
+                # given `w`! Compute exact conditional deal-in risk of each tenpai discard `d` given `w`
+                # so we evaluate Hero's REAL observable decision (no peeking at hidden opponent hands!).
+                best_d = -1
+                best_wmask = 0
+                best_cond_dealin = 2.0
+                for d, wmask in tenpai_discards:
+                    cond_dealin = float((w_weights * ron_any[:, d]).sum()) / p_draw
+                    if (
+                        cond_dealin < best_cond_dealin - 1e-9
+                        or (abs(cond_dealin - best_cond_dealin) <= 1e-9 and wmask.bit_count() > best_wmask.bit_count())
+                    ):
+                        best_cond_dealin = cond_dealin
+                        best_d = d
+                        best_wmask = wmask
+                safe_tenpai_prob += p_draw * (1.0 - best_cond_dealin)
+                draw_plan.append({
+                    "draw": ttext(w),
+                    "prob": round(p_draw, 4),
+                    "outcome": "tenpai",
+                    "best_discard": ttext(best_d),
+                    "dealin_prob": round(best_cond_dealin, 4),
+                    "waits": [ttext(t) for t in _indices(best_wmask)],
+                })
+            else:
+                # No tenpai discard after drawing w: pick safest discard overall.
+                best_d = min(
+                    discard_candidates,
+                    key=lambda d: float((w_weights * ron_any[:, d]).sum()) / p_draw,
+                )
+                best_cond_dealin = float((w_weights * ron_any[:, best_d]).sum()) / p_draw
+                draw_plan.append({
+                    "draw": ttext(w),
+                    "prob": round(p_draw, 4),
+                    "outcome": "unready",
+                    "best_discard": ttext(best_d),
+                    "dealin_prob": round(best_cond_dealin, 4),
+                    "waits": [],
+                })
+
+        draw_plan.sort(key=lambda item: (-item["prob"], item["draw"]))
+        results[f"{kong_kind}:{tile_code}"] = {
+            "tile": tile_code,
+            "kong_kind": kong_kind,
+            "rob_kong_prob": round(rob_kong_prob, 6),
+            "next_draw_zimo_prob": round(next_draw_zimo_prob, 6),
+            "denies_last_wall": wall_total == 1,
+            "kong_win_prob": round(kong_win_prob, 6),
+            "post_kong_tenpai_prob": round(tenpai_prob, 6),
+            "post_kong_safe_tenpai_prob": round(safe_tenpai_prob, 6),
+            "draw_plan": draw_plan[:12],
+        }
+    return results
+
+
 def _summary(
+    public: PublicGameState,
+    state: AssistantState,
     domains: list[_Domain],
     supply: np.ndarray,
     indices: np.ndarray,
@@ -451,9 +625,11 @@ def _summary(
     ron_counts = np.zeros((len(indices), 27), dtype=np.int8)
     pong_trap_counts = np.zeros((len(indices), 27), dtype=np.int8)
     dealin_by_seat: dict[str, list[float]] = {}
+    draw_win_prob_by_seat: dict[str, float] = {}
     pong_into_tenpai_by_seat: dict[str, list[float]] = {}
     pong_traps: list[dict] = []
     proven_unready_seats: list[int] = []
+    wall_total = int(wall[0].sum()) if len(wall) else 0
     seats = []
     for domain, ids in zip(domains, indices.T):
         distinct = np.unique(ids)
@@ -469,6 +645,7 @@ def _summary(
         if domain.proven_unready:
             proven_unready_seats.append(domain.player.seat)
             dealin_by_seat[str(domain.player.seat)] = [0.0] * 27
+            draw_win_prob_by_seat[str(domain.player.seat)] = 0.0
             seat["wait_groups"] = 0
             seat["no_wall_outs"] = len(indices)
             seat["waits"] = []
@@ -500,6 +677,13 @@ def _summary(
             hits = ((world_masks[:, None] >> bit_positions) & 1).astype(np.int8)
             ron_counts += hits
             dealin_by_seat[str(domain.player.seat)] = [round(float(v), 6) for v in (probs @ hits)]
+            if wall_total > 0:
+                winning_wall_copies = (wall.astype(np.float64) * hits).sum(axis=1)
+                draw_win_prob_by_seat[str(domain.player.seat)] = round(
+                    float(probs @ (winning_wall_copies / float(wall_total))), 6
+                )
+            else:
+                draw_win_prob_by_seat[str(domain.player.seat)] = 0.0
             groups = Counter(int(m) for m in masks[distinct])
             seat["wait_groups"] = len(groups)
             seat["no_wall_outs"] = int(np.count_nonzero((world_masks & in_wall) == 0))
@@ -509,12 +693,28 @@ def _summary(
             ]
         seats.append(seat)
 
+    next_draw_seat = next(
+        (
+            (state.perspective + offset) % 4
+            for offset in (1, 2, 3)
+            if not state.players[(state.perspective + offset) % 4].won
+        ),
+        None,
+    )
+    next_draw_zimo_prob = (
+        float(draw_win_prob_by_seat.get(str(next_draw_seat), 0.0))
+        if next_draw_seat is not None else 0.0
+    )
+
     weighted_wall_prob = [round(float(v), 6) for v in (probs @ (wall > 0).astype(np.float64))]
     expected_wall_copies = [round(float(v), 6) for v in (probs @ wall.astype(np.float64))]
     weighted_dealin_prob = [round(float(v), 6) for v in (probs @ (ron_counts >= 1).astype(np.float64))]
     weighted_multi_ron_prob = [round(float(v), 6) for v in (probs @ (ron_counts >= 2).astype(np.float64))]
     pong_into_tenpai_prob = [round(float(v), 6) for v in (probs @ (pong_trap_counts >= 1).astype(np.float64))]
     pong_traps.sort(key=lambda item: (-item["prob"], item["seat"], item["tile"]))
+    kong_lookahead = _evaluate_legal_kongs(
+        public, state, wall, probs, ron_counts, weighted_dealin_prob, next_draw_zimo_prob
+    )
 
     result = {
         "status": "complete", "worlds": len(indices), "seats": seats,
@@ -526,10 +726,14 @@ def _summary(
         "weighted_dealin_prob": weighted_dealin_prob,
         "weighted_multi_ron_prob": weighted_multi_ron_prob,
         "dealin_by_seat": dealin_by_seat,
+        "draw_win_prob_by_seat": draw_win_prob_by_seat,
+        "next_draw_seat": next_draw_seat,
+        "next_draw_zimo_prob": round(next_draw_zimo_prob, 6),
         "proven_unready_seats": proven_unready_seats,
         "pong_into_tenpai_prob": pong_into_tenpai_prob,
         "pong_into_tenpai_by_seat": pong_into_tenpai_by_seat,
         "pong_traps": pong_traps,
+        "kong_lookahead": kong_lookahead,
     }
     if len(indices) <= 12:
         result["allocations"] = [
@@ -644,6 +848,8 @@ def enumerate_endgame(public: PublicGameState, limits: EnumerationLimits = Enume
     ev_rows = analyze_opponent_discard_evidence(public) if limits.use_behavioral_likelihood else ()
     contexts_by_seat = {row.player_id: row.discard_contexts for row in ev_rows if row.discard_contexts}
     return _summary(
+        public,
+        state,
         domains,
         supply,
         indices,

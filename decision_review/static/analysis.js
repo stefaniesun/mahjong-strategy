@@ -215,15 +215,23 @@ function remainingPanel() {
 const countText = n=>n.toLocaleString("zh-CN");
 function unreadyBanner() {
   const e=ctx.endgame_enumeration;
-  const unready=e?.proven_unready_seats || [];
-  if (!unready.length) return "";
-  const who=unready.map(s=>names[s]).join("、");
-  const legalTiles=new Set(candidates.filter(c=>c.action.kind==="discard").map(c=>c.action.tile));
-  const traps=(e.pong_traps || []).filter(t=>!legalTiles.size || legalTiles.has(t.tile));
-  const trapHtml=traps.length
-    ? `<div class="pong-warn"><b>⚠ 防喂碰进听</b>　打出 ${traps.map(t=>`${tileName(t.tile)}（${names[t.seat]} ${pct(t.prob,0)}${t.post_waits?.length?" → 听 "+t.post_waits.map(tileName).join("、"):""}）`).join("；")} 会让未听牌对手碰牌直接进听。</div>`
-    : "";
-  return `<div class="unready-banner"><div><span class="badge-unready">明确未听牌</span> <b>${who}</b></div><p>剩余牌池守恒已证明 ${who} 当前 0 种听牌组合（点炮风险 0%，可保听查叫）。</p>${trapHtml}</div>`;
+  if (!e) return "";
+  const parts=[];
+  const unready=e.proven_unready_seats || [];
+  if (unready.length) {
+    const who=unready.map(s=>names[s]).join("、");
+    const legalTiles=new Set(candidates.filter(c=>c.action.kind==="discard").map(c=>c.action.tile));
+    const traps=(e.pong_traps || []).filter(t=>!legalTiles.size || legalTiles.has(t.tile));
+    const trapHtml=traps.length
+      ? `<div class="pong-warn"><b>⚠ 防喂碰进听</b>　打出 ${traps.map(t=>`${tileName(t.tile)}（${names[t.seat]} ${pct(t.prob,0)}${t.post_waits?.length?" → 听 "+t.post_waits.map(tileName).join("、"):""}）`).join("；")} 会让未听牌对手碰牌直接进听。</div>`
+      : "";
+    parts.push(`<div class="unready-banner"><div><span class="badge-unready">明确未听牌</span> <b>${who}</b></div><p>剩余牌池守恒已证明 ${who} 当前 0 种听牌组合（点炮风险 0%，可保听查叫）。</p>${trapHtml}</div>`);
+  }
+  if (e.status==="complete" && e.next_draw_zimo_prob>=0.45 && e.next_draw_seat!=null) {
+    const opp=names[e.next_draw_seat];
+    parts.push(`<div class="danger-banner"><div><span class="badge-danger">高危自摸预警</span> <b>${opp}</b></div><p>尾局精确枚举：若放过牌墙，${opp} 下巡摸牌自摸概率达 <b>${pct(e.next_draw_zimo_prob,0)}</b>${view.wall===1?"（海底牌）":""}！</p></div>`);
+  }
+  return parts.join("");
 }
 function enumerationPanel(explain=false) {
   const e=ctx.endgame_enumeration;

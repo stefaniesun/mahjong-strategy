@@ -32,6 +32,9 @@ aside footer { border-top:1px solid var(--line); background:#fbfcfa; padding:13p
 .unready-banner.compact { margin:6px 0 8px; padding:8px 10px }
 .unready-banner p { margin:4px 0 0; color:#2b5c4e }
 .badge-unready { display:inline-block; background:#146553; color:#fff; font-size:11px; font-weight:700; padding:1px 6px; border-radius:5px; vertical-align:middle; margin-right:4px }
+.danger-banner { margin-top:8px; padding:10px 12px; border-radius:10px; border:1px solid #ecc2b3; background:#fdf1ec; color:#7c2817; font-size:12px; line-height:1.65 }
+.danger-banner p { margin:4px 0 0; color:#8f3420 }
+.badge-danger { display:inline-block; background:#b63a21; color:#fff; font-size:11px; font-weight:700; padding:1px 6px; border-radius:5px; vertical-align:middle; margin-right:4px }
 .pong-warn { margin-top:6px; padding:6px 9px; border-radius:7px; background:#fff4dc; border:1px solid #f0d39a; color:#8f4b14; font-size:12px; line-height:1.6 }
 #analysis h3 { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:15px; padding-top:20px; margin:0 0 10px }
 #analysis h3:first-child { padding-top:0 }

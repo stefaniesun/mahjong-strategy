@@ -547,3 +547,82 @@ def test_proven_unready_surfaces_even_when_joint_enumeration_hits_budget():
     assert seat3["tenpai_possible"] is False
 
 
+def test_classic_9w_ankong_denies_100pct_haidi_zimo_and_guarantees_safe_tenpai():
+    """Exact reproduction of classic Sichuan Mahjong puzzle #2:
+    Hero (seat 0): melds 4W*3, 6W*3, concealed 1W 2W 7W 8W 9W 9W 9W 9W.
+    Seat 3 (Upper, pure WAN, only remaining live opponent): melds 3W*3, 5W*3 + 7 concealed.
+    Last 1 wall tile + Upper's 7 concealed tiles = exact 8 unseen WANs [1W, 2W, 3W, 6W, 7W, 8W, 8W, 8W],
+    which form a complete winning hand (123W + 678W + 88W)!
+    - Not konging gives Upper 100% guaranteed haidi self-draw win (next_draw_zimo_prob == 1.0).
+    - Concealed kong 9W steals the last wall tile and guarantees 100% safe tenpai across all 6 drawn ranks!
+    """
+    def pong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.PONG, (t, t, t), exposed=True)
+
+    def make_hand(concealed: list[str], melds: list[Meld]) -> Hand:
+        h = Hand.from_strings(concealed)
+        for m in melds:
+            h.add_meld(m)
+        return h
+
+    h0 = make_hand(["1W", "2W", "7W", "8W", "9W", "9W", "9W", "9W"], [pong("4W"), pong("6W")])
+    h1 = make_hand(["1B", "2B", "3B", "2B"], [pong("2T"), pong("6B"), pong("9B")])
+    h2 = make_hand(["4T", "5T", "6T", "5T", "6T", "7T", "7T"], [pong("1B"), pong("9T")])
+    h3 = make_hand(["1W", "2W", "3W", "6W", "7W", "8W", "8W"], [pong("3W"), pong("5W")])
+
+    rest = full_wall()
+    for h in (h0, h1, h2, h3):
+        for t in h.tiles():
+            rest.remove(t)
+        for m in h.melds:
+            for t in m.tiles:
+                rest.remove(t)
+    wall = [parse_tile("8W")]
+    rest.remove(parse_tile("8W"))
+    rest.remove(parse_tile("2B"))
+    rest.remove(parse_tile("7T"))
+
+    state = GameState(
+        hands=[h0, h1, h2, h3],
+        wall=wall,
+        phase="play",
+        current_player=0,
+        rivers=[rest[i::4] for i in range(4)],
+        void_suits=[Suit.TIAO, Suit.WAN, Suit.WAN, Suit.BING],
+        won=[False, True, True, False],
+        win_order=[2, 1],
+        win_records=[
+            None,
+            WinRecord(tile=parse_tile("2B"), kind="self_draw", from_player=None),
+            WinRecord(tile=parse_tile("7T"), kind="self_draw", from_player=None),
+            None,
+        ],
+    )
+    legal = [{"kind": "kong", "tile": "9W", "kong_kind": "concealed"}] + [
+        {"kind": "discard", "tile": t} for t in ("1W", "2W", "7W", "8W", "9W")
+    ]
+    snap = build_decision_snapshot(state, 0, legal_actions=legal)
+    eg = enumerate_endgame(snap.public)
+    assert eg is not None and eg["status"] == "complete"
+    assert eg["next_draw_seat"] == 3
+    assert eg["next_draw_zimo_prob"] == pytest.approx(1.0)
+
+    kl = eg["kong_lookahead"]["concealed:9W"]
+    assert kl["denies_last_wall"] is True
+    assert kl["rob_kong_prob"] == pytest.approx(0.0)
+    assert kl["post_kong_tenpai_prob"] == pytest.approx(1.0)
+    assert kl["post_kong_safe_tenpai_prob"] == pytest.approx(1.0)
+    assert len(kl["draw_plan"]) == 6
+    assert all(item["outcome"] == "tenpai" and item["dealin_prob"] == 0.0 for item in kl["draw_plan"])
+
+    from decision_strategy import recommend
+    rec = recommend(snap, endgame=eg)
+    id_to_act = {c.action_id: c.action for c in snap.candidates["table"].candidates}
+    assert rec["source"] == "kong"
+    assert id_to_act[rec["recommended_action_ids"][0]] == {"kind": "kong", "tile": "9W", "kong_kind": "concealed"}
+    assert rec["tactics"][0]["verdict"] == "建议暗杠"
+    assert rec["tactics"][0]["endgame_override"] == "deny_zimo"
+
+
+
