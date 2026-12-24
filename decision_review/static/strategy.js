@@ -23,7 +23,7 @@ function modelPanel() {
   if (s.disagreement && s.arbitration?.reason==="exact_endgame_avoid_pong_tenpai") {
     return compare+`<div class="reason">尾局精确枚举发现旧版首选 ${label(reference.action)} 会喂未听牌对手碰牌进听（破坏查叫），改打同向听安全张 ${label(current.action)}。</div>`;
   }
-  if (s.disagreement && ["exact_endgame_zero_risk","exact_endgame_risk_reduction","exact_endgame_dominance"].includes(s.arbitration?.reason)) {
+  if (s.disagreement && ["exact_endgame_zero_risk","exact_endgame_risk_reduction","exact_endgame_dead_wait_safety","exact_endgame_dominance"].includes(s.arbitration?.reason)) {
     return compare+`<div class="reason">尾局精确枚举调整首选：由 ${label(reference.action)} 改为风险更优的 ${label(current.action)}。</div>`;
   }
   if (s.tactics.length && !s.discards.length)
@@ -147,7 +147,8 @@ function strategyTrace() {
     exact_endgame_zero_risk:"尾局精确枚举发现原首选存在高点炮风险，改打同向听 0% 点炮安全张。",
     exact_endgame_risk_reduction:"尾局精确枚举发现同向听次选大幅降低点炮风险。",
     exact_endgame_avoid_pong_tenpai:"尾局精确枚举发现原首选会喂未听牌对手碰牌直接进听（破坏查叫），改打同向听不喂碰的安全张。",
-    exact_endgame_dominance:"尾局精确枚举下，次选在当前攻守方向占优且另一项不劣。"
+    exact_endgame_dead_wait_safety:"尾局精确枚举下，首选与备选均为 0% 摸胡的保叫死听，直接改打精确点炮风险更低的安全张。",
+    exact_endgame_dominance:"尾局精确枚举下，次选在速度与安全两项上严格帕累托占优。"
   };
   const rules={
     swap_v2:"按换入牌组合估算向听、有效张、清缺负担及清一色潜力，再计入送牌代价。",

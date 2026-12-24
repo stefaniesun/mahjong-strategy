@@ -176,6 +176,38 @@ def select_discard(
                     _, _, _, best_id = min(safe_pong_alts)
                     return best_id, "exact_endgame_avoid_pong_tenpai"
 
+        # (d) Dead-wait exact safety rescue: when lead keeps tenpai ONLY on dead waits (0% exact
+        #     wall draw probability) — i.e., purely holding tenpai to avoid chajiao — pick the
+        #     safest same-shanten dead-wait tenpai alternative within ENDGAME_ZERO_RISK_GAP.
+        exp_wall = endgame["expected_wall_copies"]
+        if a.keeps_ting and _exact_endgame_draw_prob(first, exp_wall) == 0.0:
+            pong_list = endgame.get("pong_into_tenpai_prob")
+            has_pong = isinstance(pong_list, list) and len(pong_list) == 27
+            lead_pong = float(pong_list[keep]) if has_pong else 0.0
+            dead_alts: list[tuple[float, float, float, int]] = []
+            for alt in rows[1:]:
+                if round(lead["ev_score"] - alt["ev_score"], 4) > ENDGAME_ZERO_RISK_GAP:
+                    break
+                alt_id = alt["action_id"]
+                if not (0 <= alt_id < 27):
+                    continue
+                second = by_id[alt_id]
+                b = second.hand_shape
+                if (
+                    a.post_shanten is not None
+                    and a.post_shanten == b.post_shanten
+                    and b.keeps_ting
+                    and lead["shanten_after"] == alt["shanten_after"]
+                    and _exact_endgame_draw_prob(second, exp_wall) == 0.0
+                ):
+                    alt_risk = float(dealin_probs[alt_id])
+                    alt_pong = float(pong_list[alt_id]) if has_pong else 0.0
+                    if alt_pong <= lead_pong + 1e-6 and (lead_exact_risk - alt_risk) >= 0.02:
+                        dead_alts.append((alt_risk, alt_pong, -float(alt["ev_score"]), alt_id))
+            if dead_alts:
+                _, _, _, best_id = min(dead_alts)
+                return best_id, "exact_endgame_dead_wait_safety"
+
     alt = rows[1]
     if round(lead["ev_score"] - alt["ev_score"], 4) > MAX_GAP:
         return keep, "ev_gap"
@@ -200,8 +232,9 @@ def select_discard(
         draw_b = _exact_endgame_draw_prob(second, exp_wall)
         safer = round(risk_b, 4) < round(risk_a, 4) or round(pong_b, 4) < round(pong_a, 4)
         faster = round(draw_b, 4) > round(draw_a, 4)
-        improves = safer if mode == "defense" else faster if mode in {"attack", "switch_fast_win"} else safer or faster
-        if improves and risk_b <= risk_a and pong_b <= pong_a and draw_b >= draw_a:
+        # Strict Pareto dominance: equal-or-better on ALL exact endgame axes (speed, deal-in, pong-trap)
+        # with at least one strict improvement dominates regardless of attack/defense mode!
+        if (safer or faster) and risk_b <= risk_a and pong_b <= pong_a and draw_b >= draw_a:
             return second.action_id, "exact_endgame_dominance"
         return keep, "no_dominance"
 

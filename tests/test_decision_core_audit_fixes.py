@@ -723,5 +723,82 @@ def test_classic_9b_pong_into_jingoudiao_genbutsu_proves_6b_safe_and_beats_pass(
     assert rec["tactics"][0]["endgame_override"] == "endgame_pong_ev"
 
 
+def test_classic_2t_vs_5t_vs_9t_dead_wait_beats_isolated_terminal_trap():
+    """Exact reproduction of classic Sichuan Mahjong puzzle #4:
+    Hero (seat 0, void B): 1W*3 + 99W 234W 234579T.
+    All 3 tenpai discards (2T, 5T, 9T) keep dead waits (8T x4 in river, 6T x4 in Right's kong)!
+    - Legacy heuristic falls for the isolated-terminal trap (6/7/8T all seen -> assumes 9T safest).
+    - Exact endgame proves 2T (1 unseen copy, 1T dead) is far safer than 9T (2 unseen copies -> tanki/pair trap)
+      and 5T (2 unseen copies -> 34T + 55T trap).
+    - Dead-wait safety rescue switches legacy 9T -> 2T even under switch_fast_win mode!
+    """
+    def pong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.PONG, (t, t, t), exposed=True)
+
+    def kong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.KONG, (t, t, t, t), exposed=True)
+
+    def make_hand(c: list[str], m: list[Meld]) -> Hand:
+        h = Hand.from_strings(c)
+        for x in m:
+            h.add_meld(x)
+        return h
+
+    h0 = make_hand(["9W", "9W", "2W", "3W", "4W", "2T", "3T", "4T", "5T", "7T", "9T"], [pong("1W")])
+    h1 = make_hand(["2T", "3T", "3T", "4T", "4T", "5T", "9T"], [pong("1T"), kong("6T")])
+    h2 = make_hand(["4B", "5B", "6B", "5B", "6B", "7B", "8B"], [pong("9B"), pong("3B")])
+    h3 = make_hand(["5W", "6W", "7W", "5W", "6W", "7W", "1B"], [kong("8W"), pong("2B")])
+
+    rest = full_wall()
+    for h in (h0, h1, h2, h3):
+        for t in h.tiles():
+            rest.remove(t)
+        for m in h.melds:
+            for t in m.tiles:
+                rest.remove(t)
+    rest.remove(parse_tile("8B"))
+    rest.remove(parse_tile("1B"))
+
+    wall = [parse_tile("3T"), parse_tile("5T"), parse_tile("9T")]
+    for t in wall:
+        rest.remove(t)
+
+    state = GameState(
+        hands=[h0, h1, h2, h3],
+        wall=wall,
+        phase="play",
+        current_player=0,
+        rivers=[rest[i::4] for i in range(4)],
+        void_suits=[Suit.BING, Suit.WAN, Suit.WAN, Suit.TIAO],
+        won=[False, False, True, True],
+        win_order=[3, 2],
+        win_records=[
+            None,
+            None,
+            WinRecord(tile=parse_tile("8B"), kind="self_draw", from_player=None),
+            WinRecord(tile=parse_tile("1B"), kind="self_draw", from_player=None),
+        ],
+    )
+    legal = [{"kind": "discard", "tile": t} for t in sorted({"9W", "2W", "3W", "4W", "2T", "3T", "4T", "5T", "7T", "9T"})]
+    snap = build_decision_snapshot(state, 0, legal_actions=legal)
+    eg = enumerate_endgame(snap.public)
+    assert eg is not None and eg["status"] == "complete"
+    p_2t = eg["weighted_dealin_prob"][parse_tile("2T").index]
+    p_5t = eg["weighted_dealin_prob"][parse_tile("5T").index]
+    p_9t = eg["weighted_dealin_prob"][parse_tile("9T").index]
+    assert p_2t < p_9t - 0.02
+    assert p_2t < p_5t - 0.02
+
+    from decision_strategy import recommend
+    rec = recommend(snap, endgame=eg)
+    id_to_tile = {c.action_id: c.action.get("tile") for c in snap.candidates["table"].candidates}
+    assert id_to_tile[rec["legacy_action_id"]] == "9T"
+    assert id_to_tile[rec["recommended_action_ids"][0]] == "2T"
+    assert rec["arbitration"]["reason"] == "exact_endgame_dead_wait_safety"
+
+
+
 
 
