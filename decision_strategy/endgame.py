@@ -15,6 +15,11 @@ from assistant.known_holdings import swap_floors
 from assistant.state import AssistantState, PlayerView
 from assistant.tiles import tidx, ttext
 from assistant.winner_inference import STATUS_TOO_MANY, enumerate_hidden_hands
+from decision_core.inference.behavioral_likelihood import hand_behavioral_log_likelihood
+from decision_core.inference.opponent_evidence import (
+    DiscardEventContext,
+    analyze_opponent_discard_evidence,
+)
 from decision_core.types import PublicGameState
 from decision_strategy.projection import assistant_view
 
@@ -22,9 +27,30 @@ from decision_strategy.projection import assistant_view
 @dataclass(frozen=True)
 class EnumerationLimits:
     wall: int = 12
+    single_live_wall: int = 24
+    low_hidden_wall: int = 20
+    low_hidden_threshold: int = 18
     worlds: int = 50_000
     hands_per_seat: int = 8_192
     pairs: int = 80_000
+    use_behavioral_likelihood: bool = True
+
+
+def effective_wall_limit(
+    limits: EnumerationLimits,
+    *,
+    live_opponents: int,
+    total_opponent_hidden: int,
+) -> int:
+    """Dynamic endgame trigger: widen wall threshold when opponents are mostly won or heavily melded."""
+    if limits.wall <= 0:
+        return 0
+    cap = limits.wall
+    if live_opponents == 1:
+        cap = max(cap, limits.single_live_wall)
+    if total_opponent_hidden <= limits.low_hidden_threshold:
+        cap = max(cap, limits.low_hidden_wall)
+    return cap
 
 
 class _Limit(Exception):
@@ -114,27 +140,63 @@ def _codes(hand: np.ndarray) -> list[str]:
 _LOG_FACT = np.array([0.0, 0.0, np.log(2.0), np.log(6.0), np.log(24.0)], dtype=np.float64)
 
 
-def _world_probabilities(domains: list[_Domain], indices: np.ndarray, wall: np.ndarray) -> np.ndarray:
-    """Exact hypergeometric multiplicity weights over valid worlds.
+def _world_probabilities(
+    domains: list[_Domain],
+    indices: np.ndarray,
+    wall: np.ndarray,
+    *,
+    discard_contexts_by_seat: dict[int, tuple[DiscardEventContext, ...]] | None = None,
+    use_behavioral_likelihood: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact hypergeometric prior combined with per-seat discard behavioral likelihood.
 
-    Because every unseen copy of tile t is drawn from a uniform shuffle, the number of
-    physical micro-assignments realizing (h_0, h_1, h_2, wall) is proportional to
-    prod_t 1 / (h_{0,t}! * h_{1,t}! * h_{2,t}! * wall_t!).
+    Returns `(posterior_probs, hypergeometric_prior_probs)`.
+    Behavioral likelihood applies to BOTH still-playing and already-won opponents, so
+    a won seat's pre-win discards (e.g. discarding 6T into an exposed kong) directly
+    break symmetry across constrained worlds!
     """
-    log_w = -_LOG_FACT[wall].sum(axis=1)
+    log_prior = -_LOG_FACT[wall].sum(axis=1)
     for domain, ids in zip(domains, indices.T):
-        log_w -= _LOG_FACT[domain.hands[ids]].sum(axis=1)
-    log_w -= log_w.max()
-    weights = np.exp(log_w)
-    total = float(weights.sum())
-    return weights / total if total > 0.0 else np.full(len(indices), 1.0 / max(1, len(indices)), dtype=np.float64)
+        log_prior -= _LOG_FACT[domain.hands[ids]].sum(axis=1)
+    log_prior_norm = log_prior - log_prior.max()
+    prior_w = np.exp(log_prior_norm)
+    prior_probs = prior_w / float(prior_w.sum()) if float(prior_w.sum()) > 0.0 else np.full(len(indices), 1.0 / max(1, len(indices)))
+
+    if not use_behavioral_likelihood or not discard_contexts_by_seat:
+        return prior_probs, prior_probs
+
+    log_post = log_prior.copy()
+    for domain, ids in zip(domains, indices.T):
+        ctxs = discard_contexts_by_seat.get(domain.player.seat)
+        if not ctxs:
+            continue
+        seat_ll = hand_behavioral_log_likelihood(domain.hands, ctxs, void_suit=domain.player.void_suit)
+        log_post += seat_ll[ids]
+    log_post -= log_post.max()
+    post_w = np.exp(np.maximum(log_post, -40.0))
+    total = float(post_w.sum())
+    post_probs = post_w / total if total > 0.0 else prior_probs
+    return post_probs, prior_probs
 
 
-def _summary(domains: list[_Domain], supply: np.ndarray, indices: np.ndarray) -> dict:
+def _summary(
+    domains: list[_Domain],
+    supply: np.ndarray,
+    indices: np.ndarray,
+    *,
+    discard_contexts_by_seat: dict[int, tuple[DiscardEventContext, ...]] | None = None,
+    use_behavioral_likelihood: bool = True,
+) -> dict:
     wall = np.broadcast_to(supply, (len(indices), 27)).copy()
     for domain, ids in zip(domains, indices.T):
         wall -= domain.hands[ids]
-    probs = _world_probabilities(domains, indices, wall)
+    probs, prior_probs = _world_probabilities(
+        domains,
+        indices,
+        wall,
+        discard_contexts_by_seat=discard_contexts_by_seat,
+        use_behavioral_likelihood=use_behavioral_likelihood,
+    )
     suits = wall.reshape(-1, 3, 9).sum(axis=2)
     in_wall = (wall > 0) @ (1 << np.arange(27, dtype=np.int64))
     bit_positions = np.arange(27, dtype=np.int64)[None, :]
@@ -179,8 +241,8 @@ def _summary(domains: list[_Domain], supply: np.ndarray, indices: np.ndarray) ->
     if len(indices) <= 12:
         result["allocations"] = [
             {"hands": [_codes(d.hands[i]) for d, i in zip(domains, row)], "wall": _codes(rest),
-             "weight": round(float(prob), 6)}
-            for row, rest, prob in zip(indices, wall, probs)
+             "weight": round(float(prob), 6), "prior_weight": round(float(pprob), 6)}
+            for row, rest, prob, pprob in zip(indices, wall, probs, prior_probs)
         ]
     return result
 
@@ -188,11 +250,20 @@ def _summary(domains: list[_Domain], supply: np.ndarray, indices: np.ndarray) ->
 def enumerate_endgame(public: PublicGameState, limits: EnumerationLimits = EnumerationLimits()) -> dict | None:
     """Condition on each still-playing opponent being ready, never on hidden truth."""
     if (public.phase.value != "play" or public.wall_count.value is None
-            or public.wall_count.value > limits.wall or not public.legal_actions.value
+            or not public.legal_actions.value
             or public.players[public.perspective_player].won.value or public.pending_rob_kong.value):
         return None
     state = assistant_view(public)
     players = state.opponents()
+    live_opponents = sum(not p.won for p in players)
+    total_opp_hidden = sum(p.hidden_count for p in players)
+    wall_cap = effective_wall_limit(
+        limits,
+        live_opponents=live_opponents,
+        total_opponent_hidden=total_opp_hidden,
+    )
+    if public.wall_count.value > wall_cap:
+        return None
     for p in players:
         win = state.win_of(p.seat)
         if (not p.void_suit or p.won != bool(win) or (win and not win.tile)
@@ -218,4 +289,12 @@ def enumerate_endgame(public: PublicGameState, limits: EnumerationLimits = Enume
         return {"status": "limit", "reason": str(exc), "limit": limits.worlds}
     if not len(indices):
         return {"status": "no_match"}
-    return _summary(domains, supply, indices)
+    ev_rows = analyze_opponent_discard_evidence(public) if limits.use_behavioral_likelihood else ()
+    contexts_by_seat = {row.player_id: row.discard_contexts for row in ev_rows if row.discard_contexts}
+    return _summary(
+        domains,
+        supply,
+        indices,
+        discard_contexts_by_seat=contexts_by_seat,
+        use_behavioral_likelihood=limits.use_behavioral_likelihood,
+    )

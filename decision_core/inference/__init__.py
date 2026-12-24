@@ -4,7 +4,16 @@ from decision_core.inference.suit_pressure import SuitPressure, SuitPressureTabl
 from decision_core.inference.tile_location import TileLocationBelief, infer_tile_location_beliefs
 from decision_core.inference.hand_structure import HandStructureBelief, infer_hand_structures
 from decision_core.inference.hand_type_belief import HandTypeBelief, infer_hand_type_beliefs
-from decision_core.inference.opponent_evidence import OpponentDiscardEvidence, analyze_opponent_discard_evidence
+from decision_core.inference.behavioral_likelihood import (
+    contexts_from_plain_discards,
+    hand_behavioral_log_likelihood,
+    hand_behavioral_weights,
+)
+from decision_core.inference.opponent_evidence import (
+    DiscardEventContext,
+    OpponentDiscardEvidence,
+    analyze_opponent_discard_evidence,
+)
 from decision_core.inference.wait_belief import OpponentWaitBelief, WaitPattern, infer_wait_beliefs
 from decision_core.inference.trace import InferenceTrace
 from decision_core.inference.joint_inference import (
@@ -33,8 +42,12 @@ __all__ = [
     "SuitPressure",
     "SuitPressureTable",
     "infer_suit_pressure",
+    "DiscardEventContext",
     "OpponentDiscardEvidence",
     "analyze_opponent_discard_evidence",
+    "contexts_from_plain_discards",
+    "hand_behavioral_log_likelihood",
+    "hand_behavioral_weights",
     "HandStructureBelief",
     "infer_hand_structures",
     "OpponentWaitBelief",

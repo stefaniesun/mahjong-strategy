@@ -94,7 +94,7 @@ def recommend(
     legacy = rows[0]["action_id"]
     own = snapshot.derived["own_hand_structure"]
     eligible = rows
-    if endgame is None and state.wall_count is not None and state.wall_count <= 12:
+    if endgame is None and state.wall_count is not None and state.wall_count <= 24:
         endgame = enumerate_endgame(snapshot.public)
     if own.void_suit and own.void_tile_count:
         eligible = [r for r in rows if legal[r["action_id"]].action["tile"].endswith(own.void_suit)] or rows

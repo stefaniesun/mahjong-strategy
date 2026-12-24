@@ -52,29 +52,38 @@ def select_discard(
         and "expected_wall_copies" in endgame
     )
 
-    # 1) Exact endgame zero-risk rescue: if mathematical world enumeration proves the
-    #    leading discard deals in with >=25% probability while a same-shanten alternative
-    #    within ENDGAME_ZERO_RISK_GAP has proven 0.0% deal-in across ALL compatible worlds.
+    # 1) Exact endgame risk rescue:
+    #    (a) Exact zero-risk rescue: lead deals in >= 25% while a same-shanten alt has proven 0.0% risk.
+    #    (b) Sharp risk reduction: lead deals in >= 45% (e.g. 100% lethal 9T or ~75% 5T) while a
+    #        same-shanten alt within ENDGAME_ZERO_RISK_GAP cuts exact deal-in risk by >= 25% (e.g. 2T).
     if has_exact and 0 <= keep < 27:
         dealin_probs = endgame["weighted_dealin_prob"]
         lead_exact_risk = float(dealin_probs[keep])
+        same_shape_alts: list[tuple[float, float, int]] = []
+        for alt in rows[1:]:
+            if round(lead["ev_score"] - alt["ev_score"], 4) > ENDGAME_ZERO_RISK_GAP:
+                break
+            alt_id = alt["action_id"]
+            if not (0 <= alt_id < 27):
+                continue
+            second = by_id[alt_id]
+            b = second.hand_shape
+            if (
+                a.post_shanten is not None
+                and a.post_shanten == b.post_shanten
+                and a.keeps_ting == b.keeps_ting
+                and lead["shanten_after"] == alt["shanten_after"]
+            ):
+                same_shape_alts.append((float(dealin_probs[alt_id]), -float(alt["ev_score"]), alt_id))
+
         if lead_exact_risk >= ENDGAME_HIGH_RISK_FLOOR:
-            for alt in rows[1:]:
-                if round(lead["ev_score"] - alt["ev_score"], 4) > ENDGAME_ZERO_RISK_GAP:
-                    break
-                alt_id = alt["action_id"]
-                if not (0 <= alt_id < 27):
-                    continue
-                second = by_id[alt_id]
-                b = second.hand_shape
-                if (
-                    a.post_shanten is not None
-                    and a.post_shanten == b.post_shanten
-                    and a.keeps_ting == b.keeps_ting
-                    and lead["shanten_after"] == alt["shanten_after"]
-                    and float(dealin_probs[alt_id]) == 0.0
-                ):
+            for alt_risk, _, alt_id in same_shape_alts:
+                if alt_risk == 0.0:
                     return alt_id, "exact_endgame_zero_risk"
+        if lead_exact_risk >= 0.45 and same_shape_alts:
+            best_risk, _, best_id = min(same_shape_alts)
+            if lead_exact_risk - best_risk >= 0.25:
+                return best_id, "exact_endgame_risk_reduction"
 
     alt = rows[1]
     if round(lead["ev_score"] - alt["ev_score"], 4) > MAX_GAP:

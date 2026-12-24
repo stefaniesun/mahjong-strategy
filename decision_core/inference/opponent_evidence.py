@@ -7,6 +7,39 @@ from engine.tiles import SUITS
 
 
 @dataclass(frozen=True, slots=True)
+class DiscardEventContext:
+    """Per-discard public context observed at the moment an opponent released a tile.
+
+    Built strictly from public events and visible table facts (zero hidden-state leakage).
+    Covers both still-playing and already-won opponents so historical river evidence can
+    weight concealed-hand hypotheses across all seats.
+    """
+
+    tile_index: int
+    tile: str
+    turn_rank: int
+    recency: float
+    sequence: int | None = None
+    mode: str | None = None
+    prior_visible_count: int = 0
+    suji_partner_visible: bool = False
+    claimed_by_meld: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "tile_index": self.tile_index,
+            "tile": self.tile,
+            "turn_rank": self.turn_rank,
+            "recency": self.recency,
+            "sequence": self.sequence,
+            "mode": self.mode,
+            "prior_visible_count": self.prior_visible_count,
+            "suji_partner_visible": self.suji_partner_visible,
+            "claimed_by_meld": self.claimed_by_meld,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class OpponentDiscardEvidence:
     player_id: int
     relative_position: int
@@ -24,6 +57,7 @@ class OpponentDiscardEvidence:
     mode_observation_count: int = 0
     wait_change_signal: float = 0.0
     tile_discard_counts: tuple[int, ...] = (0,) * 27
+    discard_contexts: tuple[DiscardEventContext, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -43,10 +77,96 @@ class OpponentDiscardEvidence:
             "mode_observation_count": self.mode_observation_count,
             "wait_change_signal": self.wait_change_signal,
             "tile_discard_counts": list(self.tile_discard_counts),
+            "discard_contexts": [item.to_dict() for item in self.discard_contexts],
         }
 
 
+def _build_chronological_discard_contexts(
+    public: PublicGameState,
+) -> dict[int, tuple[DiscardEventContext, ...]]:
+    """Reconstruct exact at-discard public visibility & claim context for every seat.
+
+    Scans sequenced `public.events` chronologically so `prior_visible_count`,
+    `suji_partner_visible`, and `claimed_by_meld` reflect only what was publicly known
+    at the exact moment each tile was discarded.
+    """
+    sequenced = [e for e in public.events if e.sequence is not None]
+    if not sequenced:
+        return {}
+
+    ordered = sorted(sequenced, key=lambda e: int(e.sequence or 0))
+    table_visible = [0] * 27
+    per_player_raw: dict[int, list[dict]] = {}
+
+    for pos, event in enumerate(ordered):
+        if event.kind == "discard" and event.tile:
+            idx = _tile_index(event.tile)
+            suit_base = (idx // 9) * 9
+            rank = idx % 9
+            prior_vis = table_visible[idx]
+            suji_vis = False
+            if rank >= 3 and table_visible[suit_base + rank - 3] > 0:
+                suji_vis = True
+            if rank <= 5 and table_visible[suit_base + rank + 3] > 0:
+                suji_vis = True
+
+            # Check if the immediately following public action claimed this discard via pong/kong
+            claimed = False
+            if pos + 1 < len(ordered):
+                nxt = ordered[pos + 1]
+                if (
+                    nxt.kind in {"pong", "kong"}
+                    and nxt.player_id != event.player_id
+                    and nxt.tile == event.tile
+                    and (nxt.from_player is None or nxt.from_player == event.player_id)
+                ):
+                    claimed = True
+
+            per_player_raw.setdefault(event.player_id, []).append(
+                {
+                    "tile_index": idx,
+                    "tile": event.tile,
+                    "sequence": event.sequence,
+                    "mode": _discard_mode(event.mode),
+                    "prior_visible_count": prior_vis,
+                    "suji_partner_visible": suji_vis,
+                    "claimed_by_meld": claimed,
+                }
+            )
+            table_visible[idx] = min(4, table_visible[idx] + 1)
+        elif event.kind == "pong" and event.tile:
+            idx = _tile_index(event.tile)
+            table_visible[idx] = min(4, table_visible[idx] + 2)
+        elif event.kind == "kong" and event.tile:
+            idx = _tile_index(event.tile)
+            add = 4 if event.kong_kind == "concealed" else 1 if event.kong_kind == "added" else 3
+            table_visible[idx] = min(4, table_visible[idx] + add)
+        elif event.kind in {"self_draw", "self_win", "rob_kong"} and event.tile:
+            idx = _tile_index(event.tile)
+            table_visible[idx] = min(4, table_visible[idx] + 1)
+
+    out: dict[int, tuple[DiscardEventContext, ...]] = {}
+    for pid, rows in per_player_raw.items():
+        n = len(rows)
+        out[pid] = tuple(
+            DiscardEventContext(
+                tile_index=r["tile_index"],
+                tile=r["tile"],
+                turn_rank=i,
+                recency=round((i + 1) / n, 4) if n > 0 else 0.0,
+                sequence=r["sequence"],
+                mode=r["mode"],
+                prior_visible_count=r["prior_visible_count"],
+                suji_partner_visible=r["suji_partner_visible"],
+                claimed_by_meld=r["claimed_by_meld"],
+            )
+            for i, r in enumerate(rows)
+        )
+    return out
+
+
 def analyze_opponent_discard_evidence(public: PublicGameState) -> tuple[OpponentDiscardEvidence, ...]:
+    contexts_by_player = _build_chronological_discard_contexts(public)
     result: list[OpponentDiscardEvidence] = []
     for player in public.players:
         if player.relative_position == 0:
@@ -55,17 +175,36 @@ def analyze_opponent_discard_evidence(public: PublicGameState) -> tuple[Opponent
             _analyze_player(
                 player,
                 tuple(event for event in public.events if event.player_id == player.player_id),
+                contexts_by_player.get(player.player_id, ()),
             )
         )
     return tuple(result)
 
 
-def _analyze_player(player: PublicPlayerState, events: tuple[PublicEvent, ...] = ()) -> OpponentDiscardEvidence:
+def _analyze_player(
+    player: PublicPlayerState,
+    events: tuple[PublicEvent, ...] = (),
+    chronological_contexts: tuple[DiscardEventContext, ...] = (),
+) -> OpponentDiscardEvidence:
     river = tuple(player.river.value or ()) if player.river.value is not None else ()
     # Claimed discards disappear from the river but remain evidence of a release.
     history = tuple(e.tile for e in events if e.kind == "discard" and e.tile and e.sequence is not None)
     if len(history) >= len(river):
         river = history
+    if chronological_contexts and len(chronological_contexts) >= len(river):
+        discard_contexts = chronological_contexts
+    else:
+        n = len(river)
+        discard_contexts = tuple(
+            DiscardEventContext(
+                tile_index=_tile_index(tile_text),
+                tile=tile_text,
+                turn_rank=i,
+                recency=round((i + 1) / n, 4) if n > 0 else 0.0,
+            )
+            for i, tile_text in enumerate(river)
+        )
+
     suit_counts = tuple(sum(tile[-1] == suit.value for tile in river) for suit in SUITS)
     total = len(river)
     rates = tuple(count / total if total else 0.0 for count in suit_counts)
@@ -98,10 +237,12 @@ def _analyze_player(player: PublicPlayerState, events: tuple[PublicEvent, ...] =
         evidence.append("tsumogiri_observed")
     if tedashi_count:
         evidence.append("tedashi_observed")
+    if any(ctx.claimed_by_meld for ctx in discard_contexts):
+        evidence.append("discard_claimed_by_meld")
     wait_change_signal = min(
         0.9,
         repeated * 0.12
-            + max(0, total - 7) * 0.025
+        + max(0, total - 7) * 0.025
         + (0.08 if tedashi_count >= 2 and tsumogiri_count >= 1 else 0.0),
     )
     if wait_change_signal >= 0.2:
@@ -123,6 +264,7 @@ def _analyze_player(player: PublicPlayerState, events: tuple[PublicEvent, ...] =
         mode_observation_count=mode_observation_count,
         wait_change_signal=wait_change_signal,
         tile_discard_counts=tuple(tile_discard_counts),
+        discard_contexts=discard_contexts,
     )
 
 

@@ -17,11 +17,15 @@ from decision_core.inference.tile_location import infer_tile_location_beliefs
 from decision_core.inference.wait_belief import infer_wait_beliefs
 from decision_strategy import recommend
 from decision_strategy.discard import select_discard
-from decision_strategy.endgame import enumerate_endgame
+from decision_strategy.endgame import EnumerationLimits, enumerate_endgame
+from decision_core.types import PublicEvent
+from assistant.counting import compute_counts
+from assistant.winner_inference import infer_winners
+from assistant_fixtures import WinRecord as AssistWinRecord, make_state, pong as assist_pong
 from engine.game import Game
 from engine.hand import Hand
 from engine.meld import Meld, MeldKind
-from engine.state import GameState
+from engine.state import GameState, WinRecord
 from engine.tiles import Suit, full_wall, parse_tile
 
 
@@ -190,7 +194,7 @@ def test_endgame_hypergeometric_weights_favor_higher_multiplicity_worlds():
         void_suits=[Suit.BING, Suit.WAN, Suit.WAN, Suit.WAN],
     )
     public = from_engine(state, 0, legal_actions=[{"kind": "discard", "tile": "1W"}]).public
-    res = enumerate_endgame(public)
+    res = enumerate_endgame(public, EnumerationLimits(use_behavioral_likelihood=False))
     assert res["status"] == "complete"
     assert res["worlds"] == 7
     assert sum(res["expected_wall_copies"]) == pytest.approx(2.0, abs=1e-4)
@@ -239,3 +243,206 @@ def test_select_discard_endgame_zero_risk_rescue_and_policy_wiring():
     # Also verify recommend() exposes endgame_used in arbitration when complete endgame is passed
     advice = recommend(snap, endgame=fake_endgame)
     assert advice["arbitration"]["endgame_used"] is True
+
+
+def test_opponent_discard_contexts_track_prior_visibility_suji_and_meld_claim():
+    game = Game(seed=211)
+    state = game.reset()
+    state.phase = "play"
+    state.void_suits = [Suit.BING, Suit.WAN, Suit.BING, Suit.TIAO]
+    state.event_log = [
+        {"seq": 0, "type": "discard", "player": 0, "tile": "3T", "mode": "tedashi"},
+        {"seq": 1, "type": "discard", "player": 2, "tile": "6T", "mode": "tedashi"},
+        {"seq": 2, "type": "kong", "player": 1, "tile": "6T", "kong_kind": "exposed", "from_player": 2},
+    ]
+    public = from_engine(state, perspective_player=0).public
+    ev = {row.player_id: row for row in analyze_opponent_discard_evidence(public)}
+    ctx_6t = ev[2].discard_contexts[0]
+    assert ctx_6t.tile == "6T"
+    assert ctx_6t.mode == "tedashi"
+    assert ctx_6t.prior_visible_count == 0
+    assert ctx_6t.suji_partner_visible is True
+    assert ctx_6t.claimed_by_meld is True
+    assert "discard_claimed_by_meld" in ev[2].evidence
+
+
+def test_winner_inference_uses_won_player_discard_history():
+    # Seat 2 (won) has 3 melds + won on 9W (needs 1 pair of 9W + 1 bamboo run from {2T,3T,4T,5T}).
+    # Static unseen pool makes {9W, 2T, 3T, 4T} and {9W, 3T, 4T, 5T} completely symmetric (1:1).
+    # Because seat 2 discarded 6T before winning, behavioral likelihood must prefer 234T over 345T!
+    state = make_state(
+        ["1B", "1B", "2B", "2B", "3B", "3B", "4B", "4B", "5B", "5B", "6B", "6B", "7B"],
+        melds={2: [assist_pong("1W"), assist_pong("2W"), assist_pong("3W")]},
+        voids={2: "B"},
+        won={2: True},
+        hidden={2: 4},
+        wins=[AssistWinRecord(2, "9W", False, 1)],
+        rivers={
+            2: ["6T"],
+            1: [
+                "9W", "9W", "9W",
+                "4W", "4W", "4W", "4W", "5W", "5W", "5W", "5W", "6W", "6W", "6W", "6W",
+                "7W", "7W", "7W", "7W", "8W", "8W", "8W", "8W",
+                "1T", "1T", "1T", "1T", "6T", "6T", "6T",
+                "7T", "7T", "7T", "7T", "8T", "8T", "8T", "8T", "9T", "9T", "9T", "9T",
+                "2T", "2T", "2T", "3T", "3T", "3T", "4T", "4T", "4T", "5T", "5T", "5T",
+            ],
+        },
+    )
+    counts = compute_counts(state)
+    (inf,) = infer_winners(state, counts)
+    assert inf.complete
+    # Expected count of 2T (from 234T) must strictly exceed expected count of 5T (from 345T)
+    assert inf.expected[parse_tile("2T").index] > inf.expected[parse_tile("5T").index]
+
+
+def test_classic_video_2t_5t_9t_across_discard_6t_breaks_symmetry_to_pick_2t():
+    """Exact reproduction of the classic Douyin card-counting hand (2T/5T/9T choice).
+
+    - Hero (seat 0, void B): 99W 234W 2T 56789T + pong 1W
+    - Seat 1 (right, live, void B, 7 concealed): pong 1T + exposed kong 6T (fed by seat 2!)
+      concealed hand is either 234T 55T 99T (World A, waits 5T/9T) or 22T 345T 99T (World B, waits 2T/9T)
+    - Seat 2 (across, WON, void B, 4 concealed: 1 pair 8W + 1 bamboo run 234T or 345T, won on 8W):
+      previously discarded live 6T (after 3T was visible) into seat 1's exposed kong!
+    - Seat 3 (left, WON, void T, 1 concealed 1B, won on 1B)
+    - Unseen bamboo tiles = 2T×2, 3T×2, 4T×2, 5T×2, 9T×2 (10 tiles split across seat 1's 7 + seat 2's 3);
+      7T & 8T completely exhausted!
+    """
+    h0 = Hand.from_strings("9W 9W 2W 3W 4W 2T 5T 7T 7T 8T 9T".split())
+    h0.add_meld(Meld(MeldKind.PONG, (parse_tile("1W"),) * 3, exposed=True))
+
+    h1 = Hand.from_strings("2T 3T 4T 5T 5T 9T 9T".split())
+    h1.add_meld(Meld(MeldKind.PONG, (parse_tile("1T"),) * 3, exposed=True))
+    h1.add_meld(Meld(MeldKind.KONG, (parse_tile("6T"),) * 4, exposed=True, from_player=2))
+
+    h2 = Hand.from_strings("2T 3T 4T 8W".split())
+    for code in ("5W", "6W", "7W"):
+        h2.add_meld(Meld(MeldKind.PONG, (parse_tile(code),) * 3, exposed=True))
+
+    h3 = Hand.from_strings(["1B"])
+    for code in ("2B", "3B", "4B", "5B"):
+        h3.add_meld(Meld(MeldKind.PONG, (parse_tile(code),) * 3, exposed=True))
+
+    hands = [h0, h1, h2, h3]
+    rest = full_wall()
+    for hand in hands:
+        for t in hand.tiles():
+            rest.remove(t)
+        for m in hand.melds:
+            for t in m.tiles:
+                rest.remove(t)
+    # Remove the 2 winning tiles (seat 2 won on 8W, seat 3 won on 1B)
+    rest.remove(parse_tile("8W"))
+    rest.remove(parse_tile("1B"))
+
+    # Empty wall so all remaining tiles are in rivers -> exact 10 unseen bamboo tiles
+    state = GameState(
+        hands=hands,
+        wall=[],
+        phase="play",
+        current_player=0,
+        rivers=[rest, [], [], []],
+        void_suits=[Suit.BING, Suit.BING, Suit.BING, Suit.TIAO],
+        won=[False, False, True, True],
+        win_order=[3, 2],
+        win_records=[
+            None,
+            None,
+            WinRecord(tile=parse_tile("8W"), kind="self_draw", from_player=None),
+            WinRecord(tile=parse_tile("1B"), kind="self_draw", from_player=None),
+        ],
+    )
+    # Remove all non-target bamboo from wall/hands already done; ensure 3T visible before seat 2 discards live 6T
+    state.event_log = [
+        {"seq": 0, "type": "discard", "player": 0, "tile": "3T", "mode": "tedashi"},
+        {"seq": 1, "type": "discard", "player": 2, "tile": "6T", "mode": "tedashi"},
+        {"seq": 2, "type": "kong", "player": 1, "tile": "6T", "kong_kind": "exposed", "from_player": 2},
+        {"seq": 3, "type": "self_draw", "player": 3, "tile": "1B"},
+        {"seq": 4, "type": "self_draw", "player": 2, "tile": "8W"},
+    ]
+    legal = [{"kind": "discard", "tile": t} for t in ("2T", "5T", "9T")]
+    public = from_engine(state, 0, legal_actions=legal).public
+
+    idx_2t, idx_5t, idx_9t = parse_tile("2T").index, parse_tile("5T").index, parse_tile("9T").index
+
+    # 1. Pure static prior without behavioral likelihood: 9T is 100% lethal, 2T and 5T are 50/50 symmetric!
+    static_res = enumerate_endgame(public, EnumerationLimits(use_behavioral_likelihood=False))
+    assert static_res["status"] == "complete"
+    assert static_res["weighted_dealin_prob"][idx_9t] == pytest.approx(1.0)
+    assert static_res["weighted_dealin_prob"][idx_2t] == pytest.approx(0.5, abs=1e-4)
+    assert static_res["weighted_dealin_prob"][idx_5t] == pytest.approx(0.5, abs=1e-4)
+
+    # 2. Full Bayesian endgame with behavioral likelihood: seat 2's 6T discard breaks symmetry -> 2T is far safer than 5T!
+    full_res = enumerate_endgame(public)
+    assert full_res["status"] == "complete"
+    assert full_res["weighted_dealin_prob"][idx_9t] == pytest.approx(1.0)
+    assert full_res["weighted_dealin_prob"][idx_5t] > 0.65
+    assert full_res["weighted_dealin_prob"][idx_2t] < 0.35
+
+    # 3. Strategy arbitration rescues hero from lethal 9T or risky 5T directly to 2T!
+    snap = build_decision_snapshot(state, 0, legal_actions=legal)
+    cands = snap.candidates["table"].candidates
+    by_tile = {c.action["tile"]: c for c in cands}
+    c2, c5, c9 = by_tile["2T"], by_tile["5T"], by_tile["9T"]
+    same_shape = replace(c2.hand_shape, post_shanten=1, keeps_ting=False)
+    c2 = replace(c2, hand_shape=same_shape)
+    c5 = replace(c5, hand_shape=same_shape)
+    c9 = replace(c9, hand_shape=same_shape)
+    rows = [
+        {"action_id": c5.action_id, "ev_score": 1.00, "ev_fan": 0.0, "shanten_after": 1},
+        {"action_id": c2.action_id, "ev_score": 0.90, "ev_fan": 0.0, "shanten_after": 1},
+        {"action_id": c9.action_id, "ev_score": 0.85, "ev_fan": 0.0, "shanten_after": 1},
+    ]
+    pick, reason = select_discard(rows, [c5, c2, c9], mode="balanced", endgame=full_res)
+    assert pick == c2.action_id
+    assert reason == "exact_endgame_risk_reduction"
+
+
+def test_endgame_dynamic_wall_trigger_activates_at_wall_18_with_single_live_opponent():
+    # Two opponents have already won (only 1 live opponent left) and wall_count=18 (> 12!).
+    # Dynamic trigger widens cap to single_live_wall=24, so exact enumeration runs instead of returning None.
+    h0 = Hand.from_strings(["1W", "2W", "3W", "4W", "5W", "6W", "7W"] * 2)
+    h1 = Hand.from_strings(["5T"])
+    for code in ("1T", "2T", "3T", "4T"):
+        h1.add_meld(Meld(MeldKind.PONG, (parse_tile(code),) * 3, exposed=True))
+    h2 = Hand.from_strings(["6T"])
+    for code in ("1B", "2B", "3B", "4B"):
+        h2.add_meld(Meld(MeldKind.PONG, (parse_tile(code),) * 3, exposed=True))
+    h3 = Hand.from_strings(["7T"])
+    for code in ("5B", "6B", "7B", "8B"):
+        h3.add_meld(Meld(MeldKind.PONG, (parse_tile(code),) * 3, exposed=True))
+    hands = [h0, h1, h2, h3]
+    rest = full_wall()
+    for hand in hands:
+        for t in hand.tiles():
+            rest.remove(t)
+        for m in hand.melds:
+            for t in m.tiles:
+                rest.remove(t)
+    rest.remove(parse_tile("6T"))
+    rest.remove(parse_tile("7T"))
+    # Keep 18 void-for-live-opp tiles in wall (all WAN + BING) so wall_count == 18 > 12
+    wall = [t for t in rest if t.suit is not Suit.TIAO][:18]
+    for t in wall:
+        rest.remove(t)
+    state = GameState(
+        hands=hands,
+        wall=wall,
+        phase="play",
+        current_player=0,
+        rivers=[rest[i::4] for i in range(4)],
+        void_suits=[Suit.BING, Suit.WAN, Suit.WAN, Suit.WAN],
+        won=[False, False, True, True],
+        win_order=[2, 3],
+        win_records=[
+            None,
+            None,
+            WinRecord(tile=parse_tile("6T"), kind="self_draw", from_player=None),
+            WinRecord(tile=parse_tile("7T"), kind="self_draw", from_player=None),
+        ],
+    )
+    public = from_engine(state, 0, legal_actions=[{"kind": "discard", "tile": "1W"}]).public
+    assert public.wall_count.value == 18
+    res = enumerate_endgame(public)
+    assert res is not None and res["status"] == "complete"
+

@@ -19,6 +19,10 @@ import numpy as np
 from assistant.counting import TileCounts
 from assistant.state import AssistantState
 from assistant.tiles import SUIT_ORDER, tidx
+from decision_core.inference.behavioral_likelihood import (
+    contexts_from_plain_discards,
+    hand_behavioral_weights,
+)
 
 ENUM_LIMIT = 20_000  # 单人可能组合超过这个数就不展开(改用分花色 DP 算精确边缘分布)
 JOINT_LIMIT = 400_000  # 两名胡牌者联合过滤的组合对上限
@@ -561,6 +565,13 @@ def infer_winners(
     total_floor = sum(base_floor_of.values(), zero)
     pool = np.maximum(unseen - total_floor, 0)
 
+    # 为每位已胡家计算历史非缺门弃牌的行为似然权重(零泄漏: 仅用该已胡家的公开牌河)
+    behav_by_seat: dict[int, np.ndarray] = {}
+    for record, view, status, cands, _, _, _, _ in pending:
+        if status == STATUS_COMPLETE and len(cands) > 0:
+            ctxs = contexts_from_plain_discards(view.discards, view.discard_tsumogiri)
+            behav_by_seat[record.seat] = hand_behavioral_weights(cands, ctxs, void_suit=view.void_suit)
+
     complete = [item for item in pending if item[2] == STATUS_COMPLETE]
     joint_weights: dict[int, np.ndarray] = {}
     if len(complete) == 2 and len(complete[0][3]) * len(complete[1][3]) <= joint_limit:
@@ -574,7 +585,9 @@ def infer_winners(
         a_sub = a_arr[:, cols]
         b_sub = b_arr[:, cols]
         u_sub = pool[cols]
-        base = _COMB[u_sub[None, :], a_sub].prod(axis=1)
+        behav_a = behav_by_seat.get(rec_a.seat, np.ones(len(a_sub), dtype=np.float64))
+        behav_b = behav_by_seat.get(rec_b.seat, np.ones(len(b_sub), dtype=np.float64))
+        base = _COMB[u_sub[None, :], a_sub].prod(axis=1) * behav_a
         wa = np.zeros(len(a_sub))
         wb = np.zeros(len(b_sub))
         for i in range(len(a_sub)):
@@ -582,7 +595,7 @@ def infer_winners(
             ok = (b_sub <= rest).all(axis=1)
             if not ok.any():
                 continue
-            weight = base[i] * _COMB[rest[None, :], b_sub[ok]].prod(axis=1)
+            weight = base[i] * (_COMB[rest[None, :], b_sub[ok]].prod(axis=1) * behav_b[ok])
             wa[i] = weight.sum()
             wb[ok] += weight
         joint_weights[rec_a.seat] = wa
@@ -592,7 +605,11 @@ def infer_winners(
     for record, view, status, cands, own_floor, deduced_floor, win_range, cannot in pending:
         if status == STATUS_COMPLETE:
             joint = record.seat in joint_weights
-            weights = joint_weights[record.seat] if joint else _ways(pool, cands - own_floor)
+            if joint:
+                weights = joint_weights[record.seat]
+            else:
+                behav = behav_by_seat.get(record.seat, np.ones(len(cands), dtype=np.float64))
+                weights = _ways(pool, cands - own_floor) * behav
             results.append(
                 _build(record.seat, record.tile, view.hidden_count, cands, weights, joint, cannot, win_range)
             )
