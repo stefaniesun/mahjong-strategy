@@ -11,6 +11,8 @@ ENDGAME_HIGH_RISK_FLOOR = 0.25
 TRIPLET_KONG_WALL_COPY_FLOOR = 0.25
 TRIPLET_DRAW_TOLERANCE = 0.05
 TRIPLET_RISK_TOLERANCE = 0.02
+ENDGAME_PONG_TRAP_GAP = 0.80
+ENDGAME_PONG_TRAP_FLOOR = 0.50
 
 
 def discard_rows(options: list[dict], candidates: list[ActionCandidate]) -> list[dict]:
@@ -144,6 +146,36 @@ def select_discard(
             if lead_exact_risk - best_risk >= 0.25:
                 return best_id, "exact_endgame_risk_reduction"
 
+        # (c) Anti-pong-into-tenpai rescue: when discarding the lead tile lets a proven-unready
+        #     opponent pong straight into tenpai (destroying our chajiao collection), switch to a
+        #     same-shanten alternative that avoids feeding the pong without increasing deal-in risk.
+        pong_probs = endgame.get("pong_into_tenpai_prob")
+        if isinstance(pong_probs, list) and len(pong_probs) == 27:
+            lead_pong_risk = float(pong_probs[keep])
+            if lead_pong_risk >= ENDGAME_PONG_TRAP_FLOOR:
+                safe_pong_alts: list[tuple[float, float, float, int]] = []
+                for alt in rows[1:]:
+                    if round(lead["ev_score"] - alt["ev_score"], 4) > ENDGAME_PONG_TRAP_GAP:
+                        break
+                    alt_id = alt["action_id"]
+                    if not (0 <= alt_id < 27):
+                        continue
+                    second = by_id[alt_id]
+                    b = second.hand_shape
+                    if (
+                        a.post_shanten is not None
+                        and a.post_shanten == b.post_shanten
+                        and a.keeps_ting == b.keeps_ting
+                        and lead["shanten_after"] == alt["shanten_after"]
+                    ):
+                        alt_risk = float(dealin_probs[alt_id])
+                        alt_pong = float(pong_probs[alt_id])
+                        if alt_risk <= lead_exact_risk + 0.02 and (lead_pong_risk - alt_pong) >= 0.40:
+                            safe_pong_alts.append((alt_risk, alt_pong, -float(alt["ev_score"]), alt_id))
+                if safe_pong_alts:
+                    _, _, _, best_id = min(safe_pong_alts)
+                    return best_id, "exact_endgame_avoid_pong_tenpai"
+
     alt = rows[1]
     if round(lead["ev_score"] - alt["ev_score"], 4) > MAX_GAP:
         return keep, "ev_gap"
@@ -160,13 +192,16 @@ def select_discard(
     if has_exact and 0 <= keep < 27 and 0 <= second.action_id < 27:
         dealin_probs = endgame["weighted_dealin_prob"]
         exp_wall = endgame["expected_wall_copies"]
+        pong_probs = endgame.get("pong_into_tenpai_prob")
+        pong_a = float(pong_probs[keep]) if isinstance(pong_probs, list) and len(pong_probs) == 27 else 0.0
+        pong_b = float(pong_probs[second.action_id]) if isinstance(pong_probs, list) and len(pong_probs) == 27 else 0.0
         risk_a, risk_b = float(dealin_probs[keep]), float(dealin_probs[second.action_id])
         draw_a = _exact_endgame_draw_prob(first, exp_wall)
         draw_b = _exact_endgame_draw_prob(second, exp_wall)
-        safer = round(risk_b, 4) < round(risk_a, 4)
+        safer = round(risk_b, 4) < round(risk_a, 4) or round(pong_b, 4) < round(pong_a, 4)
         faster = round(draw_b, 4) > round(draw_a, 4)
         improves = safer if mode == "defense" else faster if mode in {"attack", "switch_fast_win"} else safer or faster
-        if improves and risk_b <= risk_a and draw_b >= draw_a:
+        if improves and risk_b <= risk_a and pong_b <= pong_a and draw_b >= draw_a:
             return second.action_id, "exact_endgame_dominance"
         return keep, "no_dominance"
 

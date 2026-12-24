@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -22,6 +23,129 @@ from decision_core.inference.opponent_evidence import (
 )
 from decision_core.types import PublicGameState
 from decision_strategy.projection import assistant_view
+
+_SUIT_TO_IDX = {"W": 0, "T": 1, "B": 2}
+_TWO_SUIT_SUBSETS = ((0, 1), (0, 2), (1, 2))
+
+
+@lru_cache(maxsize=65536)
+def _suit_all_melds(counts9: tuple[int, ...]) -> bool:
+    for i, c in enumerate(counts9):
+        if c:
+            break
+    else:
+        return True
+    work = list(counts9)
+    if work[i] >= 3:
+        work[i] -= 3
+        if _suit_all_melds(tuple(work)):
+            return True
+        work[i] += 3
+    if i <= 6 and work[i + 1] > 0 and work[i + 2] > 0:
+        work[i] -= 1
+        work[i + 1] -= 1
+        work[i + 2] -= 1
+        if _suit_all_melds(tuple(work)):
+            return True
+    return False
+
+
+@lru_cache(maxsize=65536)
+def _suit_pair_and_melds(counts9: tuple[int, ...]) -> bool:
+    for i, c in enumerate(counts9):
+        if c >= 2:
+            work = list(counts9)
+            work[i] -= 2
+            if _suit_all_melds(tuple(work)):
+                return True
+    return False
+
+
+def _waits_for_melded_hand(counts27: list[int], void_idx: int | None, meld_copies: tuple[int, ...]) -> int:
+    """Bitmask of winning tiles for a concealed hand with >=1 meld (no seven pairs)."""
+    s_sums = (sum(counts27[0:9]), sum(counts27[9:18]), sum(counts27[18:27]))
+    # Check each suit that could legally accept the winning tile so residues become one 2 and two 0s.
+    mask = 0
+    for s in range(3):
+        if s == void_idx:
+            continue
+        rem = [s_sums[0] % 3, s_sums[1] % 3, s_sums[2] % 3]
+        rem[s] = (rem[s] + 1) % 3
+        if sorted(rem) != [0, 0, 2]:
+            continue
+        # Other two suits must already decompose into melds (or pair+melds if one of them has rem==2).
+        other_ok = True
+        for os_idx in range(3):
+            if os_idx == s:
+                continue
+            seg = tuple(counts27[os_idx * 9:(os_idx + 1) * 9])
+            ok = _suit_pair_and_melds(seg) if rem[os_idx] == 2 else _suit_all_melds(seg)
+            if not ok:
+                other_ok = False
+                break
+        if not other_ok:
+            continue
+        need_pair = rem[s] == 2
+        base = s * 9
+        seg_list = counts27[base:base + 9]
+        for r in range(9):
+            idx = base + r
+            if counts27[idx] + meld_copies[idx] >= 4:
+                continue
+            # Winning tile must touch an existing tile in this suit (or form pair/meld).
+            if seg_list[r] == 0 and (r == 0 or seg_list[r - 1] == 0) and (r == 8 or seg_list[r + 1] == 0):
+                continue
+            seg_list[r] += 1
+            seg_t = tuple(seg_list)
+            if _suit_pair_and_melds(seg_t) if need_pair else _suit_all_melds(seg_t):
+                mask |= 1 << idx
+            seg_list[r] -= 1
+    return mask
+
+
+def _player_meld_copies(player: PlayerView) -> tuple[int, ...]:
+    copies = [0] * 27
+    for meld in player.melds:
+        copies[tidx(meld.tile)] += meld.size
+    return tuple(copies)
+
+
+def _pong_into_tenpai_info(
+    hand: np.ndarray,
+    void_suit: str | None,
+    meld_copies: tuple[int, ...],
+) -> tuple[int, dict[int, int]]:
+    """Return `(pong_mask, {pong_tile_idx: union_post_waits_mask})` for an unready hand."""
+    void_idx = _SUIT_TO_IDX.get(void_suit) if void_suit else None
+    pong_mask = 0
+    post_waits: dict[int, int] = {}
+    counts = hand.tolist()
+    for t in range(27):
+        if counts[t] < 2:
+            continue
+        if void_idx is not None and (t // 9) == void_idx:
+            continue
+        # Simulate ponging t: remove 2 copies from concealed hand, add 3 to meld_copies.
+        counts[t] -= 2
+        m_after = list(meld_copies)
+        m_after[t] += 3
+        m_after_t = tuple(m_after)
+        union_waits = 0
+        for u in range(27):
+            if counts[u] == 0:
+                continue
+            counts[u] -= 1
+            # Only tenpai if void suit is completely cleared after discard u.
+            if void_idx is None or sum(counts[void_idx * 9:(void_idx + 1) * 9]) == 0:
+                wmask = _waits_for_melded_hand(counts, void_idx, m_after_t)
+                if wmask:
+                    union_waits |= wmask
+            counts[u] += 1
+        counts[t] += 2
+        if union_waits:
+            pong_mask |= 1 << t
+            post_waits[t] = union_waits
+    return pong_mask, post_waits
 
 
 @dataclass(frozen=True)
@@ -62,6 +186,130 @@ class _Domain:
     player: PlayerView
     hands: np.ndarray
     waits: list[int]
+    proven_unready: bool = False
+
+
+def _tighten_unconditional_caps(
+    players: list[PlayerView],
+    supply: np.ndarray,
+    mandatory: np.ndarray,
+    free: np.ndarray,
+    seat_idx: int,
+) -> np.ndarray:
+    """Tightest unconditional tile upper bounds for seat_idx without assuming live opponents are tenpai.
+
+    Only already-won opponents are unconditionally known to hold 0 tiles of their void suit.
+    """
+    avail = (free + mandatory[seat_idx]).astype(np.int16, copy=True)
+    others = [j for j in range(len(players)) if j != seat_idx]
+    for subset in _TWO_SUIT_SUBSETS:
+        tile_indices = [s * 9 + r for s in subset for r in range(9)]
+        forced_in_subset = 0
+        for j in others:
+            other = players[j]
+            v_idx = _SUIT_TO_IDX.get(other.void_suit)
+            if other.won and v_idx is not None and v_idx not in subset:
+                forced_in_subset += other.hidden_count
+            else:
+                forced_in_subset += int(mandatory[j, tile_indices].sum())
+        supply_in_subset = int(supply[tile_indices].sum())
+        max_remaining = max(0, supply_in_subset - forced_in_subset)
+        if max_remaining == 0:
+            for ti in tile_indices:
+                avail[ti] = int(mandatory[seat_idx, ti])
+    return avail
+
+
+def _enumerate_unready_domain(
+    player: PlayerView,
+    caps: np.ndarray,
+    floor: np.ndarray,
+    limits: EnumerationLimits,
+) -> _Domain:
+    """Enumerate all valid non-void concealed hands of size `player.hidden_count` for a proven-unready seat."""
+    void_idx = _SUIT_TO_IDX.get(player.void_suit)
+    base = floor.astype(np.int16, copy=True)
+    extra_caps = np.maximum(0, caps - base)
+    if void_idx is not None:
+        extra_caps[void_idx * 9:(void_idx + 1) * 9] = 0
+    need = player.hidden_count - int(base.sum())
+    if need < 0 or int(extra_caps.sum()) < need:
+        return _Domain(player, np.zeros((0, 27), dtype=np.uint8), [], proven_unready=True)
+    active = [int(i) for i in np.flatnonzero(extra_caps)]
+    suffix = [0] * (len(active) + 1)
+    for k in range(len(active) - 1, -1, -1):
+        suffix[k] = suffix[k + 1] + int(extra_caps[active[k]])
+    rows: list[list[int]] = []
+    cur = base.tolist()
+
+    def dfs(pos: int, rem: int) -> None:
+        if rem == 0:
+            rows.append(cur.copy())
+            if len(rows) > limits.hands_per_seat:
+                raise _Limit("unready_hands")
+            return
+        if pos == len(active) or rem > suffix[pos]:
+            return
+        t = active[pos]
+        cap_t = int(extra_caps[t])
+        max_take = min(cap_t, rem)
+        min_take = max(0, rem - suffix[pos + 1])
+        for take in range(max_take, min_take - 1, -1):
+            cur[t] += take
+            dfs(pos + 1, rem - take)
+            cur[t] -= take
+
+    dfs(0, need)
+    arr = np.asarray(rows, dtype=np.uint8).reshape(-1, 27) if rows else np.zeros((0, 27), dtype=np.uint8)
+    return _Domain(player, arr, [0] * len(arr), proven_unready=True)
+
+
+def _compatible_with_won_seats(
+    live_domain: _Domain,
+    won_domains: list[_Domain],
+    supply: np.ndarray,
+) -> bool:
+    """Return whether at least one hand in live_domain fits alongside all already-won seats."""
+    if not won_domains:
+        return len(live_domain.hands) > 0
+    if len(won_domains) == 1:
+        w0 = won_domains[0].hands
+        m0 = _capacity_masks(w0)
+        full0 = (1 << len(w0)) - 1
+        for h in live_domain.hands:
+            left = (supply - h).tolist()
+            ok = full0
+            for t in np.flatnonzero(h):
+                ok &= m0[t][left[t]]
+                if not ok:
+                    break
+            if ok:
+                return True
+        return False
+    # 2 won seats: exact join check
+    w0, w1 = won_domains[0].hands, won_domains[1].hands
+    m0, m1 = _capacity_masks(w0), _capacity_masks(w1)
+    used0 = [[(t, int(n)) for t, n in enumerate(h) if n] for h in w0]
+    full0, full1 = (1 << len(w0)) - 1, (1 << len(w1)) - 1
+    for h in live_domain.hands:
+        left = (supply - h).tolist()
+        p0, p1 = full0, full1
+        for t in np.flatnonzero(h):
+            p0 &= m0[t][left[t]]
+            p1 &= m1[t][left[t]]
+            if not p0 or not p1:
+                break
+        if not p0 or not p1:
+            continue
+        for j in _indices(p0):
+            m = p1
+            for t, cnt in used0[j]:
+                m &= m1[t][left[t] - cnt]
+                if not m:
+                    break
+            if m:
+                return True
+    return False
 
 
 def _domain(state: AssistantState, player: PlayerView, caps: np.ndarray, floor: np.ndarray,
@@ -201,13 +449,52 @@ def _summary(
     in_wall = (wall > 0) @ (1 << np.arange(27, dtype=np.int64))
     bit_positions = np.arange(27, dtype=np.int64)[None, :]
     ron_counts = np.zeros((len(indices), 27), dtype=np.int8)
-    dealin_by_seat: dict[int, list[float]] = {}
+    pong_trap_counts = np.zeros((len(indices), 27), dtype=np.int8)
+    dealin_by_seat: dict[str, list[float]] = {}
+    pong_into_tenpai_by_seat: dict[str, list[float]] = {}
+    pong_traps: list[dict] = []
+    proven_unready_seats: list[int] = []
     seats = []
     for domain, ids in zip(domains, indices.T):
         distinct = np.unique(ids)
-        seat = {"seat": domain.player.seat, "won": domain.player.won,
-                "independent": len(domain.hands), "compatible": len(distinct)}
-        if not domain.player.won:
+        readiness = "won" if domain.player.won else ("proven_unready" if domain.proven_unready else "assumed_tenpai")
+        seat = {
+            "seat": domain.player.seat,
+            "won": domain.player.won,
+            "readiness": readiness,
+            "tenpai_possible": not domain.proven_unready,
+            "independent": len(domain.hands),
+            "compatible": len(distinct),
+        }
+        if domain.proven_unready:
+            proven_unready_seats.append(domain.player.seat)
+            dealin_by_seat[str(domain.player.seat)] = [0.0] * 27
+            seat["wait_groups"] = 0
+            seat["no_wall_outs"] = len(indices)
+            seat["waits"] = []
+            # Exact pong-into-tenpai probability across compatible unready hands.
+            meld_copies = _player_meld_copies(domain.player)
+            hand_pong_masks = np.zeros(len(domain.hands), dtype=np.int64)
+            waits_by_tile: dict[int, int] = {}
+            for hid in distinct:
+                pmask, pwaits = _pong_into_tenpai_info(domain.hands[hid], domain.player.void_suit, meld_copies)
+                hand_pong_masks[hid] = pmask
+                for t_idx, wmask in pwaits.items():
+                    waits_by_tile[t_idx] = waits_by_tile.get(t_idx, 0) | wmask
+            world_pmasks = hand_pong_masks[ids]
+            phits = ((world_pmasks[:, None] >> bit_positions) & 1).astype(np.int8)
+            pong_trap_counts += phits
+            seat_pong_probs = [round(float(v), 6) for v in (probs @ phits)]
+            pong_into_tenpai_by_seat[str(domain.player.seat)] = seat_pong_probs
+            for t_idx, p_val in enumerate(seat_pong_probs):
+                if p_val > 0.0:
+                    pong_traps.append({
+                        "seat": domain.player.seat,
+                        "tile": ttext(t_idx),
+                        "prob": round(float(p_val), 4),
+                        "post_waits": [ttext(w) for w in _indices(waits_by_tile.get(t_idx, 0))],
+                    })
+        elif not domain.player.won:
             masks = np.asarray(domain.waits, dtype=np.int64)
             world_masks = masks[ids]
             hits = ((world_masks[:, None] >> bit_positions) & 1).astype(np.int8)
@@ -226,6 +513,8 @@ def _summary(
     expected_wall_copies = [round(float(v), 6) for v in (probs @ wall.astype(np.float64))]
     weighted_dealin_prob = [round(float(v), 6) for v in (probs @ (ron_counts >= 1).astype(np.float64))]
     weighted_multi_ron_prob = [round(float(v), 6) for v in (probs @ (ron_counts >= 2).astype(np.float64))]
+    pong_into_tenpai_prob = [round(float(v), 6) for v in (probs @ (pong_trap_counts >= 1).astype(np.float64))]
+    pong_traps.sort(key=lambda item: (-item["prob"], item["seat"], item["tile"]))
 
     result = {
         "status": "complete", "worlds": len(indices), "seats": seats,
@@ -237,6 +526,10 @@ def _summary(
         "weighted_dealin_prob": weighted_dealin_prob,
         "weighted_multi_ron_prob": weighted_multi_ron_prob,
         "dealin_by_seat": dealin_by_seat,
+        "proven_unready_seats": proven_unready_seats,
+        "pong_into_tenpai_prob": pong_into_tenpai_prob,
+        "pong_into_tenpai_by_seat": pong_into_tenpai_by_seat,
+        "pong_traps": pong_traps,
     }
     if len(indices) <= 12:
         result["allocations"] = [
@@ -277,18 +570,77 @@ def enumerate_endgame(public: PublicGameState, limits: EnumerationLimits = Enume
     if (max(counts.seen) > 4 or free.min() < 0
             or supply.sum() != state.wall_count + sum(p.hidden_count for p in players)):
         return {"status": "incomplete"}
+    unconditional_caps = [
+        _tighten_unconditional_caps(players, supply, mandatory, free, idx)
+        for idx in range(len(players))
+    ]
+    proven_unready_indices: set[int] = set()
     try:
-        domains = []
-        for player, floor in zip(players, mandatory):
-            domain = _domain(state, player, free + floor, floor, limits)
+        domains: list[_Domain] = []
+        for idx, (player, floor, cap) in enumerate(zip(players, mandatory, unconditional_caps)):
+            domain = _domain(state, player, cap, floor, limits)
             if not len(domain.hands):
-                return {"status": "no_match"}
+                if player.won:
+                    return {"status": "no_match"}
+                proven_unready_indices.add(idx)
             domains.append(domain)
-        indices = _join(domains, supply, limits)
+
+        # If a live seat has tenpai candidates individually, verify it can still coexist with
+        # observed already-won seats (which are facts, not assumptions).
+        won_domains = [d for d in domains if d.player.won and len(d.hands) > 0]
+        if won_domains and not proven_unready_indices:
+            indices = _join(domains, supply, limits)
+            if not len(indices):
+                for idx, d in enumerate(domains):
+                    if not d.player.won and not _compatible_with_won_seats(d, won_domains, supply):
+                        proven_unready_indices.add(idx)
+                if not proven_unready_indices:
+                    return {"status": "no_match"}
+        elif not proven_unready_indices:
+            indices = _join(domains, supply, limits)
+            if not len(indices):
+                return {"status": "no_match"}
+
+        if proven_unready_indices:
+            # Replace proven-unready live domains with their general concealed-hand domains so we can
+            # still compute exact wall distributions, other live seats' waits, and pong-into-tenpai traps.
+            try:
+                for idx in sorted(proven_unready_indices):
+                    domains[idx] = _enumerate_unready_domain(
+                        players[idx], unconditional_caps[idx], mandatory[idx], limits
+                    )
+                    if not len(domains[idx].hands):
+                        raise _Limit("unready_void_held")
+                indices = _join(domains, supply, limits)
+                if not len(indices):
+                    raise _Limit("unready_join_empty")
+            except _Limit:
+                # Even if full unready joint enumeration exceeds budget or the unready player still
+                # holds a void-suit tile, never discard the mathematically proven unready fact!
+                unready_seats = [players[idx].seat for idx in sorted(proven_unready_indices)]
+                return {
+                    "status": "unready_detected",
+                    "proven_unready_seats": unready_seats,
+                    "seats": [
+                        {
+                            "seat": players[idx].seat,
+                            "won": players[idx].won,
+                            "readiness": (
+                                "won" if players[idx].won
+                                else ("proven_unready" if idx in proven_unready_indices else "assumed_tenpai")
+                            ),
+                            "tenpai_possible": idx not in proven_unready_indices,
+                            "independent": 0 if idx in proven_unready_indices else len(domains[idx].hands),
+                            "compatible": 0,
+                        }
+                        for idx in range(len(players))
+                    ],
+                    "pong_into_tenpai_prob": [0.0] * 27,
+                    "pong_into_tenpai_by_seat": {},
+                    "pong_traps": [],
+                }
     except _Limit as exc:
         return {"status": "limit", "reason": str(exc), "limit": limits.worlds}
-    if not len(indices):
-        return {"status": "no_match"}
     ev_rows = analyze_opponent_discard_evidence(public) if limits.use_behavioral_likelihood else ()
     contexts_by_seat = {row.player_id: row.discard_contexts for row in ev_rows if row.discard_contexts}
     return _summary(

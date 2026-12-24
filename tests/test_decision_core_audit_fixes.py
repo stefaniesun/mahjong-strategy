@@ -446,3 +446,104 @@ def test_endgame_dynamic_wall_trigger_activates_at_wall_18_with_single_live_oppo
     res = enumerate_endgame(public)
     assert res is not None and res["status"] == "complete"
 
+
+def _build_classic_2w_vs_9w_unready_puzzle():
+    """Exact board from classic Sichuan Mahjong puzzle:
+    Hero (seat 0): melds 1W*3, 3W*3, concealed 2W 4W 5W 6W 6W 7W 8W 9W.
+    Seat 3 (Upper): pure WAN (void BING, 0 TIAO unseen), pong 9W*3 + 10 unseen WANs
+    y = [1W, 2W, 2W, 4W, 5W, 5W, 6W, 7W, 8W, 8W] -> 1-shanten (0 tenpai hands!).
+    Discarding 2W lets Seat 3 pong 2W -> discard 1W -> tenpai on 3W/6W!
+    """
+    def pong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.PONG, (t, t, t), exposed=True)
+
+    def make_hand(concealed: list[str], melds: list[Meld]) -> Hand:
+        h = Hand.from_strings(concealed)
+        for m in melds:
+            h.add_meld(m)
+        return h
+
+    p0_r = ["1T", "2T", "3T", "4T", "5T", "6T", "7T", "8T", "9T", "1B", "2B", "3B", "4B"]
+    p1_r = ["2W", "3W", "4W", "5W", "1T", "2T", "3T", "5T", "6T", "7T", "8T", "9T", "7B"]
+    p2_r = ["4W", "6W", "7W", "7W", "8W", "1T", "2T", "3T", "5T", "6T", "7T", "8T", "9T"]
+    p3_r = ["1T", "2T", "3T", "5T", "6T", "7T", "8T", "9T", "1B", "2B", "3B", "4B"]
+    hands = [
+        make_hand(["2W", "4W", "5W", "6W", "6W", "7W", "8W", "9W"], [pong("1W"), pong("3W")]),
+        make_hand(["1B", "2B", "3B", "4B"], [pong("5B"), pong("6B"), pong("8B")]),
+        make_hand(["1B", "2B", "3B", "5B", "6B", "7B", "7B", "7B"], [pong("9B"), pong("4T")]),
+        make_hand(["1W", "2W", "2W", "4W", "5W", "5W", "6W", "7W", "8W", "8W"], [pong("9W")]),
+    ]
+    rivers = [[parse_tile(x) for x in r] for r in (p0_r, p1_r, p2_r, p3_r)]
+    state = GameState(
+        hands=hands,
+        wall=[parse_tile(x) for x in ("4B", "8B", "9B")],
+        phase="play",
+        current_player=0,
+        rivers=rivers,
+        void_suits=[Suit.TIAO, Suit.WAN, Suit.WAN, Suit.BING],
+        won=[False, False, True, False],
+        win_order=[2],
+        win_records=[
+            None,
+            None,
+            WinRecord(tile=parse_tile("7B"), kind="self_draw", from_player=None),
+            None,
+        ],
+    )
+    legal = [{"kind": "discard", "tile": t} for t in ("2W", "4W", "5W", "6W", "7W", "8W", "9W")]
+    return state, legal
+
+
+def test_classic_2w_vs_9w_proves_upper_unready_and_detects_pong_into_tenpai():
+    state, legal = _build_classic_2w_vs_9w_unready_puzzle()
+    public = from_engine(state, 0, legal_actions=legal).public
+    eg = enumerate_endgame(public)
+    assert eg is not None
+    assert eg["status"] == "complete"
+    assert eg["proven_unready_seats"] == [3]
+
+    seat3 = next(s for s in eg["seats"] if s["seat"] == 3)
+    assert seat3["readiness"] == "proven_unready"
+    assert seat3["tenpai_possible"] is False
+    assert eg["dealin_by_seat"]["3"] == [0.0] * 27
+
+    idx_2w, idx_5w, idx_6w, idx_8w, idx_9w = (parse_tile(t).index for t in ("2W", "5W", "6W", "8W", "9W"))
+    assert eg["pong_into_tenpai_prob"][idx_2w] == pytest.approx(1.0)
+    assert eg["pong_into_tenpai_prob"][idx_8w] == pytest.approx(1.0)
+    assert eg["pong_into_tenpai_prob"][idx_5w] == pytest.approx(0.0)
+    assert eg["pong_into_tenpai_prob"][idx_6w] == pytest.approx(0.0)
+    assert eg["pong_into_tenpai_prob"][idx_9w] == pytest.approx(0.0)
+
+    trap_2w = next(t for t in eg["pong_traps"] if t["seat"] == 3 and t["tile"] == "2W")
+    assert trap_2w["prob"] == pytest.approx(1.0)
+    assert trap_2w["post_waits"] == ["3W", "6W"]
+
+    # Even if legacy EV ranks 2W #1 (e.g., higher fan or wider wait count), exact endgame arbitration
+    # refuses to feed the 2W pong-into-tenpai trap and switches to a safe same-shanten discard!
+    snap = build_decision_snapshot(state, 0, legal_actions=legal)
+    by_tile = {c.action["tile"]: c for c in snap.candidates["table"].candidates}
+    c2, c9, c6 = by_tile["2W"], by_tile["9W"], by_tile["6W"]
+    rows = [
+        {"action_id": c2.action_id, "ev_score": 4.80, "ev_fan": 3.0, "shanten_after": 0},
+        {"action_id": c9.action_id, "ev_score": 4.35, "ev_fan": 2.0, "shanten_after": 0},
+        {"action_id": c6.action_id, "ev_score": 4.30, "ev_fan": 2.0, "shanten_after": 0},
+    ]
+    pick, reason = select_discard(rows, [c2, c9, c6], mode="defense", endgame=eg)
+    assert pick == c9.action_id
+    assert reason == "exact_endgame_avoid_pong_tenpai"
+
+
+def test_proven_unready_surfaces_even_when_joint_enumeration_hits_budget():
+    state, legal = _build_classic_2w_vs_9w_unready_puzzle()
+    public = from_engine(state, 0, legal_actions=legal).public
+    # Tight world limit forces joint enumeration to abort, yet proven-unready status must still be surfaced!
+    eg = enumerate_endgame(public, EnumerationLimits(worlds=5))
+    assert eg is not None
+    assert eg["status"] == "unready_detected"
+    assert eg["proven_unready_seats"] == [3]
+    seat3 = next(s for s in eg["seats"] if s["seat"] == 3)
+    assert seat3["readiness"] == "proven_unready"
+    assert seat3["tenpai_possible"] is False
+
+

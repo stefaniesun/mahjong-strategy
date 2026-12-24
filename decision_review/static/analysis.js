@@ -29,9 +29,17 @@ function choiceDetail() {
   const c=chosenCandidate()||topPick();
   if (!c || c.action.kind!=="discard") return "";
   const useful=c.extensions.useful_tiles;
-  const risks=ctx.opponent_wait.map((w,i)=>names[w.player_id]+" "+pct(c.defense.opponent_probabilities[i])).join("　");
+  const unreadySeats=ctx.endgame_enumeration?.proven_unready_seats || [];
+  const risks=ctx.opponent_wait.map((w,i)=>{
+    const isUnready=unreadySeats.includes(w.player_id);
+    return names[w.player_id]+" "+(isUnready?"0%（未听）":pct(c.defense.opponent_probabilities[i]));
+  }).join("　");
+  const trap=(ctx.endgame_enumeration?.pong_traps || []).filter(t=>t.tile===c.action.tile);
+  const trapNote=trap.length
+    ? `<div class="pong-warn">⚠ 喂碰进听：打出 ${tileName(c.action.tile)} 有 ${trap.map(t=>`${names[t.seat]} ${pct(t.prob,0)}${t.post_waits?.length?"（碰后听 "+t.post_waits.map(tileName).join("、")+"）":""}`).join("；")} 概率让未听牌对手碰牌直接进听。</div>`
+    : "";
   return `<div class="detail"><b>${label(c.action)} 后</b>　${shanten(c.hand_shape.post_shanten)} · 进张 ${c.hand_shape.useful_live_count} 张
-    <p>${useful?.length?list(useful):"暂无有效进张"}</p><small>点炮估计　${risks||"—"}</small>${scoreDetail(c)}</div>`;
+    <p>${useful?.length?list(useful):"暂无有效进张"}</p><small>点炮估计　${risks||"—"}</small>${trapNote}${scoreDetail(c)}</div>`;
 }
 function compareSelection() {
   const alt=chosenCandidate() || byId(view.actual_action?.action_id);
@@ -205,9 +213,37 @@ function remainingPanel() {
     `<div class="rem-grid">${cells.join("")}</div>`;
 }
 const countText = n=>n.toLocaleString("zh-CN");
+function unreadyBanner() {
+  const e=ctx.endgame_enumeration;
+  const unready=e?.proven_unready_seats || [];
+  if (!unready.length) return "";
+  const who=unready.map(s=>names[s]).join("、");
+  const legalTiles=new Set(candidates.filter(c=>c.action.kind==="discard").map(c=>c.action.tile));
+  const traps=(e.pong_traps || []).filter(t=>!legalTiles.size || legalTiles.has(t.tile));
+  const trapHtml=traps.length
+    ? `<div class="pong-warn"><b>⚠ 防喂碰进听</b>　打出 ${traps.map(t=>`${tileName(t.tile)}（${names[t.seat]} ${pct(t.prob,0)}${t.post_waits?.length?" → 听 "+t.post_waits.map(tileName).join("、"):""}）`).join("；")} 会让未听牌对手碰牌直接进听。</div>`
+    : "";
+  return `<div class="unready-banner"><div><span class="badge-unready">明确未听牌</span> <b>${who}</b></div><p>剩余牌池守恒已证明 ${who} 当前 0 种听牌组合（点炮风险 0%，可保听查叫）。</p>${trapHtml}</div>`;
+}
 function enumerationPanel(explain=false) {
   const e=ctx.endgame_enumeration;
   if (!e) return "";
+  if (e.status==="unready_detected") {
+    const unready=e.proven_unready_seats || [];
+    const who=unready.map(s=>names[s]).join("、");
+    return `<details class="enumeration" open>
+      <summary><span>尾局验证 · <strong>${who}</strong> 明确未听牌</span>
+        <span>0 种听牌组合</span>
+        <span class="enum-stats"><span>牌池守恒已证未听牌</span></span></summary>
+      <div class="enum-body">
+        ${grid(["座位","状态","独立听牌数"],e.seats.map(s=>[
+          names[s.seat],
+          s.won?"已胡":s.readiness==="proven_unready"?'<span class="badge-unready">明确未听牌</span>':"假设已听",
+          s.readiness==="proven_unready"?"0":countText(s.independent)
+        ]))}
+        ${hint("剩余牌池对已证未听牌座位不存在任何合法听牌组合，其余对手手牌组合超出联合枚举预算。")}
+      </div></details>`;
+  }
   if (e.status!=="complete") {
     const reason=e.status==="no_match"?"假设其余在场对手都已听牌，找不到与当前牌面相符的组合。":
       e.status==="incomplete"?"公开牌张信息不足，无法核对总数。":
@@ -216,10 +252,16 @@ function enumerationPanel(explain=false) {
     return explain?title("尾局枚举")+hint(reason):"";
   }
   const live=e.seats.filter(s=>!s.won);
-  const assumption=live.length===1?"假设"+names[live[0].seat]+"已听":"假设在场对手均已听";
-  const stats=e.seats.map(s=>`<span>${names[s.seat]} <b>${countText(s.compatible)}</b></span>`).join("");
+  const unreadyLive=live.filter(s=>s.readiness==="proven_unready");
+  const tenpaiLive=live.filter(s=>s.readiness!=="proven_unready");
+  const assumption=unreadyLive.length
+    ? (tenpaiLive.length
+        ? `${unreadyLive.map(s=>names[s.seat]).join("、")}已证未听 · ${tenpaiLive.map(s=>names[s.seat]).join("、")}假设已听`
+        : "在场对手均已证未听牌")
+    : (live.length===1?"假设"+names[live[0].seat]+"已听":"假设在场对手均已听");
+  const stats=e.seats.map(s=>`<span>${names[s.seat]} <b>${s.readiness==="proven_unready"?"未听":countText(s.compatible)}</b></span>`).join("");
   const range=e.suit_ranges.map(([lo,hi],i)=>Object.values(suits)[i]+" "+(lo===hi?lo:lo+"–"+hi)).join("　");
-  const groups=live.map(s=>{
+  const groups=tenpaiLive.map(s=>{
     const note=s.no_wall_outs===e.worlds?`所有组合中，牌墙都没有${names[s.seat]}当前的胡张。`:
       `有 ${countText(s.no_wall_outs)} 种联合组合的牌墙中没有${names[s.seat]}当前的胡张。`;
     return `<details><summary>${names[s.seat]} · ${s.wait_groups} 组听口</summary>
@@ -234,7 +276,12 @@ function enumerationPanel(explain=false) {
       <span>${view.wall?"牌墙 "+countText(e.walls)+" 种":"牌墙已空"}</span>
       <span class="enum-stats"><span>${assumption}</span>${stats}</span></summary>
     <div class="enum-body">
-      ${grid(["座位","状态","独立手牌","联合后"],e.seats.map(s=>[names[s.seat],s.won?"已胡":"假设已听",countText(s.independent),countText(s.compatible)]))}
+      ${grid(["座位","状态","独立手牌","联合后"],e.seats.map(s=>[
+        names[s.seat],
+        s.won?"已胡":s.readiness==="proven_unready"?'<span class="badge-unready">明确未听牌</span>':"假设已听",
+        countText(s.independent),
+        countText(s.compatible)
+      ]))}
       ${hint("按三家暗手的搭配计数，同牌不分副本，牌墙不计顺序。组合数不代表实战概率。")}
       ${view.wall?hint("牌墙张数　"+range+(e.certain_wall.length?"<br>必在牌墙　"+list(e.certain_wall):"")):""}
       ${groups}
@@ -253,7 +300,7 @@ function advicePanel() {
   const shape=title("我的牌型",h.tile_count+" 张暗牌")+metrics([["当前牌型",shanten(h.shanten)],["对子",h.pair_count+" 组"],["刻子",h.triplet_count+" 组"],["万 / 条 / 筒",h.suit_counts.join(" / ")]])+
     (h.ting_tiles.length?hint("听牌　"+list(h.ting_tiles)):"");
   const strategy=title("攻守判断",modes[s.recommended_mode])+metrics([["胡牌估计",pct(s.own_win_probability)],["进攻值",fixed(s.own_attack_value)],["对手威胁",fixed(s.opponent_threat_score)],["局面风险",pct(s.deal_in_risk)]]);
-  return adviceHero()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
+  return adviceHero()+unreadyBanner()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
     (ctx.opening.length?strategy:"");
 }
 function pressure() {
@@ -264,20 +311,29 @@ function pressure() {
 }
 function opponentsPanel() {
   const lookup=(key,id)=>ctx[key].find(r=>r.player_id===id);
+  const unreadySeats=ctx.endgame_enumeration?.proven_unready_seats || [];
+  const allTraps=ctx.endgame_enumeration?.pong_traps || [];
   const data=view.seats.slice(1).map(s=>{
     const id=s.seat;
     const w=lookup("opponent_wait",id), b=lookup("opponent_hand_type",id), st=lookup("opponent_hand_structure",id), ev=lookup("opponent_discard_evidence",id);
-    const head=title(names[id]+(s.void?" · 缺"+suits[s.void]:""),s.won?"已胡":"暗牌 "+s.hidden+" 张");
+    const isProvenUnready=!s.won && unreadySeats.includes(id);
+    const head=title(names[id]+(s.void?" · 缺"+suits[s.void]:"")+(isProvenUnready?' <span class="badge-unready">明确未听牌</span>':""),s.won?"已胡":"暗牌 "+s.hidden+" 张");
     if (s.won || !w) return head+hint("已退出本局后续决策。");
     const top=w.tile_probabilities.map((v,i)=>[ctx.tile_location[i].tile,v]).sort((a,b)=>b[1]-a[1]).slice(0,4);
     const retained=Object.values(suits).filter((_,i)=>ev.early_suit_retention[i]===1);
     const known=s.melds.filter(m=>!m.exposed&&m.tiles.length).map(m=>tileName(m.tiles[0])).join("、");
-    return head+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌",pct(w.tenpai_probability)],["换听",pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
+    const seatTraps=allTraps.filter(t=>t.seat===id);
+    const unreadyNote=isProvenUnready
+      ? `<div class="unready-banner compact"><p>残局牌池守恒证明该家当前 <b>0 种听牌组合</b>，点炮风险 0%（启发式原估 ${pct(w.tenpai_probability)}）。</p>${
+          seatTraps.length ? `<div class="pong-warn">⚠ 防喂碰进听：打出 ${seatTraps.map(t=>`${tileName(t.tile)}（${pct(t.prob,0)}${t.post_waits?.length?" → 听 "+t.post_waits.map(tileName).join("、"):""}）`).join("、")} 会让该家碰牌直接进听。</div>` : ""
+        }</div>`
+      : "";
+    return head+unreadyNote+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌",isProvenUnready?"0% · 未听":pct(w.tenpai_probability)],["换听",isProvenUnready?"0%":pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
       grid(["花色","弃出","暗手占比","清一色倾向"],Object.values(suits).map((name,i)=>[name,ev.suit_counts[i],pct(st.suit_distribution[i]),pct(b.pure_suit[i])]))+
       hint(`手切 ${ev.tedashi_count} 次 · 摸切 ${ev.tsumogiri_count} 次 · 重复打出 ${ev.repeated_tile_count} 次`)+
       (retained.length && ev.discard_count>=4?hint(`前 ${Math.min(6,ev.discard_count)} 次出牌没有打过${retained.join("、")}。`):"")+
       hint(`对子 ${pct(st.pair_probability)}　刻子 ${pct(st.triplet_probability)}　顺子 ${pct(st.sequence_probability)}`)+
-      (ev.discard_count?hint("可能听张　"+top.map(([c,v])=>tileName(c)+" "+pct(v)).join("　")):"");
+      (!isProvenUnready && ev.discard_count?hint("可能听张　"+top.map(([c,v])=>tileName(c)+" "+pct(v)).join("　")):"");
   });
   return hint("按公开弃牌和定缺估算。摸切按摸到后打出同种牌识别，无法区分同牌的不同副本。")+pressure()+data.join("");
 }

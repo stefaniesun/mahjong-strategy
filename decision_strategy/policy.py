@@ -124,6 +124,7 @@ def recommend(
     result["arbitration"] = {
         "reason": reason, "mode": assist.recommended_mode, "max_gap": MAX_GAP,
         "endgame_used": bool(isinstance(endgame, dict) and endgame.get("status") == "complete"),
+        "proven_unready_seats": list(endgame.get("proven_unready_seats", [])) if isinstance(endgame, dict) else [],
         "gap": round(rows[0]["ev_score"] - rows[1]["ev_score"], 4) if len(rows) > 1 else None,
     }
     ids = [pick] + [r["action_id"] for r in eligible if r["action_id"] != pick]
