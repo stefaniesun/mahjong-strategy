@@ -937,6 +937,76 @@ def test_suspected_pure_suit_conditional_unready_detects_2w_pong_trap_even_when_
     assert reason == "pure_suit_avoid_pong_tenpai"
 
 
+def test_midgame_pure_suit_five_signals_and_secondary_propagation():
+    """Mid-game pure-suit read & secondary inference loop (wall_count=32, far outside endgame!):
+    - Seat 1 (void T) exposed 2W*3, hand-discarded 4B, 5B, 6B, 3B (non-void middle tiles!), 0 WAN discards ->
+      strong pure WAN probability (>= 0.80), far higher than Seat 2 (void T, only discarded void T tiles).
+    - Seat 3 (void T, 13 concealed) in a board where unseen WAN < 13 -> pure WAN is physically 0.0!
+    - Secondary inference in `run_joint_inference` propagates Seat 1's pure WAN belief back into:
+      * `tile_location`: Seat 1 holds much more WAN probability mass than BING, while wall holds more BING than WAN!
+      * `opponent_wait`: Seat 1's WAN wait risk is much higher than Seat 1's BING wait risk!
+    """
+    from engine.game import Game
+
+    game = Game(seed=101)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.BING, Suit.TIAO, Suit.TIAO, Suit.TIAO]
+    # Hero holds 10 WAN + 4 TIAO, Seat 1 exposed 2W*3 + 10 concealed, rivers contain WANs so remaining WAN can be controlled
+    state.hands[0] = Hand.from_strings("1W 3W 4W 5W 6W 7W 8W 9W 1W 3W 1T 2T 3T 4T".split())
+    h1 = Hand.from_strings("1W 4W 5W 6W 7W 8W 9W 4W 5W 6W".split())
+    h1.add_meld(Meld(MeldKind.PONG, (parse_tile("2W"),) * 3, exposed=True))
+    state.hands[1] = h1
+    state.hands[2] = Hand.from_strings("1W 2W 3W 4W 5W 6W 7W 1B 2B 3B 4B 5B 6B".split())
+    state.hands[3] = Hand.from_strings("1B 2B 3B 4B 5B 6B 7B 8B 9B 1B 2B 3B 4B".split())
+    state.rivers[0] = [parse_tile(t) for t in ("1B", "2B", "9B", "8B")]
+    state.rivers[1] = [parse_tile(t) for t in ("1T", "2T", "4B", "5B", "6B", "3B")]
+    state.rivers[2] = [parse_tile(t) for t in ("1T", "2T", "3T", "4T", "5T", "6T")]
+    state.rivers[3] = [parse_tile(t) for t in ("7T", "8T", "9T", "7W", "8W")]
+    state.wall = state.wall[:32]
+    events = [
+        PublicEvent(kind="discard", player_id=1, tile="1T", sequence=1, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=1, tile="2T", sequence=2, mode="tedashi"),
+        PublicEvent(kind="pong", player_id=1, tile="2W", sequence=3),
+        PublicEvent(kind="discard", player_id=1, tile="4B", sequence=4, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=1, tile="5B", sequence=5, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=1, tile="6B", sequence=6, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=1, tile="3B", sequence=7, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=2, tile="1T", sequence=8, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=2, tile="2T", sequence=9, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=2, tile="3T", sequence=10, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=2, tile="4T", sequence=11, mode="tedashi"),
+    ]
+    legal = [{"kind": "discard", "tile": t} for t in ("1W", "4W", "5W", "1T", "4T")]
+    snap = build_decision_snapshot(state, 0, legal_actions=legal, public_events=events)
+
+    types_by_seat = {item.player_id: item for item in snap.beliefs["opponent_hand_type"]}
+    # 1) Seat 1 (pong 2W + 4 tedashi BING mids + 0 WAN) has very high pure WAN prob (>0.80)
+    assert types_by_seat[1].pure_suit[0] >= 0.80
+    #    Seat 2 (only cleared void TIAO!) is NOT falsely inflated to high pure WAN like Seat 1!
+    assert types_by_seat[1].pure_suit[0] > types_by_seat[2].pure_suit[0] + 0.25
+    # 2) Secondary inference: Seat 1 ("next") has much higher tile-location probability on unseen WANs
+    #    than on unseen BINGs (7B/8B/9B), and Seat 1's wait belief concentrates heavily on WAN over BING!
+    locs = {item.tile: item for item in snap.beliefs["tile_location"]}
+    avg_next_wan = sum(locs[f"{r}W"].probabilities["next"] for r in (4, 5, 6, 7)) / 4.0
+    avg_next_bing = sum(locs[f"{r}B"].probabilities["next"] for r in (7, 8, 9)) / 3.0
+    assert avg_next_wan > avg_next_bing * 1.8
+
+    waits_by_seat = {item.player_id: item for item in snap.beliefs["opponent_wait"]}
+    s1_wan_wait = sum(waits_by_seat[1].tile_probabilities[0:9])
+    s1_bing_wait = sum(waits_by_seat[1].tile_probabilities[18:27])
+    assert s1_wan_wait > s1_bing_wait * 3.0
+
+    # 3) Pool conservation hard zero: if visible WANs leave < 13 unseen WANs, Seat 3 (13 concealed) -> 0.0 pure WAN!
+    state.rivers[0].extend([parse_tile(t) for t in ("4W", "5W", "6W", "7W", "8W", "9W", "4W", "5W", "6W")])
+    snap2 = build_decision_snapshot(state, 0, legal_actions=legal, public_events=events)
+    types2 = {item.player_id: item for item in snap2.beliefs["opponent_hand_type"]}
+    assert snap2.derived["suit_pressure"].get("W").remaining_count < 13
+    assert types2[3].pure_suit[0] == 0.0
+
+
+
 
 
 

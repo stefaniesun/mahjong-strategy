@@ -54,16 +54,26 @@ def infer_hand_type_beliefs(
         wait = waits_by_player[player.player_id]
         melds = player.melds.value or ()
         fixed_suits = {t[-1] for meld in melds for t in meld.tiles}
-        pure_suit = tuple(
-            0.0
-            if player.void_suit.value == suit.value or fixed_suits - {suit.value}
-            else min(
-                0.96,
-                structure.suit_distribution[index]
-                * (0.35 + 0.65 * suit_pressure.get(suit.value).flush_pressure_by_player[player.player_id]),
-            )
-            for index, suit in enumerate(SUITS)
-        )
+        concealed = int(player.concealed_count.value or 0) if player.concealed_count.value is not None else 0
+        pure_probs: list[float] = []
+        for index, suit in enumerate(SUITS):
+            sp = suit_pressure.get(suit.value)
+            fp = sp.flush_pressure_by_player[player.player_id]
+            if (
+                player.void_suit.value == suit.value
+                or fixed_suits - {suit.value}
+                or (concealed > 0 and sp.remaining_count < concealed)
+                or fp <= 0.0
+            ):
+                pure_probs.append(0.0)
+            else:
+                # Combine normalized suit share with sharp mid-game flush pressure so clear
+                # multi-signal flushes (melds + non-void dumping + tedashi mids) stand out cleanly.
+                combined = 0.35 * structure.suit_distribution[index] + 0.65 * fp
+                if fp >= 0.72 and structure.suit_distribution[index] >= 0.60:
+                    combined = max(combined, fp * 0.96)
+                pure_probs.append(max(0.0, min(0.96, combined)))
+        pure_suit = tuple(pure_probs)
         seven_pairs = 0.0 if melds else max(0.0, min(0.85, structure.pair_probability * 0.75))
         all_triplets = max(0.0, min(0.85, structure.triplet_probability * 0.8))
         ordinary = max(0.0, min(0.95, structure.sequence_probability * 0.7 + structure.isolated_probability * 0.1))

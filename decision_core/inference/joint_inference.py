@@ -120,6 +120,7 @@ def run_joint_inference(
         "tile_location_prior",
         "dingque_constraints",
         "discard_likelihood",
+        "pure_suit_secondary_inference",
         "wait_distribution",
         "slot_conservation",
     )
@@ -131,11 +132,19 @@ def run_joint_inference(
             structures,
             current_waits,
             evidence,
+            hand_types=current_types,
             max_states=limits.max_states,
         )
         enumeration_count += step_enumeration_count
         current_candidates = enumerated_candidates
-        updated_waits = _propagate_waits(public, updated_locations, structures, current_waits, evidence)
+        updated_waits = _propagate_waits(
+            public,
+            updated_locations,
+            structures,
+            current_waits,
+            evidence,
+            hand_types=current_types,
+        )
         updated_types = _propagate_hand_types(public, updated_waits, current_types, updated_locations)
         location_delta = _location_delta(current_locations, updated_locations)
         wait_delta = _wait_delta(current_waits, updated_waits)
@@ -172,6 +181,35 @@ def run_joint_inference(
     )
 
 
+def _pure_suit_factor(
+    hand_type: HandTypeBelief | None,
+    suit_index: int,
+    void_suit: str | None,
+    *,
+    boost_scale: float,
+    suppress_scale: float,
+    min_floor: float,
+) -> float:
+    """Secondary-inference multiplier from an opponent's inferred pure-suit probability.
+
+    When an opponent has strong pure-suit probability (>0.45) in suit F, unseen tiles of suit F
+    are pulled into their hand/wait distribution while tiles of the non-void non-F suit are
+    pushed out toward the wall and other seats.
+    """
+    if hand_type is None:
+        return 1.0
+    best_idx = max(range(3), key=lambda i: hand_type.pure_suit[i])
+    best_prob = hand_type.pure_suit[best_idx]
+    if best_prob <= 0.45:
+        return 1.0
+    excess = min(1.0, (best_prob - 0.45) / 0.50)
+    if suit_index == best_idx:
+        return 1.0 + boost_scale * excess
+    if void_suit is not None and SUITS[suit_index].value == void_suit:
+        return 1.0
+    return max(min_floor, 1.0 - suppress_scale * excess)
+
+
 def _propagate_locations(
     public: PublicGameState,
     locations: tuple[TileLocationBelief, ...],
@@ -179,6 +217,7 @@ def _propagate_locations(
     waits: tuple[OpponentWaitBelief, ...],
     evidence: tuple[OpponentDiscardEvidence, ...],
     *,
+    hand_types: tuple[HandTypeBelief, ...] = (),
     max_states: int,
 ) -> tuple[
     tuple[TileLocationBelief, ...],
@@ -188,6 +227,7 @@ def _propagate_locations(
     structures_by_player = {item.player_id: item for item in structures}
     waits_by_player = {item.player_id: item for item in waits}
     evidence_by_player = {item.player_id: item for item in evidence}
+    types_by_player = {item.player_id: item for item in hand_types}
     max_candidates = max(4, min(16, max_states // 1024))
     enumerated = enumerate_all_hidden_hand_candidates(
         public,
@@ -270,10 +310,19 @@ def _propagate_locations(
                         if expected_counts is not None
                         else 0.0
                     )
+                    pure_factor = _pure_suit_factor(
+                        types_by_player.get(player.player_id),
+                        SUITS.index(tile.suit),
+                        void,
+                        boost_scale=0.85,
+                        suppress_scale=0.82,
+                        min_floor=0.18,
+                    )
                     likelihood = (
                         void_factor
                         * retention_factor
                         * wait_absent_factor
+                        * pure_factor
                         * (0.35 + 0.65 * suit_weight + 0.35 * adj_wait)
                         * max(0.25, 0.55 + 1.4 * occupancy)
                     )
@@ -306,14 +355,21 @@ def _propagate_waits(
     structures: tuple[HandStructureBelief, ...],
     waits: tuple[OpponentWaitBelief, ...],
     evidence: tuple[OpponentDiscardEvidence, ...] = (),
+    *,
+    hand_types: tuple[HandTypeBelief, ...] = (),
 ) -> tuple[OpponentWaitBelief, ...]:
     location_by_index = {item.tile_index: item for item in locations}
     structures_by_player = {item.player_id: item for item in structures}
     evidence_by_player = {item.player_id: item for item in evidence}
+    types_by_player = {item.player_id: item for item in hand_types}
+    players_by_id = {player.player_id: player for player in public.players}
     result: list[OpponentWaitBelief] = []
     for wait in waits:
         structure = structures_by_player.get(wait.player_id)
         item_evidence = evidence_by_player.get(wait.player_id)
+        hand_type = types_by_player.get(wait.player_id)
+        player_obj = players_by_id.get(wait.player_id)
+        void_suit = player_obj.void_suit.value if player_obj is not None else None
         discard_counts = item_evidence.tile_discard_counts if item_evidence is not None else ()
         tile_scores: list[float] = []
         location_name = _relative_location(wait.relative_position)
@@ -325,8 +381,9 @@ def _propagate_waits(
                 continue
             wall_probability = location.probabilities.get("wall", 0.0) if location else 0.0
             own_slot_probability = location.probabilities.get(location_name, 0.0) if location else 0.0
+            s_idx = SUITS.index(Tile.from_index(index).suit)
             suit_weight = (
-                structure.suit_distribution[SUITS.index(Tile.from_index(index).suit)]
+                structure.suit_distribution[s_idx]
                 if structure is not None
                 else 1.0 / 3.0
             )
@@ -334,8 +391,16 @@ def _propagate_waits(
             # reduced own_slot_probability can never boost a discarded tile's wait risk.
             discarded = discard_counts[index] if index < len(discard_counts) else 0
             discard_factor = max(0.02, 0.12 ** discarded) if discarded > 0 else 1.0
+            pure_wait_factor = _pure_suit_factor(
+                hand_type,
+                s_idx,
+                void_suit,
+                boost_scale=0.70,
+                suppress_scale=0.85,
+                min_floor=0.15,
+            )
             availability = max(0.0, 0.2 + 0.8 * wall_probability + 0.2 * suit_weight - 0.5 * own_slot_probability)
-            tile_scores.append(old * availability * discard_factor)
+            tile_scores.append(old * availability * discard_factor * pure_wait_factor)
         total_old = sum(max(0.0, value) for value in wait.tile_probabilities)
         total_new = sum(tile_scores)
         if total_new > 0.0 and total_old > 0.0:
