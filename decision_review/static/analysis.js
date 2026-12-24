@@ -242,6 +242,25 @@ function unreadyBanner() {
       parts.push(`<div class="iso-banner"><div><span class="badge-iso">单门守恒</span> <b>${opp}（${sName}）</b></div><p>${vWho}均缺${sName}，未见 ${iso.unseen_suit_count} 张${sName}对${opp}暗牌 ${iso.target_hidden_count} 张<b>无任何清一色听牌组合</b>（若做清一色必无叫）。</p></div>`);
     }
   }
+  const isoKeys=new Set((e.isolated_suits || []).map(x=>x.seat+":"+x.suit));
+  for (const sc of (e.pure_suit_scenarios || [])) {
+    if (unready.includes(sc.seat)) continue;
+    const opp=names[sc.seat], sName=suits[sc.suit], oName=suits[sc.other_suit];
+    const basis=`已弃 ${sc.other_suit_discards} 张${oName}${sc.target_suit_melds?`、亮出 ${sc.target_suit_melds} 组${sName}副露`:""}${sc.target_suit_discards===0?`且未打${sName}`:""}`;
+    if (sc.pure_suit_status==="pure_unready") {
+      const legalTiles=new Set(candidates.filter(c=>c.action.kind==="discard").map(c=>c.action.tile));
+      const traps=(sc.pong_traps || []).filter(t=>!legalTiles.size || legalTiles.has(t.tile));
+      const trapHtml=traps.length
+        ? `<div class="pong-warn"><b>⚠ 若为${sName}清防喂碰</b>　打出 ${traps.map(t=>`${tileName(t.tile)}（${pct(t.prob,0)}${t.post_waits?.length?" → 听 "+t.post_waits.map(tileName).join("、"):""}）`).join("；")} 会喂${opp}碰牌进听。</div>`
+        : "";
+      parts.push(`<div class="iso-banner"><div><span class="badge-iso">清一色条件推演 · 疑似${sName}清</span> <b>${opp}（置信 ${pct(sc.pure_confidence,0)}）</b></div><p>${opp}${basis}：<b>若为${sName}清一色，当前 0 种听牌组合（必无叫）</b>！</p>${trapHtml}</div>`);
+    } else if (sc.pure_suit_status==="impossible_insufficient_tiles" && !isoKeys.has(sc.seat+":"+sc.suit)) {
+      parts.push(`<div class="iso-banner"><div><span class="badge-iso">清一色证伪</span> <b>${opp}（${sName}）</b></div><p>${opp}牌河似做${sName}清，但未见${sName}仅 ${sc.unseen_suit_count} 张 &lt; 暗牌 ${sc.target_hidden_count} 张，<b>已证绝非清一色</b>。</p></div>`);
+    } else if ((sc.pure_suit_status==="pure_zero_wall_outs" || sc.pure_suit_status==="pure_tenpai") && !isoKeys.has(sc.seat+":"+sc.suit)) {
+      const waits=(sc.pure_suit_waits||[]).slice(0,5).map(tileName).join("、");
+      parts.push(`<div class="iso-banner"><div><span class="badge-iso">清一色条件推演 · 疑似${sName}清</span> <b>${opp}（置信 ${pct(sc.pure_confidence,0)}）</b></div><p>${opp}${basis}：若为${sName}清一色，可能听 <b>${waits}</b>（最高 ${sc.pure_suit_max_fan} 番）。</p></div>`);
+    }
+  }
   return parts.join("");
 }
 function enumerationPanel(explain=false) {
@@ -344,6 +363,7 @@ function opponentsPanel() {
     const known=s.melds.filter(m=>!m.exposed&&m.tiles.length).map(m=>tileName(m.tiles[0])).join("、");
     const seatTraps=allTraps.filter(t=>t.seat===id);
     const seatIso=allIso.filter(x=>x.seat===id);
+    const seatPure=(ctx.endgame_enumeration?.pure_suit_scenarios || []).filter(x=>x.seat===id);
     const isoNote=seatIso.map(iso=>{
       const sName=suits[iso.suit];
       if (iso.pure_suit_status==="impossible_insufficient_tiles")
@@ -353,7 +373,16 @@ function opponentsPanel() {
       if (iso.pure_suit_status==="pure_unready")
         return `<div class="iso-banner compact"><p>单门守恒：未见 ${iso.unseen_suit_count} 张${sName}无法组成清一色听牌（若做清一色必无叫）。</p></div>`;
       return "";
-    }).join("");
+    }).join("")+(!isProvenUnready ? seatPure.map(sc=>{
+      const sName=suits[sc.suit];
+      if (sc.pure_suit_status==="pure_unready") {
+        const traps=(sc.pong_traps || []);
+        return `<div class="iso-banner compact"><p>疑似${sName}清条件推演（置信 ${pct(sc.pure_confidence,0)}）：若为${sName}清，当前 <b>0 种听牌组合（无叫）</b>。</p>${
+          traps.length ? `<div class="pong-warn">⚠ 防喂碰：打出 ${traps.map(t=>`${tileName(t.tile)}（${pct(t.prob,0)}${t.post_waits?.length?" → 听 "+t.post_waits.map(tileName).join("、"):""}）`).join("、")} 会喂碰进听。</div>` : ""
+        }</div>`;
+      }
+      return "";
+    }).join("") : "");
     const unreadyNote=isProvenUnready
       ? `<div class="unready-banner compact"><p>残局牌池守恒证明该家当前 <b>0 种听牌组合</b>，点炮风险 0%（启发式原估 ${pct(w.tenpai_probability)}）。</p>${
           seatTraps.length ? `<div class="pong-warn">⚠ 防喂碰进听：打出 ${seatTraps.map(t=>`${tileName(t.tile)}（${pct(t.prob,0)}${t.post_waits?.length?" → 听 "+t.post_waits.map(tileName).join("、"):""}）`).join("、")} 会让该家碰牌直接进听。</div>` : ""

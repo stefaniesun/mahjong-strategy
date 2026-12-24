@@ -208,6 +208,92 @@ def select_discard(
                 _, _, _, best_id = min(dead_alts)
                 return best_id, "exact_endgame_dead_wait_safety"
 
+    # (e) Conditional suspected pure-suit pong-trap avoidance:
+    #     Even when an opponent's void_suit alone didn't lock them to pure suit S, if their public
+    #     river & melds strongly indicate pure suit S (confidence >= 0.80) AND under pure suit S they
+    #     are 0% tenpai while `lead` feeds a pong directly into tenpai (>= 75%), avoid the trap!
+    if isinstance(endgame, dict) and 0 <= keep < 27:
+        pure_scenarios = endgame.get("pure_suit_scenarios") or ()
+        cond_pong = [0.0] * 27
+        for sc in pure_scenarios:
+            if (
+                sc.get("pure_suit_status") == "pure_unready"
+                and float(sc.get("pure_confidence", 0.0)) >= 0.80
+                and isinstance(sc.get("pong_into_tenpai_prob"), list)
+                and len(sc["pong_into_tenpai_prob"]) == 27
+            ):
+                for ti, pv in enumerate(sc["pong_into_tenpai_prob"]):
+                    if float(pv) > cond_pong[ti]:
+                        cond_pong[ti] = float(pv)
+        lead_cond_pong = cond_pong[keep]
+        if lead_cond_pong >= 0.75:
+            dealin_vec = endgame.get("weighted_dealin_prob") if has_exact else None
+            lead_r = float(dealin_vec[keep]) if dealin_vec is not None else float(first.defense.multi_ron_probability or 0.0)
+            cond_alts: list[tuple[float, float, float, int]] = []
+            for alt in rows[1:]:
+                if round(lead["ev_score"] - alt["ev_score"], 4) > ENDGAME_PONG_TRAP_GAP:
+                    break
+                alt_id = alt["action_id"]
+                if not (0 <= alt_id < 27):
+                    continue
+                second = by_id[alt_id]
+                b = second.hand_shape
+                if (
+                    a.post_shanten is not None
+                    and a.post_shanten == b.post_shanten
+                    and a.keeps_ting == b.keeps_ting
+                    and lead["shanten_after"] == alt["shanten_after"]
+                ):
+                    alt_r = float(dealin_vec[alt_id]) if dealin_vec is not None else float(second.defense.multi_ron_probability or 0.0)
+                    alt_cp = cond_pong[alt_id]
+                    if alt_r <= lead_r + 0.02 and alt_cp <= 0.10:
+                        cond_alts.append((alt_r, alt_cp, -float(alt["ev_score"]), alt_id))
+            if cond_alts:
+                _, _, _, best_id = min(cond_alts)
+                return best_id, "pure_suit_avoid_pong_tenpai"
+
+    # (f) Isolated / suspected pure-suit high-fan deal-in rescue when full 3-seat enumeration hit budget:
+    if isinstance(endgame, dict) and not has_exact and 0 <= keep < 27:
+        bomb_risk = [0.0] * 27
+        for src_list in (endgame.get("isolated_suits") or (), endgame.get("pure_suit_scenarios") or ()):
+            for sc in src_list:
+                if int(sc.get("pure_suit_max_fan", 0)) < 3:
+                    continue
+                # For suspected pure suit (non-isolated), require strong confidence >= 0.80
+                if "pure_confidence" in sc and float(sc.get("pure_confidence", 0.0)) < 0.80:
+                    continue
+                for code, p_val in (sc.get("pure_suit_dealin_prob") or {}).items():
+                    ti = parse_tile(code).index
+                    if float(p_val) > bomb_risk[ti]:
+                        bomb_risk[ti] = float(p_val)
+        lead_bomb = bomb_risk[keep]
+        if lead_bomb >= 0.50:
+            lead_heur = float(first.defense.multi_ron_probability or 0.0)
+            safe_bomb_alts: list[tuple[float, float, float, int]] = []
+            for alt in rows[1:]:
+                if round(lead["ev_score"] - alt["ev_score"], 4) > ENDGAME_ZERO_RISK_GAP:
+                    break
+                alt_id = alt["action_id"]
+                if not (0 <= alt_id < 27):
+                    continue
+                second = by_id[alt_id]
+                b = second.hand_shape
+                if (
+                    a.post_shanten is not None
+                    and a.post_shanten == b.post_shanten
+                    and a.keeps_ting == b.keeps_ting
+                    and lead["shanten_after"] == alt["shanten_after"]
+                    and (b.useful_live_count or 0) >= (a.useful_live_count or 0)
+                    and alt["ev_fan"] >= lead["ev_fan"]
+                ):
+                    alt_heur = float(second.defense.multi_ron_probability or 0.0)
+                    alt_bomb = bomb_risk[alt_id]
+                    if alt_bomb <= 0.10 and alt_heur <= lead_heur + 0.03:
+                        safe_bomb_alts.append((alt_bomb, alt_heur, -float(alt["ev_score"]), alt_id))
+            if safe_bomb_alts:
+                _, _, _, best_id = min(safe_bomb_alts)
+                return best_id, "isolated_pure_suit_defense"
+
     alt = rows[1]
     if round(lead["ev_score"] - alt["ev_score"], 4) > MAX_GAP:
         return keep, "ev_gap"

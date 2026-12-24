@@ -885,6 +885,58 @@ def test_classic_puzzle5_isolated_suit_conservation_survives_world_limit():
     assert rec_k["source"] == "kong"
     assert id_to_act_k[rec_k["recommended_action_ids"][0]] == {"kind": "kong", "tile": "9T", "kong_kind": "concealed"}
 
+    # Even if legacy somehow ranked 6T (100% deal-in to 4-fan 清龙七对) ahead of 2T within gap,
+    # isolated_pure_suit_defense rescues Hero to 2T even though full 3-seat enumeration hit `limit`!
+    by_tile = {c.action["tile"]: c for c in snap.candidates["table"].candidates}
+    c6, c2 = by_tile["6T"], by_tile["2T"]
+    rows_trap = [
+        {"action_id": c6.action_id, "ev_score": 4.30, "ev_fan": 3.0, "shanten_after": 0},
+        {"action_id": c2.action_id, "ev_score": 4.10, "ev_fan": 3.0, "shanten_after": 0},
+    ]
+    pick, reason = select_discard(rows_trap, [c6, c2], mode="balanced", endgame=eg)
+    assert pick == c2.action_id
+    assert reason == "isolated_pure_suit_defense"
+
+
+def test_suspected_pure_suit_conditional_unready_detects_2w_pong_trap_even_when_unconditional_allows_bing():
+    """Realistic Puzzle #1 Case 1: Upper (seat 3) declared void=T (NOT void=B!), exposed 9W*3,
+    and discarded 1B..4B with 0 WAN discards while 14 BING remain unseen.
+    - Unconditional 3-seat enumeration still finds mixed-BING worlds (seat 3 not unconditionally unready).
+    - Conditional pure-suit deduction immediately detects Upper is strongly suspected pure WAN
+      (confidence >= 0.80), proves 0 pure-WAN tenpai hands (`pure_unready`), detects 2W 100% pong trap
+      into ['3W', '6W'], and rescues Hero from 2W via `pure_suit_avoid_pong_tenpai`!
+    """
+    state, legal = _build_classic_2w_vs_9w_unready_puzzle()
+    # Change seat 3's declared void from BING to TIAO so BING tiles remain legally allowed in seat 3
+    state.void_suits[3] = Suit.TIAO
+    snap = build_decision_snapshot(state, 0, legal_actions=legal)
+    eg = enumerate_endgame(snap.public)
+    assert eg is not None and eg["status"] == "complete"
+    assert eg["proven_unready_seats"] == []
+    assert "pure_suit_scenarios" in eg
+
+    sc = next(x for x in eg["pure_suit_scenarios"] if x["seat"] == 3 and x["suit"] == "W")
+    assert sc["pure_confidence"] >= 0.80
+    assert sc["pure_suit_status"] == "pure_unready"
+    idx_2w, idx_9w = parse_tile("2W").index, parse_tile("9W").index
+    assert sc["pong_into_tenpai_prob"][idx_2w] == pytest.approx(1.0)
+    assert sc["pong_into_tenpai_prob"][idx_9w] == pytest.approx(0.0)
+    trap_2w = next(t for t in sc["pong_traps"] if t["tile"] == "2W")
+    assert trap_2w["post_waits"] == ["3W", "6W"]
+
+    # Even if legacy EV ranks 2W #1, conditional pure-suit pong-trap guard rescues Hero to 9W!
+    by_tile = {c.action["tile"]: c for c in snap.candidates["table"].candidates}
+    c2, c9, c6 = by_tile["2W"], by_tile["9W"], by_tile["6W"]
+    rows = [
+        {"action_id": c2.action_id, "ev_score": 4.60, "ev_fan": 3.0, "shanten_after": 0},
+        {"action_id": c9.action_id, "ev_score": 4.30, "ev_fan": 2.0, "shanten_after": 0},
+        {"action_id": c6.action_id, "ev_score": 4.25, "ev_fan": 2.0, "shanten_after": 0},
+    ]
+    pick, reason = select_discard(rows, [c2, c9, c6], mode="defense", endgame=eg)
+    assert pick == c9.action_id
+    assert reason == "pure_suit_avoid_pong_tenpai"
+
+
 
 
 

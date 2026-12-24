@@ -20,11 +20,11 @@ function modelPanel() {
     const delta=(a,b)=>pct(a,2)+" → "+pct(b,2);
     return compare+`<div class="reason">旧版前两名评分相差 ${fixed(s.arbitration.gap,4)}，向听相同。新底座估计摸进率 ${delta(reference.future.wall_draw_probability,current.future.wall_draw_probability)}，点炮风险 ${delta(reference.defense.multi_ron_probability,current.defense.multi_ron_probability)}。</div>`;
   }
-  if (s.disagreement && s.arbitration?.reason==="exact_endgame_avoid_pong_tenpai") {
-    return compare+`<div class="reason">尾局精确枚举发现旧版首选 ${label(reference.action)} 会喂未听牌对手碰牌进听（破坏查叫），改打同向听安全张 ${label(current.action)}。</div>`;
+  if (s.disagreement && (s.arbitration?.reason==="exact_endgame_avoid_pong_tenpai" || s.arbitration?.reason==="pure_suit_avoid_pong_tenpai")) {
+    return compare+`<div class="reason">尾局推演发现旧版首选 ${label(reference.action)} 会喂未听牌对手碰牌进听（破坏查叫），改打同向听安全张 ${label(current.action)}。</div>`;
   }
-  if (s.disagreement && ["exact_endgame_zero_risk","exact_endgame_risk_reduction","exact_endgame_dead_wait_safety","exact_endgame_dominance"].includes(s.arbitration?.reason)) {
-    return compare+`<div class="reason">尾局精确枚举调整首选：由 ${label(reference.action)} 改为风险更优的 ${label(current.action)}。</div>`;
+  if (s.disagreement && ["exact_endgame_zero_risk","exact_endgame_risk_reduction","exact_endgame_dead_wait_safety","exact_endgame_dominance","isolated_pure_suit_defense"].includes(s.arbitration?.reason)) {
+    return compare+`<div class="reason">尾局精确推演调整首选：由 ${label(reference.action)} 改为风险更优的 ${label(current.action)}。</div>`;
   }
   if (s.tactics.length && !s.discards.length)
     return compare+hint(simple?"简化版只给出放弃特殊操作后的弃牌参考。":"简化版未对本次响应做选择。");
@@ -147,6 +147,8 @@ function strategyTrace() {
     exact_endgame_zero_risk:"尾局精确枚举发现原首选存在高点炮风险，改打同向听 0% 点炮安全张。",
     exact_endgame_risk_reduction:"尾局精确枚举发现同向听次选大幅降低点炮风险。",
     exact_endgame_avoid_pong_tenpai:"尾局精确枚举发现原首选会喂未听牌对手碰牌直接进听（破坏查叫），改打同向听不喂碰的安全张。",
+    pure_suit_avoid_pong_tenpai:"疑似清一色条件推演发现对手若为清一色则必无叫，且原首选会喂碰进听，改打不喂碰的同向听安全张。",
+    isolated_pure_suit_defense:"单花色隔离/疑似清一色推演发现原首选命中 3 番以上高危清一色炮张，改打同向听且进张不降的安全张。",
     exact_endgame_dead_wait_safety:"尾局精确枚举下，首选与备选均为 0% 摸胡的保叫死听，直接改打精确点炮风险更低的安全张。",
     exact_endgame_dominance:"尾局精确枚举下，次选在速度与安全两项上严格帕累托占优。"
   };
