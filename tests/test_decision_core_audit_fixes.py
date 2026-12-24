@@ -625,4 +625,103 @@ def test_classic_9w_ankong_denies_100pct_haidi_zimo_and_guarantees_safe_tenpai()
     assert rec["tactics"][0]["endgame_override"] == "deny_zimo"
 
 
+def test_classic_9b_pong_into_jingoudiao_genbutsu_proves_6b_safe_and_beats_pass():
+    """Exact reproduction of classic Sichuan Mahjong puzzle #3:
+    Hero (seat 0): 3B*4, 4B*3, 8B*3 + concealed 6B 7B 9B 9B (tenpai on 5B/8B).
+    Right (seat 1, pure BING, only live opponent): 6B*3, 5B*4 + 7 concealed, just discarded 9B!
+    - Unseen 8 BINGs: y = [1B, 1B, 2B, 2B, 2B, 7B, 8B, 9B] (7 in Right's hand, 1 in 5-tile wall).
+    - Right's just-discarded 9B (genbutsu) eliminates the [6B, 9B] wait hand -> 6B and 9B are 0% deal-in!
+    - Ponging 9B -> discarding 6B (jin-gou-diao single wait 7B) gives Hero 100% safe-hold flexibility
+      when drawing opponent waits (1B/2B/8B), beating PASS by > +1.0 EV and cutting lose rate sharply!
+    """
+    from engine.state import PendingDiscard
+
+    def pong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.PONG, (t, t, t), exposed=True)
+
+    def kong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.KONG, (t, t, t, t), exposed=True)
+
+    def make_hand(c: list[str], m: list[Meld]) -> Hand:
+        h = Hand.from_strings(c)
+        for x in m:
+            h.add_meld(x)
+        return h
+
+    h0 = make_hand(["6B", "7B", "9B", "9B"], [kong("3B"), pong("4B"), pong("8B")])
+    h1 = make_hand(["1B", "1B", "2B", "2B", "7B", "8B", "9B"], [pong("6B"), kong("5B")])
+    # Make Across & Upper hold only WAN tiles so Seat 1 (void WAN) has 0 unseen TIAO -> exact pure BING y!
+    h2 = make_hand(["1W", "2W", "3W", "4W", "5W", "6W", "7W"], [pong("8T"), pong("9W")])
+    h3 = make_hand(["1W", "2W", "3W", "4W", "5W", "6W", "2W"], [pong("9T"), pong("8W")])
+
+    rest = full_wall()
+    for h in (h0, h1, h2, h3):
+        for t in h.tiles():
+            rest.remove(t)
+        for m in h.melds:
+            for t in m.tiles:
+                rest.remove(t)
+    rest.remove(parse_tile("7W"))
+    rest.remove(parse_tile("2W"))
+    rest.remove(parse_tile("9B"))
+
+    wall_wan = [t for t in rest if t.suit is Suit.WAN][:4]
+    wall = [parse_tile("2B")] + wall_wan
+    for t in wall:
+        rest.remove(t)
+    rivers = [rest[i::4] for i in range(4)]
+    rivers[1].append(parse_tile("9B"))
+
+    state = GameState(
+        hands=[h0, h1, h2, h3],
+        wall=wall,
+        phase="play",
+        current_player=1,
+        rivers=rivers,
+        void_suits=[Suit.WAN, Suit.WAN, Suit.BING, Suit.BING],
+        won=[False, False, True, True],
+        win_order=[2, 3],
+        win_records=[
+            None,
+            None,
+            WinRecord(tile=parse_tile("7W"), kind="self_draw", from_player=None),
+            WinRecord(tile=parse_tile("2W"), kind="self_draw", from_player=None),
+        ],
+        pending_discard=PendingDiscard(discarder=1, tile=parse_tile("9B")),
+    )
+    legal = [{"kind": "pong", "tile": "9B"}, {"kind": "pass"}]
+    events = [
+        PublicEvent(kind="self_draw", player_id=2, tile="7W", sequence=1),
+        PublicEvent(kind="self_draw", player_id=3, tile="2W", sequence=2),
+        PublicEvent(kind="discard", player_id=1, tile="9B", sequence=3, mode="tsumogiri"),
+    ]
+    snap = build_decision_snapshot(state, 0, legal_actions=legal, public_events=events)
+    eg = enumerate_endgame(snap.public)
+    assert eg is not None and eg["status"] == "complete"
+    # Genbutsu pruning proves BOTH 9B and 6B are exact 0% deal-in!
+    assert eg["weighted_dealin_prob"][parse_tile("9B").index] == pytest.approx(0.0)
+    assert eg["weighted_dealin_prob"][parse_tile("6B").index] == pytest.approx(0.0)
+    assert eg["weighted_dealin_prob"][parse_tile("7B").index] > 0.05
+
+    pl = eg["pong_lookahead"]
+    assert pl is not None
+    assert pl["best_discard"] == "6B"
+    assert pl["best_discard_dealin_prob"] == pytest.approx(0.0)
+    assert pl["pong_ev"] > pl["pass_ev"] + 0.5
+    assert pl["pong_lose_prob"] < pl["pass_lose_prob"]
+    assert pl["pong_hold_safe_prob"] > pl["pass_hold_safe_prob"] + 0.5
+
+    from decision_strategy import recommend
+    rec = recommend(snap, endgame=eg)
+    id_to_act = {c.action_id: c.action for c in snap.candidates["table"].candidates}
+    assert rec["source"] == "pong"
+    assert id_to_act[rec["recommended_action_ids"][0]] == {"kind": "pong", "tile": "9B"}
+    assert rec["tactics"][0]["verdict"] == "建议碰"
+    assert rec["tactics"][0]["best_discard"] == "6B"
+    assert rec["tactics"][0]["endgame_override"] == "endgame_pong_ev"
+
+
+
 

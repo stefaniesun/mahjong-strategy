@@ -41,6 +41,24 @@ function tacticPanel() {
         ["过",shanten(row.sh_no),row.live_no,fixed(row.pass_ev,3)],
         ["碰后打 "+esc(row.best_discard),shanten(row.sh_yes),row.live_yes,fixed(row.pong_ev,3)]
       ])+hint("碰后弃牌风险 "+pct(row.discard_risk)+"。综合判断另计碰牌后的出牌次序和手牌灵活性。");
+      if (row.endgame_pong) {
+        const p=row.endgame_pong;
+        const optRows=(p.options||[]).map(o=>[
+          "打 "+tileName(o.discard),
+          pct(o.imm_dealin_prob,1),
+          o.keeps_tenpai?(o.waits?.length?o.waits.map(tileName).join("、"):"听牌"):"未听",
+          pct(o.lose_prob,1),
+          fixed(o.ev,2)
+        ]);
+        info+=metrics([
+          ["过牌期望",fixed(p.pass_ev,2)],
+          ["碰牌期望",fixed(p.pong_ev,2)],
+          ["输牌率对比",pct(p.pass_lose_prob,0)+"→"+pct(p.pong_lose_prob,0)],
+          ["扣炮保听率",pct(p.pass_hold_safe_prob,0)+"→"+pct(p.pong_hold_safe_prob,0)]
+        ])+(optRows.length
+          ? `<details ${row.endgame_override?"open":""}><summary>尾局碰牌精确推演（差值 ${p.delta_ev>=0?"+":""}${fixed(p.delta_ev,2)} 分）</summary>${grid(["碰后弃牌","即时点炮","听口","总输牌率","期望分"],optRows,"scores")}</details>`
+          : "");
+      }
     } else if (row.kind) {
       info=hint(`不杠 ${shanten(row.before)}，杠后补摸前 ${shanten(row.after)}。`);
       if (row.endgame_kong) {

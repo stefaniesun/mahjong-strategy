@@ -135,6 +135,47 @@ def recommend(
     if "pong" in by_kind:
         pong = by_kind["pong"]
         detail = analysis.pong(pong)
+        pl = (
+            endgame.get("pong_lookahead")
+            if isinstance(endgame, dict) and endgame.get("status") == "complete"
+            else None
+        )
+        if isinstance(pl, dict) and pl.get("tile") == pong.action.get("tile"):
+            detail["endgame_pong"] = pl
+            delta_ev = float(pl.get("delta_ev", 0.0))
+            imm_dealin = float(pl.get("best_discard_dealin_prob", 1.0))
+            keeps_tenpai = bool(pl.get("best_discard_keeps_tenpai"))
+            pass_lose = float(pl.get("pass_lose_prob", 0.0))
+            pong_lose = float(pl.get("pong_lose_prob", 1.0))
+            reasons = list(detail.get("reasons") or [])
+            if (
+                keeps_tenpai
+                and imm_dealin <= 0.02
+                and delta_ev >= 0.20
+                and pong_lose <= pass_lose + 0.02
+                and detail["verdict"] not in {"强烈建议碰", "建议碰", "可碰"}
+            ):
+                detail["verdict"] = "建议碰"
+                detail["endgame_override"] = "endgame_pong_ev"
+                detail["best_discard"] = pl["best_discard"]
+                detail["discard_risk"] = imm_dealin
+                detail["summary"] = (
+                    f"尾局精确推演：碰后打 {pl['best_discard']} 点炮风险 {imm_dealin * 100:.0f}%，"
+                    f"残局期望 {pl['pong_ev']:+.2f} 胜过牌 {pl['pass_ev']:+.2f}（净胜 {delta_ev:+.2f} 分）！"
+                )
+                reasons.append(detail["summary"])
+            elif (
+                detail["verdict"] in {"强烈建议碰", "建议碰", "可碰"}
+                and (imm_dealin >= 0.25 or delta_ev <= -1.00)
+            ):
+                detail["verdict"] = "建议不碰"
+                detail["endgame_override"] = "endgame_pong_guard"
+                detail["summary"] = (
+                    f"尾局精确推演：碰后最优弃牌 {pl['best_discard']} 点炮风险 {imm_dealin * 100:.0f}%，"
+                    f"残局期望 {pl['pong_ev']:+.2f} 低于过牌 {pl['pass_ev']:+.2f}，建议不碰。"
+                )
+                reasons.append(detail["summary"])
+            detail["reasons"] = reasons
         result["tactics"].append(detail)
         if detail["verdict"] in {"强烈建议碰", "建议碰", "可碰"}:
             return finish("pong", pong.action_id)

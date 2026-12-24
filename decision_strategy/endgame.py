@@ -23,6 +23,11 @@ from decision_core.inference.opponent_evidence import (
 )
 from decision_core.types import PublicGameState
 from decision_strategy.projection import assistant_view
+from engine.fan_calc import WinContext, calculate_fan
+from engine.hand import Hand
+from engine.meld import Meld, MeldKind
+from engine.tiles import Tile
+from engine.ting_check import ting_tiles
 
 _SUIT_TO_IDX = {"W": 0, "T": 1, "B": 2}
 _TWO_SUIT_SUBSETS = ((0, 1), (0, 2), (1, 2))
@@ -403,15 +408,53 @@ def _codes(hand: np.ndarray) -> list[str]:
 _LOG_FACT = np.array([0.0, 0.0, np.log(2.0), np.log(6.0), np.log(24.0)], dtype=np.float64)
 
 
+def _self_genbutsu_and_passed_masks(
+    public: PublicGameState,
+    state: AssistantState,
+) -> tuple[dict[int, int], dict[int, int]]:
+    """Compute per-seat bitmasks of:
+    1) `self_genbutsu`: tiles discarded by the seat itself since its last hand-shape change
+       (last tedashi tile + all subsequent tsumogiri tiles + current pending_discard by this seat).
+       A player holding a hand that wins on tile T would have self-drawn/won instead of discarding T.
+    2) `passed_other`: tiles discarded by other seats since this seat's last tedashi/meld.
+    """
+    self_sets: dict[int, set[int]] = {s: set() for s in range(4)}
+    for ev in public.events:
+        seat = ev.player_id
+        if ev.kind in {"pong", "kong"}:
+            self_sets[seat].clear()
+        elif ev.kind == "discard" and ev.tile:
+            ti = tidx(ev.tile)
+            if ev.mode == "tsumogiri":
+                self_sets[seat].add(ti)
+            else:
+                self_sets[seat] = {ti}
+    if state.pending_discard is not None:
+        d_seat, d_tile = state.pending_discard
+        self_sets[d_seat].add(tidx(d_tile))
+
+    self_masks = {s: sum(1 << ti for ti in tiles) for s, tiles in self_sets.items()}
+    passed_masks: dict[int, int] = {}
+    for p in state.players:
+        pm = 0
+        for code in p.passed_since_tedashi:
+            pm |= 1 << tidx(code)
+        passed_masks[p.seat] = pm
+    return self_masks, passed_masks
+
+
 def _world_probabilities(
     domains: list[_Domain],
     indices: np.ndarray,
     wall: np.ndarray,
     *,
     discard_contexts_by_seat: dict[int, tuple[DiscardEventContext, ...]] | None = None,
+    self_genbutsu_masks: dict[int, int] | None = None,
+    passed_wait_masks: dict[int, int] | None = None,
     use_behavioral_likelihood: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Exact hypergeometric prior combined with per-seat discard behavioral likelihood.
+    """Exact hypergeometric prior combined with per-seat discard behavioral likelihood
+    and self-discard genbutsu wait exclusion.
 
     Returns `(posterior_probs, hypergeometric_prior_probs)`.
     Behavioral likelihood applies to BOTH still-playing and already-won opponents, so
@@ -425,18 +468,42 @@ def _world_probabilities(
     prior_w = np.exp(log_prior_norm)
     prior_probs = prior_w / float(prior_w.sum()) if float(prior_w.sum()) > 0.0 else np.full(len(indices), 1.0 / max(1, len(indices)))
 
-    if not use_behavioral_likelihood or not discard_contexts_by_seat:
-        return prior_probs, prior_probs
-
     log_post = log_prior.copy()
-    for domain, ids in zip(domains, indices.T):
-        ctxs = discard_contexts_by_seat.get(domain.player.seat)
-        if not ctxs:
-            continue
-        seat_ll = hand_behavioral_log_likelihood(domain.hands, ctxs, void_suit=domain.player.void_suit)
-        log_post += seat_ll[ids]
-    log_post -= log_post.max()
-    post_w = np.exp(np.maximum(log_post, -40.0))
+    valid_genbutsu = np.ones(len(indices), dtype=bool)
+    if self_genbutsu_masks:
+        for domain, ids in zip(domains, indices.T):
+            if domain.player.won or domain.proven_unready:
+                continue
+            gmask = self_genbutsu_masks.get(domain.player.seat, 0)
+            if gmask:
+                wmasks = np.asarray(domain.waits, dtype=np.int64)[ids]
+                valid_genbutsu &= (wmasks & gmask) == 0
+
+    if use_behavioral_likelihood:
+        if discard_contexts_by_seat:
+            for domain, ids in zip(domains, indices.T):
+                ctxs = discard_contexts_by_seat.get(domain.player.seat)
+                if not ctxs:
+                    continue
+                seat_ll = hand_behavioral_log_likelihood(domain.hands, ctxs, void_suit=domain.player.void_suit)
+                log_post += seat_ll[ids]
+        if passed_wait_masks:
+            for domain, ids in zip(domains, indices.T):
+                if domain.player.won or domain.proven_unready:
+                    continue
+                pmask = passed_wait_masks.get(domain.player.seat, 0)
+                if pmask:
+                    wmasks = np.asarray(domain.waits, dtype=np.int64)[ids]
+                    log_post -= 3.0 * ((wmasks & pmask) != 0).astype(np.float64)
+
+    if valid_genbutsu.any() and not valid_genbutsu.all():
+        max_valid = float(log_post[valid_genbutsu].max())
+        post_w = np.zeros(len(indices), dtype=np.float64)
+        post_w[valid_genbutsu] = np.exp(np.maximum(log_post[valid_genbutsu] - max_valid, -40.0))
+    else:
+        log_post -= log_post.max()
+        post_w = np.exp(np.maximum(log_post, -40.0))
+
     total = float(post_w.sum())
     post_probs = post_w / total if total > 0.0 else prior_probs
     return post_probs, prior_probs
@@ -599,6 +666,278 @@ def _evaluate_legal_kongs(
     return results
 
 
+def _engine_melds(player: PlayerView) -> list[Meld]:
+    out: list[Meld] = []
+    for mv in player.melds:
+        t = Tile.from_index(tidx(mv.tile))
+        if mv.kind == "kong":
+            out.append(Meld(MeldKind.KONG, (t, t, t, t), exposed=not mv.concealed, from_player=mv.from_seat))
+        else:
+            out.append(Meld(MeldKind.PONG, (t, t, t), exposed=True, from_player=mv.from_seat))
+    return out
+
+
+def _win_score(counts27: list[int], melds: list[Meld], win_tile_idx: int, *, self_draw: bool, config) -> float:
+    trial = Hand(counts=list(counts27), melds=list(melds))
+    trial.add(Tile.from_index(win_tile_idx))
+    return float(calculate_fan(trial, WinContext(self_draw=self_draw), config).score_per_payer)
+
+
+def _evaluate_legal_pong(
+    public: PublicGameState,
+    state: AssistantState,
+    domains: list[_Domain],
+    indices: np.ndarray,
+    wall: np.ndarray,
+    probs: np.ndarray,
+    ron_counts: np.ndarray,
+    weighted_dealin_prob: list[float],
+) -> dict | None:
+    """Exact 1v1 endgame EV comparison of PASS vs PONG (+ best discard).
+
+    Captures exact turn-order draw counts, immediate discard safety (after genbutsu pruning),
+    and post-draw defensive flexibility (e.g. converting 4 concealed tiles into a 1-tile
+    jin-gou-diao single wait so Hero can hold any drawn opponent wait and stay safely tenpai!).
+    """
+    legal_pongs = [
+        a for a in (public.legal_actions.value or ())
+        if a.get("kind") == "pong" and a.get("tile")
+    ]
+    if not legal_pongs or state.pending_discard is None or not len(wall):
+        return None
+    wall_total = int(wall[0].sum())
+    if wall_total <= 0 or wall_total > 12:
+        return None
+    live_pairs = [
+        (d, ids) for d, ids in zip(domains, indices.T)
+        if not d.player.won and not d.proven_unready
+    ]
+    if len(live_pairs) != 1:
+        return None
+    opp_domain, opp_ids = live_pairs[0]
+    discarder, tile_code = state.pending_discard
+    if discarder != opp_domain.player.seat:
+        return None
+    p_idx = tidx(tile_code)
+
+    hero = state.players[state.perspective]
+    hero_void_idx = _SUIT_TO_IDX.get(hero.void_suit) if hero.void_suit else None
+    hero_counts = [0] * 27
+    for tile in state.own_hand:
+        hero_counts[tidx(tile)] += 1
+    if hero_counts[p_idx] < 2:
+        return None
+    hero_melds = _engine_melds(hero)
+    hero_meld_copies = _player_meld_copies(hero)
+    rules = state.rule_config
+
+    # Precompute opponent's exact zimo/ron/chajiao scores for each compatible opponent hand.
+    opp_melds = _engine_melds(opp_domain.player)
+    opp_masks_arr = np.asarray(opp_domain.waits, dtype=np.int64)
+    opp_ron_cache: dict[int, float] = {}
+    opp_zimo_cache: dict[int, float] = {}
+    active_world_ids = np.flatnonzero(probs > 1e-12)
+    if not len(active_world_ids):
+        return None
+    for hid in np.unique(opp_ids[active_world_ids]):
+        wmask = int(opp_masks_arr[hid])
+        h_counts = opp_domain.hands[hid].tolist()
+        best_ron = 1.0
+        best_zimo = 2.0
+        for wt in _indices(wmask):
+            rs = _win_score(h_counts, opp_melds, wt, self_draw=False, config=rules)
+            zs = _win_score(h_counts, opp_melds, wt, self_draw=True, config=rules)
+            if rs > best_ron:
+                best_ron = rs
+            if zs > best_zimo:
+                best_zimo = zs
+        opp_ron_cache[int(hid)] = best_ron
+        opp_zimo_cache[int(hid)] = best_zimo
+
+    opp_ron_w = np.array([opp_ron_cache[int(opp_ids[k])] for k in active_world_ids], dtype=np.float64)
+    opp_zimo_w = np.array([opp_zimo_cache[int(opp_ids[k])] for k in active_world_ids], dtype=np.float64)
+    opp_waits_w = opp_masks_arr[opp_ids[active_world_ids]]
+    wall_w = wall[active_world_ids]
+    probs_w = probs[active_world_ids]
+    ron_any_w = ron_counts[active_world_ids] >= 1
+
+    hero_draws_pass = (wall_total + 1) // 2
+    opp_draws_pass = wall_total // 2
+    opp_draws_pong = (wall_total + 1) // 2
+    hero_draws_pong = wall_total // 2
+
+    def _waits_mask(c27: list[int], melds_list: list[Meld], m_copies: tuple[int, ...]) -> int:
+        if len(melds_list) >= 1:
+            return _waits_for_melded_hand(c27, hero_void_idx, m_copies)
+        h = Hand(counts=list(c27), melds=[])
+        vs = None if hero.void_suit is None else Tile.from_index(_SUIT_TO_IDX[hero.void_suit] * 9).suit
+        mask = 0
+        for wt in ting_tiles(h, void_suit=vs):
+            mask |= 1 << wt.index
+        return mask
+
+    def _eval_branch(
+        c27: list[int],
+        melds_list: list[Meld],
+        m_copies: tuple[int, ...],
+        hero_draws: int,
+        opp_draws: int,
+        imm_discard: int | None,
+    ) -> tuple[float, float, float, int]:
+        """Return `(ev, lose_prob, hold_safe_prob, waits_mask)` for one Hero state."""
+        h_waits = _waits_mask(c27, melds_list, m_copies)
+        is_tenpai = h_waits != 0
+        h_zimo = {wt: _win_score(c27, melds_list, wt, self_draw=True, config=rules) for wt in _indices(h_waits)}
+        h_ron = {wt: _win_score(c27, melds_list, wt, self_draw=False, config=rules) for wt in _indices(h_waits)}
+
+        # Precompute Hero's best observable discard for each dangerous wall tile w Hero might draw
+        # (w is an opponent wait in some world, and not a Hero win tile).
+        best_resp_for_draw: dict[int, tuple[int, bool]] = {}
+        active_tiles = [int(t) for t in np.flatnonzero(wall_w.any(axis=0))]
+        for w in active_tiles:
+            if (h_waits >> w) & 1:
+                continue
+            # Worlds where w is in wall AND w is opponent's wait (so Hero drawing w faces a dangerous tile)
+            w_mask = (wall_w[:, w] > 0) & (((opp_waits_w >> w) & 1) != 0)
+            if not w_mask.any():
+                continue
+            w_weights = probs_w * wall_w[:, w].astype(np.float64) * w_mask
+            if float(w_weights.sum()) <= 1e-12:
+                continue
+            hand_w = list(c27)
+            hand_w[w] += 1
+            void_tiles = (
+                [t for t in range(hero_void_idx * 9, (hero_void_idx + 1) * 9) if hand_w[t] > 0]
+                if hero_void_idx is not None else []
+            )
+            cands = void_tiles if void_tiles else [t for t in range(27) if hand_w[t] > 0]
+            best_d = cands[0]
+            best_tenpai = False
+            best_val = -1e18
+            for d in cands:
+                hand_w[d] -= 1
+                d_tenpai = (
+                    (hero_void_idx is None or sum(hand_w[hero_void_idx * 9:(hero_void_idx + 1) * 9]) == 0)
+                    and _waits_mask(hand_w, melds_list, m_copies) != 0
+                )
+                hand_w[d] += 1
+                dealin_k = ron_any_w[:, d]
+                payoff_k = np.where(dealin_k, -opp_ron_w, 0.0 if d_tenpai else -opp_ron_w)
+                val = float((w_weights * payoff_k).sum())
+                if val > best_val + 1e-9 or (abs(val - best_val) <= 1e-9 and d_tenpai and not best_tenpai):
+                    best_val = val
+                    best_d = d
+                    best_tenpai = d_tenpai
+            best_resp_for_draw[w] = (best_d, best_tenpai)
+
+        p_hero = hero_draws / float(wall_total)
+        p_opp = opp_draws / float(wall_total)
+        total_ev = 0.0
+        total_lose = 0.0
+        danger_draw_mass = 0.0
+        hold_safe_mass = 0.0
+
+        for idx_k in range(len(active_world_ids)):
+            pk = float(probs_w[idx_k])
+            if imm_discard is not None and ron_any_w[idx_k, imm_discard]:
+                total_ev += pk * (-float(opp_ron_w[idx_k]))
+                total_lose += pk
+                continue
+            ow = int(opp_waits_w[idx_k])
+            crit_mask = h_waits | ow
+            crit_tiles = [t for t in _indices(crit_mask) if wall_w[idx_k, t] > 0]
+            crit_total = sum(int(wall_w[idx_k, t]) for t in crit_tiles)
+            if crit_total == 0:
+                if not is_tenpai:
+                    total_ev += pk * (-float(opp_ron_w[idx_k]))
+                    total_lose += pk
+                continue
+            for wt in crit_tiles:
+                p_first = pk * (float(wall_w[idx_k, wt]) / float(crit_total))
+                # Opponent draws first critical tile
+                if (ow >> wt) & 1:
+                    total_ev += p_first * p_opp * (-float(opp_zimo_w[idx_k]))
+                    total_lose += p_first * p_opp
+                else:
+                    # Opponent draws Hero's wait (not opponent's wait); conservative half-ron expectation
+                    total_ev += p_first * p_opp * (0.5 * h_ron.get(wt, 0.0))
+                # Hero draws first critical tile
+                if (h_waits >> wt) & 1:
+                    total_ev += p_first * p_hero * h_zimo.get(wt, 0.0)
+                else:
+                    # Hero drew opponent's winning tile!
+                    danger_draw_mass += p_first * p_hero
+                    bd, bd_tenpai = best_resp_for_draw[wt]
+                    if ron_any_w[idx_k, bd]:
+                        total_ev += p_first * p_hero * (-float(opp_ron_w[idx_k]))
+                        total_lose += p_first * p_hero
+                    elif bd_tenpai:
+                        hold_safe_mass += p_first * p_hero
+                    else:
+                        total_ev += p_first * p_hero * (-float(opp_ron_w[idx_k]))
+                        total_lose += p_first * p_hero
+
+        hold_safe_prob = (hold_safe_mass / danger_draw_mass) if danger_draw_mass > 1e-12 else 1.0
+        return total_ev, total_lose, hold_safe_prob, h_waits
+
+    pass_ev, pass_lose, pass_hold_safe, _ = _eval_branch(
+        hero_counts, hero_melds, hero_meld_copies, hero_draws_pass, opp_draws_pass, None
+    )
+
+    # Evaluate every legal post-pong discard
+    pong_counts = list(hero_counts)
+    pong_counts[p_idx] -= 2
+    pong_melds = list(hero_melds) + [
+        Meld(MeldKind.PONG, (Tile.from_index(p_idx),) * 3, exposed=True, from_player=discarder)
+    ]
+    pong_m_copies = list(hero_meld_copies)
+    pong_m_copies[p_idx] += 3
+    pong_m_copies_t = tuple(pong_m_copies)
+
+    void_tiles_after = (
+        [t for t in range(hero_void_idx * 9, (hero_void_idx + 1) * 9) if pong_counts[t] > 0]
+        if hero_void_idx is not None else []
+    )
+    pong_discards = void_tiles_after if void_tiles_after else [t for t in range(27) if pong_counts[t] > 0]
+    options: list[dict] = []
+    for d in pong_discards:
+        c_after = list(pong_counts)
+        c_after[d] -= 1
+        ev_d, lose_d, hold_d, wmask_d = _eval_branch(
+            c_after, pong_melds, pong_m_copies_t, hero_draws_pong, opp_draws_pong, d
+        )
+        options.append({
+            "discard": ttext(d),
+            "ev": round(ev_d, 4),
+            "lose_prob": round(lose_d, 4),
+            "hold_safe_prob": round(hold_d, 4),
+            "imm_dealin_prob": round(float(weighted_dealin_prob[d]), 6),
+            "keeps_tenpai": wmask_d != 0,
+            "waits": [ttext(t) for t in _indices(wmask_d)],
+        })
+    if not options:
+        return None
+    options.sort(key=lambda item: (-item["ev"], item["imm_dealin_prob"], item["discard"]))
+    best = options[0]
+    return {
+        "tile": tile_code,
+        "pass_ev": round(pass_ev, 4),
+        "pong_ev": best["ev"],
+        "delta_ev": round(best["ev"] - pass_ev, 4),
+        "best_discard": best["discard"],
+        "best_discard_dealin_prob": best["imm_dealin_prob"],
+        "best_discard_keeps_tenpai": best["keeps_tenpai"],
+        "best_discard_waits": best["waits"],
+        "pass_lose_prob": round(pass_lose, 4),
+        "pong_lose_prob": best["lose_prob"],
+        "pass_hold_safe_prob": round(pass_hold_safe, 4),
+        "pong_hold_safe_prob": best["hold_safe_prob"],
+        "hero_draws_pass": hero_draws_pass,
+        "hero_draws_pong": hero_draws_pong,
+        "options": options,
+    }
+
+
 def _summary(
     public: PublicGameState,
     state: AssistantState,
@@ -612,11 +951,14 @@ def _summary(
     wall = np.broadcast_to(supply, (len(indices), 27)).copy()
     for domain, ids in zip(domains, indices.T):
         wall -= domain.hands[ids]
+    self_genbutsu_masks, passed_wait_masks = _self_genbutsu_and_passed_masks(public, state)
     probs, prior_probs = _world_probabilities(
         domains,
         indices,
         wall,
         discard_contexts_by_seat=discard_contexts_by_seat,
+        self_genbutsu_masks=self_genbutsu_masks,
+        passed_wait_masks=passed_wait_masks,
         use_behavioral_likelihood=use_behavioral_likelihood,
     )
     suits = wall.reshape(-1, 3, 9).sum(axis=2)
@@ -715,6 +1057,9 @@ def _summary(
     kong_lookahead = _evaluate_legal_kongs(
         public, state, wall, probs, ron_counts, weighted_dealin_prob, next_draw_zimo_prob
     )
+    pong_lookahead = _evaluate_legal_pong(
+        public, state, domains, indices, wall, probs, ron_counts, weighted_dealin_prob
+    )
 
     result = {
         "status": "complete", "worlds": len(indices), "seats": seats,
@@ -734,6 +1079,7 @@ def _summary(
         "pong_into_tenpai_by_seat": pong_into_tenpai_by_seat,
         "pong_traps": pong_traps,
         "kong_lookahead": kong_lookahead,
+        "pong_lookahead": pong_lookahead,
     }
     if len(indices) <= 12:
         result["allocations"] = [
