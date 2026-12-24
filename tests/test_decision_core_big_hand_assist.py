@@ -6,9 +6,11 @@ import pytest
 
 from decision_core import build_decision_snapshot, simulate_big_hand_assist
 from decision_core.big_hand_assist import _recommend_actions
+from engine.config import RuleConfig
 from engine.game import Game
 from engine.hand import Hand
-from engine.tiles import Suit
+from engine.meld import Meld, MeldKind
+from engine.tiles import Suit, parse_tile
 
 
 def test_big_hand_assist_exposes_route_components_and_action_ids() -> None:
@@ -74,6 +76,71 @@ def test_draw_probability_is_the_share_of_expected_wall_copies():
         useful = row.extensions["useful_tiles"]
         expected = sum(mass[t] for t in useful) / sum(mass.values())
         assert row.future.wall_draw_probability == pytest.approx(expected)
+
+
+def test_big_hand_route_counts_exposed_tiles_and_uses_score_equivalent_value():
+    game = Game(seed=242)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.TIAO, Suit.BING, Suit.BING, Suit.BING]
+    state.hands[0] = Hand.from_strings("2B 6B 7B 8B 8B 9B 1W 2W 5W 7W 8W".split())
+    state.hands[0].add_meld(Meld(MeldKind.PONG, (parse_tile("1B"),) * 3, exposed=True, from_player=1))
+    state.wall = state.wall[:26]
+    snapshot = build_decision_snapshot(state, 0, legal_actions=game.legal_actions(0))
+
+    assist = snapshot.derived["big_hand_assist"]
+    route = next(item for item in assist.routes if item.route == "pure_suit_B")
+    assert "route_suit_total=9" in route.reasons
+    assert route.expected_score > route.completion_probability * route.expected_fan
+    assert assist.single_way is True
+    assert assist.recommended_route == "pure_suit_B"
+
+
+def test_single_way_big_hand_route_is_explicitly_marked():
+    game = Game(seed=243)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.TIAO, Suit.BING, Suit.BING, Suit.BING]
+    state.hands[0] = Hand.from_strings("1B 2B 3B 4B 5B 6B 7B 8B 8B 9B 1W 2W 5W".split())
+    state.wall = state.wall[:40]
+    snapshot = build_decision_snapshot(state, 0, legal_actions=game.legal_actions(0))
+    assist = snapshot.derived["big_hand_assist"]
+
+    assert assist.single_way is True
+    assert assist.recommended_route == "pure_suit_B"
+    assert "single_way_big_hand" in assist.reasons
+    route = next(item for item in assist.routes if item.route == "pure_suit_B")
+    assert route.single_way is True
+    table = snapshot.candidates["table"]
+    assert all(not table.by_action_id(action_id).action["tile"].endswith("B") for action_id in assist.recommended_action_ids)
+
+
+def test_expected_route_score_uses_configured_base_score():
+    def make_snapshot(base_score: int):
+        game = Game(seed=244, config=RuleConfig(base_score=base_score))
+        state = game.reset()
+        state.phase = "play"
+        state.current_player = 0
+        state.void_suits = [Suit.TIAO, Suit.BING, Suit.BING, Suit.BING]
+        state.hands[0] = Hand.from_strings(
+            "1B 2B 3B 4B 5B 6B 7B 8B 8B 9B 1W 2W 5W".split()
+        )
+        state.wall = state.wall[:40]
+        return build_decision_snapshot(state, 0, legal_actions=game.legal_actions(0))
+
+    score_one = next(
+        route.expected_score
+        for route in make_snapshot(1).derived["big_hand_assist"].routes
+        if route.route == "pure_suit_B"
+    )
+    score_three = next(
+        route.expected_score
+        for route in make_snapshot(3).derived["big_hand_assist"].routes
+        if route.route == "pure_suit_B"
+    )
+    assert score_three == pytest.approx(score_one * 3.0)
 
 
 def test_fast_win_compares_draws_and_risk_even_after_void_is_cleared():

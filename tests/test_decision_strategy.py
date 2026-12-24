@@ -228,3 +228,45 @@ def test_core_only_breaks_close_ties_without_shape_fan_or_risk_regression():
     assert choose(lead=dict(a, ev_push=True)) == first.action_id
     assert choose(replace(second, defense=replace(second.defense, multi_ron_probability=.04))) == first.action_id
     assert choose(replace(second, hand_shape=replace(second.hand_shape, post_shanten=3))) == first.action_id
+
+
+def test_close_discard_tie_preserves_live_concealed_triplet_for_future_kong():
+    game = position(
+        "3W 3W 4W 9W 9W 4T 5T 5T 7T 8T 8T 9T 9T 9T"
+    )
+    game.state.void_suits = [Suit.BING, Suit.TIAO, Suit.WAN, Suit.BING]
+    game.state.wall = game.state.wall[:41]
+    game.state.last_drawn[0] = parse_tile("9T")
+    snap = snapshot(game)
+    table = snap.candidates["table"]
+    triplet = table.by_action_id(parse_tile("9T").index)
+    assert triplet.extensions["breaks_concealed_triplet"] is True
+    assert triplet.extensions["kong_fourth_expected_wall_copies"] > 0.25
+
+    rows = [
+        {"action_id": parse_tile("9T").index, "ev_score": 0.42, "ev_fan": 0.22, "shanten_after": 1},
+        {"action_id": parse_tile("4T").index, "ev_score": 0.38, "ev_fan": 0.22, "shanten_after": 1},
+    ]
+    pick, reason = select_discard(rows, list(table.candidates), mode="pursue_big_hand")
+    assert pick == parse_tile("4T").index
+    assert reason == "preserve_triplet_kong"
+
+
+def test_policy_single_way_route_keeps_target_suit_when_off_suit_discards_exist():
+    game = Game(seed=243)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.TIAO, Suit.BING, Suit.BING, Suit.BING]
+    state.hands[0] = Hand.from_strings(
+        "1B 2B 3B 4B 5B 6B 7B 8B 8B 9B 1W 1W 2W 5W".split()
+    )
+    state.wall = state.wall[:40]
+    snap = snapshot(game)
+    assist = snap.derived["big_hand_assist"]
+    assert assist.single_way is True
+    advice = recommend(snap)
+    table = snap.candidates["table"]
+    first_tile = table.by_action_id(advice["recommended_action_ids"][0]).action["tile"]
+    assert first_tile.endswith("W")
+    assert advice["arbitration"]["reason"] == "single_way_big_hand"

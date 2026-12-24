@@ -148,6 +148,17 @@ def infer_own_hand_type_belief(
     own = next(player for player in public.players if player.relative_position == 0)
     melds = own.melds.value or ()
     fixed_suits = {tile[-1] for meld in melds for tile in meld.tiles}
+    # ``suit_counts`` describes concealed tiles because that is the hand
+    # shape input. Route valuation also needs the already exposed tiles. A
+    # pure-suit route keeps every exposed tile, so omitting a pong or kong
+    # systematically understates its probability and supply advantage.
+    route_suit_counts = list(structure.suit_counts)
+    route_tile_total = total
+    for meld in melds:
+        route_tile_total += len(meld.tiles)
+        for tile in meld.tiles:
+            route_suit_counts["WTB".index(tile[-1])] += 1
+    route_total = max(1, route_tile_total)
     pure_suit = tuple(
         0.0
         if suit.value == structure.void_suit or fixed_suits - {suit.value}
@@ -155,9 +166,9 @@ def infer_own_hand_type_belief(
             0.0,
             min(
                 0.98,
-                (structure.suit_counts[index] / total) ** 1.35
+                (route_suit_counts[index] / route_total) ** 1.35
                 * (0.45 + 0.55 * pressure.get(suit.value).attack_value)
-                * min(1.0, structure.suit_counts[index] / 8.0),
+                * min(1.0, route_suit_counts[index] / 8.0),
             ),
         )
         for index, suit in enumerate(SUITS)

@@ -100,7 +100,18 @@ def recommend(
         eligible = [r for r in rows if legal[r["action_id"]].action["tile"].endswith(own.void_suit)] or rows
         pick, reason = eligible[0]["action_id"], "clear_void"
     else:
-        pick, reason = select_discard(rows, candidates, mode=assist.recommended_mode, endgame=endgame)
+        route_ids = [
+            action_id for action_id in assist.recommended_action_ids
+            if action_id in legal and legal[action_id].kind == "discard"
+        ]
+        if assist.single_way and assist.recommended_mode == "pursue_big_hand" and route_ids:
+            # A high-confidence one-way route is a deliberate route choice.
+            # Let it override the legacy tie-breaker while keeping every
+            # candidate and its old score visible in the review table.
+            pick, reason = route_ids[0], "single_way_big_hand"
+            eligible = [r for r in rows if r["action_id"] in route_ids] or rows
+        else:
+            pick, reason = select_discard(rows, candidates, mode=assist.recommended_mode, endgame=endgame)
     result["arbitration"] = {
         "reason": reason, "mode": assist.recommended_mode, "max_gap": MAX_GAP,
         "endgame_used": bool(isinstance(endgame, dict) and endgame.get("status") == "complete"),

@@ -8,6 +8,9 @@ from engine.tiles import parse_tile
 MAX_GAP = 0.10
 ENDGAME_ZERO_RISK_GAP = 0.35
 ENDGAME_HIGH_RISK_FLOOR = 0.25
+TRIPLET_KONG_WALL_COPY_FLOOR = 0.25
+TRIPLET_DRAW_TOLERANCE = 0.05
+TRIPLET_RISK_TOLERANCE = 0.02
 
 
 def discard_rows(options: list[dict], candidates: list[ActionCandidate]) -> list[dict]:
@@ -30,6 +33,59 @@ def _exact_endgame_draw_prob(cand: ActionCandidate, expected_wall: list[float]) 
     return min(1.0, useful_mass / total)
 
 
+def _preserve_triplet_candidate(
+    rows: list[dict],
+    candidates: list[ActionCandidate],
+) -> int | None:
+    """Return a same-shape alternative that keeps a live concealed triplet.
+
+    A three-of-a-kind has one remaining copy that may become a concealed kong.
+    The legacy discard score only sees ordinary useful-tile counts, so it can
+    break the triplet for a small one- or two-out gain.  Keep the old ordering
+    when the alternative materially worsens shape, speed, or safety.
+    """
+    if not rows:
+        return None
+    by_id = {candidate.action_id: candidate for candidate in candidates}
+    lead = by_id.get(rows[0].get("action_id"))
+    if lead is None or not lead.extensions.get("breaks_concealed_triplet"):
+        return None
+    expected_wall_copies = float(
+        lead.extensions.get("kong_fourth_expected_wall_copies") or 0.0
+    )
+    if expected_wall_copies < TRIPLET_KONG_WALL_COPY_FLOOR:
+        return None
+    lead_shape = lead.hand_shape
+    lead_draw = lead.future.wall_draw_probability
+    lead_risk = lead.defense.multi_ron_probability
+    for row in rows[1:]:
+        alternative = by_id.get(row.get("action_id"))
+        if alternative is None or alternative.extensions.get("breaks_concealed_triplet"):
+            continue
+        alt_shape = alternative.hand_shape
+        if (
+            alt_shape.post_shanten != lead_shape.post_shanten
+            or alt_shape.keeps_ting != lead_shape.keeps_ting
+        ):
+            continue
+        alt_draw = alternative.future.wall_draw_probability
+        if (
+            lead_draw is not None
+            and alt_draw is not None
+            and alt_draw + TRIPLET_DRAW_TOLERANCE < lead_draw
+        ):
+            continue
+        alt_risk = alternative.defense.multi_ron_probability
+        if (
+            lead_risk is not None
+            and alt_risk is not None
+            and alt_risk > lead_risk + TRIPLET_RISK_TOLERANCE
+        ):
+            continue
+        return alternative.action_id
+    return None
+
+
 def select_discard(
     rows: list[dict],
     candidates: list[ActionCandidate],
@@ -39,6 +95,9 @@ def select_discard(
 ) -> tuple[int, str]:
     lead = rows[0]
     keep = lead["action_id"]
+    triplet_alternative = _preserve_triplet_candidate(rows, candidates)
+    if triplet_alternative is not None:
+        return triplet_alternative, "preserve_triplet_kong"
     if len(rows) < 2 or lead.get("ev_push") or mode == "pursue_big_hand":
         return keep, "protected"
     by_id = {c.action_id: c for c in candidates}

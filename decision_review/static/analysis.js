@@ -168,11 +168,12 @@ function adviceHero() {
 function routePanel() {
   const b=ctx.big_hand_assist;
   const sorted=[...b.routes].sort((x,y)=>y.score_value-x.score_value);
-  return '<div id="routeTable">'+title("做牌路线",modes[b.recommended_mode]+" · 置信度 "+pct(b.confidence,0))+
-    grid(["路线","倾向","完成","估番","评分"],sorted.map(r=>[
+  const modeNote=b.single_way?" · 单行道":"";
+  return '<div id="routeTable">'+title("做牌路线",modes[b.recommended_mode]+modeNote+" · 置信度 "+pct(b.confidence,0))+
+    grid(["路线","倾向","完成","估番","期望分","评分"],sorted.map(r=>[
       `<span class="${r.route===b.recommended_route?"green":""}">${routes[r.route]}${r.route===b.recommended_route?" ✓":""}</span>`,
-      pct(r.probability),pct(r.completion_probability),fixed(r.expected_fan,1),fixed(r.score_value)
-    ]))+hint("各路线可能重叠。估番是模型权重，实际结算按本局规则封顶。")+'</div>';
+      pct(r.probability),pct(r.completion_probability),fixed(r.expected_fan,1),fixed(r.expected_score,2),fixed(r.score_value)
+    ]))+hint("各路线可能重叠。期望分已按本局番数、封顶和自摸底分换算，仍是路线估计，不是已结算分。")+'</div>';
 }
 function remainingPanel() {
   // The location model counts visible tiles. The board also knows which
@@ -305,7 +306,7 @@ function tracePanel() {
       "快胡先比较向听数。同向听时按「摸进率 − 2 × 点炮风险」从高到低排序，平分时优先进张多的牌。摸进率是有效牌在估计牌墙中的占比。":
       "弃牌先比较向听、点炮风险和路线偏好组成的代价，再比较未见进张数。响应动作单列。"))+
     hint("推断采用启发式规则和有限候选枚举，概率尚未校准。速度、风险惩罚和评分为不同的模型指标。")+
-    title("路线分解")+grid(["路线","速度","风险惩罚","评分"],ctx.big_hand_assist.routes.map(r=>[routes[r.route],fixed(r.speed_value,3),fixed(r.risk_penalty,3),fixed(r.score_value,3)]))+
+    title("路线分解")+grid(["路线","速度","风险惩罚","期望分","评分"],ctx.big_hand_assist.routes.map(r=>[routes[r.route],fixed(r.speed_value,3),fixed(r.risk_penalty,3),fixed(r.expected_score,3),fixed(r.score_value,3)]))+
     title("尾局分析")+metrics([["估计听牌",fixed(e.likely_tenpai_opponents,1)+" 家"],["听张风险峰值",pct(e.max_wait_tile_risk)],["尾张压力",pct(e.last_tile_pressure)],["深入推断",e.deep_analysis_required?"需要":"未触发"]])+
     (snapshot.metadata.inference_steps.length?grid(["传播深度","最大位置变化","最大听张变化"],snapshot.metadata.inference_steps.map(x=>[x.depth,pct(x.max_location_delta,2),pct(x.max_wait_delta,2)])):"")+
     hint("推断方法　"+esc(t.method))+

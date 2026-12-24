@@ -68,6 +68,26 @@ def build_discard_candidate_table(
         trial.remove(tile)
         post_shanten, useful = analyze_shape(trial, own_void)
         extensions[action_id]["useful_tiles"] = list(useful)
+        # A concealed triplet is a future kong resource.  The discard table
+        # must expose that consequence explicitly so a policy can compare it
+        # with the extra shape outs reported by the legacy EV scorer.
+        count_before = hand.count(tile)
+        if count_before == 3:
+            location = location_by_index.get(tile.index)
+            unresolved = int(location.unresolved_count) if location is not None else 0
+            wall_probability = (
+                float(location.probabilities.get("wall", 0.0))
+                if location is not None else 0.0
+            )
+            extensions[action_id].update(
+                {
+                    "breaks_concealed_triplet": True,
+                    "triplet_count_before": count_before,
+                    "kong_fourth_unresolved": unresolved,
+                    "kong_fourth_wall_probability": wall_probability,
+                    "kong_fourth_expected_wall_copies": unresolved * wall_probability,
+                }
+            )
         useful_indices = [parse_tile(text).index for text in useful]
         useful_live = sum(
             location_by_index[index].unresolved_count
