@@ -38,7 +38,7 @@ def _kong_income(state: AssistantState) -> int | None:
     """自己收到的杠钱合计;有杠不知道当时收了多少(暗杠时可能已有人胡牌离场)就返回 None,不报数。"""
     total = 0
     for meld in state.me.melds:
-        if meld.kind != "kong" or meld.added:
+        if meld.kind != "kong":
             continue
         if meld.income is None:
             return None
@@ -257,8 +257,8 @@ def build_alerts(
                 findings.append(
                     counted(
                         "alert",
-                        f"补杠{t_lbl}[{kong_adv['verdict']}]:不收杠钱;杠后向听 {sh_after}(补牌前),不杠打出最优牌后向听 {no_kong}",
-                        [kong_adv["summary"], robbed, "补杠成的四张算一个根,+1 番"],
+                        f"{kong_adv['name']}{t_lbl}[{kong_adv['verdict']}]:{kong_adv['payment']}，杠后向听 {sh_after}(补牌前),不杠打出最优牌后向听 {no_kong}",
+                        [kong_adv["summary"], robbed, "成杠的四张算一个根,+1 番"],
                     )
                 )
 

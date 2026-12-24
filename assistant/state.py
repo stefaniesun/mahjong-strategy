@@ -18,7 +18,7 @@ class MeldView:
     tile: str  # 如 "5W"
     concealed: bool = False  # 暗杠
     from_seat: int | None = None
-    added: bool = False  # 补杠(碰后加杠,不收杠钱)
+    added: bool = False  # 碰后加杠，实际收入见 income
     income: int | None = None  # 杠的那一刻实际收到的杠钱(已胡离场的人不付);None 表示不知道
 
     def __post_init__(self) -> None:
@@ -82,6 +82,7 @@ class AssistantState:
     rule_config: RuleConfig = field(default_factory=active_rule_config)
     swap_direction: int | None = None
     dealer: int | None = None
+    own_last_drawn: str | None = None
 
     def __post_init__(self) -> None:
         if len(self.players) != SEATS or any(view.seat != seat for seat, view in enumerate(self.players)):

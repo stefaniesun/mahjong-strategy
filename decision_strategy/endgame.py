@@ -1,0 +1,182 @@
+"""Bounded exact counts for review, using only the public decision snapshot.
+
+A world is an ordered allocation to three seats. The unordered wall is its
+remainder. Copies of one tile and alternate decompositions are indistinguishable.
+"""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+
+import numpy as np
+
+from assistant.counting import compute_counts
+from assistant.known_holdings import swap_floors
+from assistant.state import AssistantState, PlayerView
+from assistant.tiles import tidx, ttext
+from assistant.winner_inference import STATUS_TOO_MANY, enumerate_hidden_hands
+from decision_core.types import PublicGameState
+from decision_strategy.projection import assistant_view
+
+
+@dataclass(frozen=True)
+class EnumerationLimits:
+    wall: int = 12
+    worlds: int = 50_000
+    hands_per_seat: int = 8_192
+    pairs: int = 80_000
+
+
+class _Limit(Exception):
+    """An incomplete search must never report its prefix as a total."""
+
+
+@dataclass
+class _Domain:
+    player: PlayerView
+    hands: np.ndarray
+    waits: list[int]
+
+
+def _domain(state: AssistantState, player: PlayerView, caps: np.ndarray, floor: np.ndarray,
+            limits: EnumerationLimits) -> _Domain:
+    win = state.win_of(player.seat)
+    # An observed winner has a fixed extra tile. For a live seat we ask which
+    # hypothetical extra tile completes the hand, including dead waits.
+    extras = [tidx(win.tile)] if win else [i for i in range(27) if ttext(i)[-1] != player.void_suit]
+    unique: dict[bytes, int] = {}
+    for extra in extras:
+        available = caps.tolist()
+        available[extra] = min(3, available[extra])
+        status, hands = enumerate_hidden_hands(
+            extra, len(player.melds), player.void_suit, tuple(available),
+            limit=limits.hands_per_seat, floor=tuple(floor.tolist()),
+        )
+        if status == STATUS_TOO_MANY:
+            raise _Limit("hands")
+        for row in hands.astype(np.uint8, copy=False):
+            key = row.tobytes()
+            unique[key] = unique.get(key, 0) | (0 if win else 1 << extra)
+        if len(unique) > limits.hands_per_seat:
+            raise _Limit("hands")
+    rows = np.frombuffer(b"".join(unique), dtype=np.uint8).reshape(-1, 27)
+    return _Domain(player, rows, list(unique.values()))
+
+
+def _indices(mask: int):
+    while mask:
+        bit = mask & -mask
+        yield bit.bit_length() - 1
+        mask ^= bit
+
+
+def _capacity_masks(hands: np.ndarray) -> list[list[int]]:
+    # For tile t and remaining supply n, bit i indicates hands[i,t] <= n.
+    return [[int.from_bytes(np.packbits(col <= n, bitorder="little").tobytes(), "little")
+             for n in range(5)] for col in hands.T]
+
+
+def _join(domains: list[_Domain], supply: np.ndarray, limits: EnumerationLimits) -> np.ndarray:
+    """Join the smallest domains first. Never construct the cartesian product."""
+    order = sorted(range(3), key=lambda i: len(domains[i].hands))
+    a, b, c = (domains[i].hands for i in order)
+    mb, mc = _capacity_masks(b), _capacity_masks(c)
+    used_b = [[(t, int(n)) for t, n in enumerate(h) if n] for h in b]
+    pairs = 0
+    results = []
+    for i, hand in enumerate(a):
+        left = (supply - hand).tolist()
+        possible_b, possible_c = (1 << len(b)) - 1, (1 << len(c)) - 1
+        for t in np.flatnonzero(hand):
+            possible_b &= mb[t][left[t]]
+            possible_c &= mc[t][left[t]]
+        if not possible_c:
+            continue
+        pairs += possible_b.bit_count()
+        if pairs > limits.pairs:
+            raise _Limit("pairs")
+        for j in _indices(possible_b):
+            matches = possible_c
+            for t, count in used_b[j]:
+                matches &= mc[t][left[t] - count]
+                if not matches:
+                    break
+            if len(results) + matches.bit_count() > limits.worlds:
+                raise _Limit("worlds")
+            results.extend((i, j, k) for k in _indices(matches))
+    return np.asarray(results, dtype=np.int32).reshape(-1, 3)[:, np.argsort(order)]
+
+
+def _codes(hand: np.ndarray) -> list[str]:
+    return [ttext(t) for t, count in enumerate(hand) for _ in range(count)]
+
+
+def _summary(domains: list[_Domain], supply: np.ndarray, indices: np.ndarray) -> dict:
+    wall = np.broadcast_to(supply, (len(indices), 27)).copy()
+    for domain, ids in zip(domains, indices.T):
+        wall -= domain.hands[ids]
+    suits = wall.reshape(-1, 3, 9).sum(axis=2)
+    in_wall = (wall > 0) @ (1 << np.arange(27, dtype=np.int64))
+    seats = []
+    for domain, ids in zip(domains, indices.T):
+        distinct = np.unique(ids)
+        seat = {"seat": domain.player.seat, "won": domain.player.won,
+                "independent": len(domain.hands), "compatible": len(distinct)}
+        if not domain.player.won:
+            masks = np.asarray(domain.waits, dtype=np.int64)
+            groups = Counter(int(m) for m in masks[distinct])
+            seat["wait_groups"] = len(groups)
+            seat["no_wall_outs"] = int(np.count_nonzero((masks[ids] & in_wall) == 0))
+            seat["waits"] = [
+                {"tiles": [ttext(t) for t in _indices(m)], "hands": count}
+                for m, count in sorted(groups.items(), key=lambda item: (-item[1], item[0]))
+            ]
+        seats.append(seat)
+    result = {
+        "status": "complete", "worlds": len(indices), "seats": seats,
+        "walls": len(set(map(bytes, wall))),
+        "suit_ranges": [[int(col.min()), int(col.max())] for col in suits.T],
+        "certain_wall": _codes(wall.min(axis=0)),
+    }
+    if len(indices) <= 12:
+        result["allocations"] = [
+            {"hands": [_codes(d.hands[i]) for d, i in zip(domains, row)], "wall": _codes(rest)}
+            for row, rest in zip(indices, wall)
+        ]
+    return result
+
+
+def enumerate_endgame(public: PublicGameState, limits: EnumerationLimits = EnumerationLimits()) -> dict | None:
+    """Condition on each still-playing opponent being ready, never on hidden truth."""
+    if (public.phase.value != "play" or public.wall_count.value is None
+            or public.wall_count.value > limits.wall or not public.legal_actions.value
+            or public.players[public.perspective_player].won.value or public.pending_rob_kong.value):
+        return None
+    state = assistant_view(public)
+    players = state.opponents()
+    for p in players:
+        win = state.win_of(p.seat)
+        if (not p.void_suit or p.won != bool(win) or (win and not win.tile)
+                or p.hidden_count != 13 - 3 * len(p.melds)):
+            return {"status": "incomplete"}
+    counts = compute_counts(state)
+    supply = np.array(counts.unseen, dtype=np.int16)
+    floors = swap_floors(state)
+    mandatory = np.array([floors.get(p.seat, (0,) * 27) for p in players], dtype=np.int16)
+    free = supply - mandatory.sum(axis=0)
+    if (max(counts.seen) > 4 or free.min() < 0
+            or supply.sum() != state.wall_count + sum(p.hidden_count for p in players)):
+        return {"status": "incomplete"}
+    try:
+        domains = []
+        for player, floor in zip(players, mandatory):
+            domain = _domain(state, player, free + floor, floor, limits)
+            if not len(domain.hands):
+                return {"status": "no_match"}
+            domains.append(domain)
+        indices = _join(domains, supply, limits)
+    except _Limit as exc:
+        return {"status": "limit", "reason": str(exc), "limit": limits.worlds}
+    if not len(indices):
+        return {"status": "no_match"}
+    return _summary(domains, supply, indices)

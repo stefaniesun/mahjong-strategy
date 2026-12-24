@@ -1,6 +1,7 @@
 import pytest
 
 from engine.actions import Action, ActionKind
+from engine.config import RuleConfig
 from engine.game import Game
 from engine.gang import GangKind
 from engine.hand import Hand
@@ -354,13 +355,14 @@ def test_paid_kong_after_discard_win_transfers_full_kong_money():
     assert state.gang_records[0].transfer_count == 1
 
 
-def test_added_kong_after_discard_win_has_no_transfer():
+@pytest.mark.parametrize("immediate", [True, False])
+def test_only_paid_added_kong_transfers_after_discard_win(immediate):
     game = Game(seed=13)
     state = game.reset()
     state.phase = "play"
     state.current_player = 0
     state.void_suits = [None, None, None, None]
-    record = record_kong_payment(state.scores, gang_id=1, kong_player=0, kind=GangKind.ADDED)
+    record = record_kong_payment(state.scores, gang_id=1, kong_player=0, kind=GangKind.ADDED, immediate=immediate)
     state.gang_records.append(record)
     state.last_transferable_gang_id = 1
     state.after_kong_discard_player = 0
@@ -371,8 +373,8 @@ def test_added_kong_after_discard_win_has_no_transfer():
     game.step(0, Action(ActionKind.DISCARD, tile=parse_tile("9W")))
     game.step(1, Action(ActionKind.WIN))
 
-    assert state.scores == [-8, 8, 0, 0]
-    assert state.gang_records[0].transferred_to == ()
+    assert state.scores == ([-8, 10, -1, -1] if immediate else [-8, 8, 0, 0])
+    assert state.gang_records[0].transferred_to == ((1,) if immediate else ())
 
 
 
@@ -484,7 +486,7 @@ def test_current_player_can_concealed_kong_settle_and_draw_replacement():
     assert state.after_kong_discard_player == 0
 
 
-def test_current_player_can_added_kong_without_payment_and_draw_replacement():
+def test_delayed_added_kong_without_payment_and_draw_replacement():
     game = Game(seed=18)
     state = game.reset()
     state.phase = "play"
@@ -494,6 +496,7 @@ def test_current_player_can_added_kong_without_payment_and_draw_replacement():
     replacement = parse_tile("9B")
     state.wall = [parse_tile("8B"), replacement]
     state.hands[0] = Hand.from_strings("5W 1T 2T 3T 4T 5T 6T 7T 8T 9T 1B".split())
+    state.last_drawn[0] = parse_tile("1B")
 
     state.hands[0].melds.append(Meld(MeldKind.PONG, (tile, tile, tile), exposed=True, from_player=2))
 
@@ -510,6 +513,28 @@ def test_current_player_can_added_kong_without_payment_and_draw_replacement():
     assert state.gang_records[-1].gang_type is GangKind.ADDED
     assert state.gang_records[-1].total_amount == 0
     assert state.after_kong_discard_player == 0
+
+
+def test_immediate_added_kong_then_replacement_win_with_one_player_out():
+    # Reconstruct the scoring window from the seed 275883247 report.
+    game = Game(seed=275883247, config=RuleConfig(max_fan=3))
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.won[2] = True
+    state.win_order = [2]
+    state.scores = [0, 1, 1, -2]
+    tile = parse_tile("9W")
+    state.hands[0] = Hand.from_strings("1W 2W 3W 4W 5W 6W 6W 7W 8W 2W 9W".split())
+    state.hands[0].melds.append(Meld(MeldKind.PONG, (tile,) * 3, exposed=True, from_player=1))
+    state.last_drawn[0] = tile
+    state.wall = [parse_tile("8B"), parse_tile("2W")]
+    game.step(0, Action(ActionKind.KONG, tile=tile, kong_kind=GangKind.ADDED))
+    assert state.gang_records[-1].payments == ((1, 1), (3, 1))
+    assert state.scores == [2, 0, 1, -3]
+    assert state.last_drawn[0] == parse_tile("2W")
+    game.step(0, Action(ActionKind.SELF_WIN))
+    assert state.scores == [20, -9, 1, -12]
 
 
 def test_kong_is_not_legal_without_replacement_tile():
@@ -532,6 +557,7 @@ def test_added_kong_can_be_robbed_and_kong_is_cancelled():
     state.current_player = 0
     state.void_suits = [None, None, None, None]
     tile = parse_tile("9W")
+    state.last_drawn[0] = tile
     state.wall = [parse_tile("8B"), parse_tile("9B")]
     state.hands[0] = Hand.from_strings("9W 1T 2T 3T 4T 5T 6T 7T 8T 9T 1B".split())
 
@@ -587,20 +613,28 @@ def test_added_kong_robbed_by_one_and_passed_by_another_is_still_cancelled():
     assert len(state.wall) == 2
 
 
-def test_added_kong_completes_when_all_robbers_pass():
+@pytest.mark.parametrize("immediate", [True, False])
+def test_added_kong_completes_when_all_robbers_pass(immediate):
+    from assistant.recorder import PublicRecorder
+
     game = Game(seed=20)
     state = game.reset()
     state.phase = "play"
     state.current_player = 0
     state.void_suits = [None, None, None, None]
     tile = parse_tile("9W")
+    state.last_drawn[0] = tile if immediate else parse_tile("1B")
     state.wall = [parse_tile("8B"), parse_tile("9B")]
     state.hands[0] = Hand.from_strings("9W 1T 2T 3T 4T 5T 6T 7T 8T 9T 1B".split())
     state.hands[0].melds.append(Meld(MeldKind.PONG, (tile, tile, tile), exposed=True, from_player=2))
     state.hands[1] = Hand.from_strings("1W 1W 2W 2W 3T 3T 4T 4T 5B 5B 6B 6B 9W".split())
 
-    game.step(0, Action(ActionKind.KONG, tile=tile, kong_kind=GangKind.ADDED))
-    game.step(1, Action(ActionKind.PASS))
+    recorder = PublicRecorder(game)
+    recorder.step(0, Action(ActionKind.KONG, tile=tile, kong_kind=GangKind.ADDED))
+    assert not state.gang_records and not recorder.kong_income
+    recorder.step(1, Action(ActionKind.PASS))
+    assert state.scores == ([3, -1, -1, -1] if immediate else [0] * 4)
+    assert recorder.kong_income[(0, "9W")] == (3 if immediate else 0)
 
     assert state.won == [False, False, False, False]
     assert state.hands[0].melds[-1].kind is MeldKind.KONG

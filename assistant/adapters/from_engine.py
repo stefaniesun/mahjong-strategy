@@ -96,4 +96,5 @@ def build_state(
         rule_config=rule_config or s.rule_config or active_rule_config(),
         swap_direction=s.swap_direction,
         dealer=s.dealer,
+        own_last_drawn=tile_to_str(s.last_drawn[perspective]) if is_current and s.last_drawn[perspective] else None,
     )

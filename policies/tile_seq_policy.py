@@ -74,7 +74,7 @@ def load_tile_seq_model(
     return model, ckpt
 
 
-def _action_human_label(action: Action) -> str:
+def _action_human_label(action: Action, last_drawn=None) -> str:
     """将引擎 Action 格式化为前端可读的中文动作标签。"""
     from assistant.tiles import label as tile_label, suit_label
 
@@ -86,8 +86,8 @@ def _action_human_label(action: Action) -> str:
     if kind is ActionKind.KONG and action.tile is not None:
         kname = {
             GangKind.CONCEALED: "暗杠",
-            GangKind.EXPOSED: "明杠",
-            GangKind.ADDED: "补杠",
+            GangKind.EXPOSED: "直明杠",
+            GangKind.ADDED: "明杠" if action.tile == last_drawn else "补杠",
         }.get(action.kong_kind, "杠")
         return f"{kname} {tile_label(tile_to_str(action.tile))}"
     if kind is ActionKind.WIN:
@@ -424,7 +424,7 @@ class TileSeqPolicy:
         for idx, act in ranked[:top_k]:
             p = float(probs[idx])
             item = {
-                "label": _action_human_label(act),
+                "label": _action_human_label(act, engine_state.last_drawn[actor]),
                 "kind": act.kind.value,
                 "prob": round(p, 4),
                 "tile": None if act.tile is None else tile_to_str(act.tile),

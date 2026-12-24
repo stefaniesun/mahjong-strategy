@@ -70,3 +70,19 @@ def test_jsonl_round_trip_loads_one_record_per_line(tmp_path):
     lines = output_path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == len(records)
     assert all(json.loads(line)["game_id"] == "jsonl" for line in lines)
+
+
+def test_recorded_decision_core_payload_keeps_opponent_hands_unknown():
+    _, records = run_recorded_selfplay_game(game_id="features", seed=4, max_steps=20)
+
+    assert records
+    for record in records:
+        payload = record.decision_features
+        assert payload["contract_version"] == record.decision_feature_version
+        for player in payload["public"]["players"]:
+            concealed = player["concealed_hand"]
+            if player["relative_position"] == 0:
+                assert concealed["status"] == "observed"
+            else:
+                assert concealed["status"] == "unknown"
+                assert concealed["value"] is None

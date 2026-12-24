@@ -245,7 +245,7 @@ class AssistantPolicy(BasePolicy):
                     opp_reads,
                     tile_dealin_prob=risk_by_lbl.get(label(ktile.index), 0.0),
                 )
-                if adv["verdict"] in ("建议暗杠", "建议补杠"):
+                if adv["verdict"] in ("建议暗杠", "建议补杠", "建议明杠"):
                     return ka_act
 
         # 4c) 出牌 (discard_v2 + 紧致受控随机性: 每局12-15次弃牌, 仅在极接近 <=0.10 EV 时探索次优, 避免随机叠加掉分)

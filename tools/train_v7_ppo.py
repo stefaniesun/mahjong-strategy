@@ -685,6 +685,8 @@ def _evaluate_paired_vs_anchor(
         base_score=cfg.base_score,
         max_fan=cfg.max_fan,
         self_draw_mode=cfg.self_draw_mode,
+        ming_gang_each=cfg.ming_gang_each,
+        buji_gang_each=cfg.buji_gang_each,
     )
     cursor = 0
     active_meta: list[tuple[int, int, int] | None] = [None] * n_envs
@@ -982,6 +984,8 @@ def main() -> None:
         base_score=cfg.base_score,
         max_fan=cfg.max_fan,
         self_draw_mode=cfg.self_draw_mode,
+        ming_gang_each=cfg.ming_gang_each,
+        buji_gang_each=cfg.buji_gang_each,
     )
     rng = random.Random(args.seed + 777)
 

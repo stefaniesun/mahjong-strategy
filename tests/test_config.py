@@ -11,9 +11,18 @@ def test_load_default_rules_config():
     assert config.base_score == 1
     assert config.max_fan == 3
     assert config.self_draw_mode == "add_di"
+    assert config.ming_gang_each == 1
+    assert config.buji_gang_each == 0
     assert config.enable_heavenly_hand is False
     assert config.enable_earthly_hand is False
     assert config.enable_eighteen_arhats is False
+
+
+@pytest.mark.parametrize("key", ["ming_gang_each", "buji_gang_each"])
+@pytest.mark.parametrize("rate", [-1, 0.5, True])
+def test_added_kong_rates_must_be_nonnegative_integers(key, rate):
+    with pytest.raises(ValueError, match=key):
+        RuleConfig.from_mapping({key: rate})
 
 
 def test_reject_invalid_self_draw_mode(tmp_path):

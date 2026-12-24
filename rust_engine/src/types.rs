@@ -24,6 +24,8 @@ pub enum SelfDrawMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleConfig {
     pub base_score: i32,
+    pub ming_gang_each: i32,
+    pub buji_gang_each: i32,
     pub max_fan: i32,
     pub self_draw_mode: SelfDrawMode,
 }
@@ -33,6 +35,8 @@ impl Default for RuleConfig {
         // Matches configs/rules.yaml default: base_score=1, max_fan=3, add_di
         Self {
             base_score: 1,
+            ming_gang_each: 1,
+            buji_gang_each: 0,
             max_fan: 3,
             self_draw_mode: SelfDrawMode::AddDi,
         }

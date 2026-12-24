@@ -317,26 +317,15 @@ class Game:
             pong_index = self._find_pong_meld_index(player, action.tile)
             if pong_index is None:
                 raise ValueError("added kong requires an existing pong meld")
+            immediate = state.last_drawn[player] == action.tile
             robbers = self._rob_kong_winners(player, action.tile)
             if robbers:
-                state.pending_rob_kong = PendingRobKong(kong_player=player, tile=action.tile, winners=robbers)
+                state.pending_rob_kong = PendingRobKong(
+                    kong_player=player, tile=action.tile, winners=robbers, immediate=immediate
+                )
                 return
-            state.hands[player].remove(action.tile)
-            old_meld = state.hands[player].melds[pong_index]
-            state.hands[player].melds[pong_index] = Meld(
-                MeldKind.KONG,
-                (action.tile,) * 4,
-                exposed=True,
-                from_player=old_meld.from_player,
-            )
-            record = record_kong_payment(
-                state.scores,
-                gang_id=state.next_gang_id,
-                kong_player=player,
-                kind=GangKind.ADDED,
-                config=self.config,
-            )
-
+            self._complete_added_kong(player, action.tile, immediate)
+            return
         else:
             raise ValueError("unsupported self kong kind")
         state.next_gang_id += 1
@@ -409,7 +398,7 @@ class Game:
         state = self._require_state()
         state.pending_rob_kong = None
         if not pending.robbers:
-            self._complete_added_kong(pending.kong_player, pending.tile)
+            self._complete_added_kong(pending.kong_player, pending.tile, pending.immediate)
             return
         # 杠被抢:这张牌作为胡牌张离开杠者手牌,碰保持不变,由杠者下家继续摸牌
         state.hands[pending.kong_player].remove(pending.tile)
@@ -422,7 +411,7 @@ class Game:
         trial.add(tile)
         return calculate_fan(trial, WinContext(robbing_kong=True), self.config).fan
 
-    def _complete_added_kong(self, player: int, tile: Tile) -> None:
+    def _complete_added_kong(self, player: int, tile: Tile, immediate: bool) -> None:
         state = self._require_state()
         pong_index = self._find_pong_meld_index(player, tile)
         if pong_index is None:
@@ -430,7 +419,10 @@ class Game:
         state.hands[player].remove(tile)
         old_meld = state.hands[player].melds[pong_index]
         state.hands[player].melds[pong_index] = Meld(MeldKind.KONG, (tile,) * 4, exposed=True, from_player=old_meld.from_player)
-        record = record_kong_payment(state.scores, gang_id=state.next_gang_id, kong_player=player, kind=GangKind.ADDED, config=self.config)
+        record = record_kong_payment(
+            state.scores, gang_id=state.next_gang_id, kong_player=player, kind=GangKind.ADDED,
+            config=self.config, active_players=self._active_players(), immediate=immediate,
+        )
         state.next_gang_id += 1
         state.gang_records.append(record)
         self._draw_replacement_after_kong(player, record.gang_id)

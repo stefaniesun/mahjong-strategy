@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -11,7 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from engine.actions import Action, ActionKind
 from engine.game import Game
 from policies.base_policy import BasePolicy
-from policies.decision_boundary import PolicyDecision, choose_policy_action
+from policies.decision_boundary import (
+    PolicyDecision,
+    build_policy_decision_context,
+    choose_policy_action,
+)
 from policies.rule_policy import RulePolicy
 from selfplay.run_selfplay import SelfplayResult
 from state.tile_belief import generate_belief_labels
@@ -29,6 +33,17 @@ class DecisionRecord:
     action: dict[str, Any]
     final_scores: list[int]
     labels: dict[str, Any]
+    # Versioned structured decision-core payload. These fields are additive so
+    # old S2 records remain readable and old learners can ignore them.
+    decision_feature_version: str = ""
+    decision_schema_digest: str = ""
+    rules_version: str = ""
+    action_space_version: str = ""
+    decision_importance: dict[str, Any] = field(default_factory=dict)
+    inference_budget: str = ""
+    candidate_summary: list[dict[str, Any]] = field(default_factory=list)
+    belief_metadata: dict[str, Any] = field(default_factory=dict)
+    decision_features: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -41,6 +56,15 @@ class DecisionRecord:
             "action": self.action,
             "final_scores": list(self.final_scores),
             "labels": self.labels,
+            "decision_feature_version": self.decision_feature_version,
+            "decision_schema_digest": self.decision_schema_digest,
+            "rules_version": self.rules_version,
+            "action_space_version": self.action_space_version,
+            "decision_importance": self.decision_importance,
+            "inference_budget": self.inference_budget,
+            "candidate_summary": self.candidate_summary,
+            "belief_metadata": self.belief_metadata,
+            "decision_features": self.decision_features,
         }
 
     @classmethod
@@ -55,6 +79,15 @@ class DecisionRecord:
             action=dict(data["action"]),
             final_scores=list(data["final_scores"]),
             labels=dict(data["labels"]),
+            decision_feature_version=str(data.get("decision_feature_version", "")),
+            decision_schema_digest=str(data.get("decision_schema_digest", "")),
+            rules_version=str(data.get("rules_version", "")),
+            action_space_version=str(data.get("action_space_version", "")),
+            decision_importance=dict(data.get("decision_importance", {})),
+            inference_budget=str(data.get("inference_budget", "")),
+            candidate_summary=list(data.get("candidate_summary", [])),
+            belief_metadata=dict(data.get("belief_metadata", {})),
+            decision_features=dict(data.get("decision_features", {})),
         )
 
 
@@ -67,6 +100,19 @@ class SelfplayDataRecorder:
     def record_decision(self, *, step: int, game: Game, player: int, decision: PolicyDecision) -> None:
         if game.state is None:
             raise RuntimeError("cannot record decision before game reset")
+        context = decision.decision_context or build_policy_decision_context(
+            game.state,
+            player,
+            legal_actions=decision.legal_actions,
+        )
+        context_payload = context.to_dict()
+        importance = context.derived.get("decision_importance")
+        candidate_table = context.candidates.get("table")
+        candidate_payload = (
+            candidate_table.to_dict().get("candidates", [])
+            if candidate_table is not None and hasattr(candidate_table, "to_dict")
+            else []
+        )
         self._pending.append(
             {
                 "game_id": self.game_id,
@@ -77,7 +123,20 @@ class SelfplayDataRecorder:
                 "legal_actions": [_action_to_dict(item) for item in decision.legal_actions],
                 "action": _action_to_dict(decision.action),
                 "labels": generate_belief_labels(game.state, decision.protocol_state),
-
+                "decision_feature_version": context.contract.version,
+                "decision_schema_digest": context.contract.schema_digest,
+                "rules_version": context.contract.rules_version,
+                "action_space_version": context.contract.action_space_version,
+                "decision_importance": importance.to_dict() if hasattr(importance, "to_dict") else {},
+                "inference_budget": str(context.metadata.get("inference_budget", "")),
+                "candidate_summary": candidate_payload,
+                "belief_metadata": {
+                    "groups": sorted(context.beliefs),
+                    "source": context.metadata.get("source", ""),
+                    "perspective_player": context.public.perspective_player,
+                    "inference_trace": context.metadata.get("inference_trace", {}),
+                },
+                "decision_features": context_payload,
             }
         )
 
@@ -182,7 +241,12 @@ def _step_recorded_policy_action(
 ) -> None:
     if game.state is None:
         raise RuntimeError("cannot choose an action before game reset")
-    decision = choose_policy_action(game.state, player, policy)
+    decision = choose_policy_action(
+        game.state,
+        player,
+        policy,
+        include_decision_context=True,
+    )
     recorder.record_decision(step=step, game=game, player=player, decision=decision)
     game.step(player, decision.action)
 
@@ -215,7 +279,12 @@ def _resolve_recorded_pending_discard(
         player = (discarder + offset) % 4
         if state.won[player] or player in state.pending_passers:
             continue
-        decision = choose_policy_action(state, player, policies[player])
+        decision = choose_policy_action(
+            state,
+            player,
+            policies[player],
+            include_decision_context=True,
+        )
         recorder.record_decision(
             step=step + decisions,
             game=game,

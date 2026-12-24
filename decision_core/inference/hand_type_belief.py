@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from decision_core.inference.hand_structure import HandStructureBelief
+from decision_core.inference.suit_pressure import SuitPressureTable
+from decision_core.inference.wait_belief import OpponentWaitBelief
+from decision_core.types import PublicGameState
+from engine.tiles import SUITS
+
+
+@dataclass(frozen=True, slots=True)
+class HandTypeBelief:
+    player_id: int
+    relative_position: int
+    pure_suit: tuple[float, float, float]
+    seven_pairs: float
+    all_triplets: float
+    ordinary_fast_win: float
+    expected_fan: float
+    completion_probability: float
+    completion_before_wall_probability: float
+    confidence: float
+
+    def to_dict(self) -> dict:
+        return {
+            "player_id": self.player_id,
+            "relative_position": self.relative_position,
+            "pure_suit": list(self.pure_suit),
+            "seven_pairs": self.seven_pairs,
+            "all_triplets": self.all_triplets,
+            "ordinary_fast_win": self.ordinary_fast_win,
+            "expected_fan": self.expected_fan,
+            "completion_probability": self.completion_probability,
+            "completion_before_wall_probability": self.completion_before_wall_probability,
+            "confidence": self.confidence,
+        }
+
+
+def infer_hand_type_beliefs(
+    public: PublicGameState,
+    structures: tuple[HandStructureBelief, ...],
+    waits: tuple[OpponentWaitBelief, ...],
+    suit_pressure: SuitPressureTable,
+) -> tuple[HandTypeBelief, ...]:
+    structures_by_player = {item.player_id: item for item in structures}
+    waits_by_player = {item.player_id: item for item in waits}
+    result: list[HandTypeBelief] = []
+    for player in public.players:
+        if player.relative_position == 0 or bool(player.won.value):
+            continue
+        structure = structures_by_player[player.player_id]
+        wait = waits_by_player[player.player_id]
+        melds = player.melds.value or ()
+        fixed_suits = {t[-1] for meld in melds for t in meld.tiles}
+        pure_suit = tuple(
+            0.0
+            if player.void_suit.value == suit.value or fixed_suits - {suit.value}
+            else min(
+                0.96,
+                structure.suit_distribution[index]
+                * (0.35 + 0.65 * suit_pressure.get(suit.value).flush_pressure_by_player[player.player_id]),
+            )
+            for index, suit in enumerate(SUITS)
+        )
+        seven_pairs = 0.0 if melds else max(0.0, min(0.85, structure.pair_probability * 0.75))
+        all_triplets = max(0.0, min(0.85, structure.triplet_probability * 0.8))
+        ordinary = max(0.0, min(0.95, structure.sequence_probability * 0.7 + structure.isolated_probability * 0.1))
+        expected_fan = min(4.0, sum(pure_suit) * 2.0 + seven_pairs * 2.0 + all_triplets)
+        completion = wait.tenpai_probability * max(0.1, 1.0 - 0.04 * int(public.wall_count.value or 0) / 4.0)
+        before_wall = wait.tenpai_probability * max(0.05, min(0.95, 1.0 - (public.wall_count.value or 0) / 108.0))
+        result.append(
+            HandTypeBelief(
+                player_id=player.player_id,
+                relative_position=player.relative_position,
+                pure_suit=pure_suit,
+                seven_pairs=seven_pairs,
+                all_triplets=all_triplets,
+                ordinary_fast_win=ordinary,
+                expected_fan=expected_fan,
+                completion_probability=completion,
+                completion_before_wall_probability=before_wall,
+                confidence=min(structure.confidence, wait.confidence),
+            )
+        )
+    return tuple(result)

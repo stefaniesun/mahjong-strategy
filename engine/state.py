@@ -21,6 +21,7 @@ class PendingRobKong:
     tile: Tile
     winners: list[int]
     robbers: list[int] = field(default_factory=list)
+    immediate: bool = False
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,7 @@ class GameState:
             else {
                 "kong_player": self.pending_rob_kong.kong_player,
                 "tile": tile_to_str(self.pending_rob_kong.tile),
+                "immediate": self.pending_rob_kong.immediate,
                 "winners": list(self.pending_rob_kong.winners),
             },
             "passed_hu_lock": list(self.passed_hu_lock),

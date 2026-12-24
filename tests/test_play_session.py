@@ -8,6 +8,33 @@ from play.session import GameSession, replay_hand
 from policies.rule_policy import RulePolicy
 
 
+def test_immediate_added_kong_label_and_income_survive_replacement_draw(tmp_path):
+    from assistant.adapters.from_engine import build_state
+    from assistant.alerts import _kong_income
+    from assistant.tactics import advise_kong
+    from engine.hand import Hand
+    from engine.meld import Meld, MeldKind
+    from engine.tiles import parse_tile
+
+    session = GameSession(RulePolicy(), ai_name="rule", log_dir=tmp_path, rng_seed=11)
+    state = session.state
+    state.phase = "play"
+    state.current_player = 0
+    tile = parse_tile("5W")
+    state.hands[0] = Hand.from_strings("5W 1T 2T 3T 4T 5T 6T 7T 8T 9T 1B".split())
+    state.hands[0].melds.append(Meld(MeldKind.PONG, (tile,) * 3, exposed=True, from_player=1))
+    state.wall = [parse_tile("8B"), parse_tile("9B")]
+    state.last_drawn[0] = tile
+    button = next(b for b in session.view(include_report=False)["decision"]["buttons"] if b["kind"] == "kong")
+    assert button["label"].startswith("明杠")
+    view = build_state(state, session.recorder, 0)
+    advice = advise_kong(view, state.hands[0], tile, "added", 1, 1, {})
+    assert "3 分" in advice["reasons"][0]
+    session._step(0, session.human_legal()[button["index"]])
+    assert "明杠" in session.events[-1]["text"]
+    assert _kong_income(build_state(state, session.recorder, 0)) == 3
+
+
 def _human_move(session: GameSession, rng: random.Random) -> None:
     decision = session.view(include_report=False)["decision"]
     if decision["swap"]:

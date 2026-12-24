@@ -60,24 +60,23 @@ def record_kong_payment(
     from_player: int | None = None,
     config: RuleConfig | None = None,
     active_players: list[int] | None = None,
+    *,
+    immediate: bool = False,
 ) -> GangRecord:
     config = config or active_rule_config()
     gang_kind = _normalize_kong_kind(kind)
-    amount = config.base_score * 2
+    amount = config.added_kong_payment(immediate) if gang_kind is GangKind.ADDED else config.base_score * 2
     payments: list[tuple[int, int]] = []
-    if gang_kind is GangKind.ADDED:
-        assert_zero_sum(scores)
-        return GangRecord(gang_id=gang_id, gang_player=kong_player, gang_type=gang_kind, payments=())
     if gang_kind is GangKind.EXPOSED:
         if from_player is None:
             raise ValueError("from_player is required for exposed kong")
         _transfer(scores, from_player, kong_player, amount)
         payments.append((from_player, amount))
-    elif gang_kind is GangKind.CONCEALED:
+    elif gang_kind in (GangKind.CONCEALED, GangKind.ADDED):
         # 已胡离场的玩家不再参与之后的杠钱结算
         players = active_players if active_players is not None else list(range(len(scores)))
         for player in players:
-            if player != kong_player:
+            if amount > 0 and player != kong_player:
                 _transfer(scores, player, kong_player, amount)
                 payments.append((player, amount))
     else:
@@ -161,6 +160,9 @@ def apply_kong_payment(
     kind: str,
     from_player: int | None = None,
     config: RuleConfig | None = None,
+    *,
+    active_players: list[int] | None = None,
+    immediate: bool = False,
 ) -> int:
     record = record_kong_payment(
         scores,
@@ -169,6 +171,8 @@ def apply_kong_payment(
         kind=kind,
         from_player=from_player,
         config=config,
+        active_players=active_players,
+        immediate=immediate,
     )
     return record.total_amount
 

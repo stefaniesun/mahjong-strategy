@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 from typing import Any
@@ -61,6 +61,12 @@ class BeliefSample:
     encoded: EncodedState
     labels: dict[str, Any]
     degradation_profile: str
+    decision_feature_version: str = ""
+    decision_schema_digest: str = ""
+    rules_version: str = ""
+    action_space_version: str = ""
+    decision_importance: dict[str, Any] = field(default_factory=dict)
+    inference_budget: str = ""
 
 
 @dataclass(frozen=True)
@@ -76,6 +82,12 @@ class PolicySample:
     action_kind: str
     legal_action_count: int
     is_pong_pass_decision: bool
+    decision_feature_version: str = ""
+    decision_schema_digest: str = ""
+    rules_version: str = ""
+    action_space_version: str = ""
+    decision_importance: dict[str, Any] = field(default_factory=dict)
+    inference_budget: str = ""
 
 
 
@@ -101,6 +113,7 @@ def build_belief_sample(record: DecisionRecord, config: DatasetBuildConfig | Non
         encoded=encode_state_for_version(belief_input, cfg.encoder_version),
         labels=dict(record.labels),
         degradation_profile=cfg.degradation_profile,
+        **_decision_metadata(record),
     )
 
 
@@ -133,7 +146,28 @@ def build_policy_sample(
         action_kind=str(action["kind"]),
         legal_action_count=sum(mask),
         is_pong_pass_decision={"pong", "pass"}.issubset(legal_kinds),
+        **_decision_metadata(record),
     )
+
+
+def _decision_metadata(record: DecisionRecord) -> dict[str, Any]:
+    """Expose decision-core provenance without changing legacy tensors."""
+
+    if record.decision_features:
+        payload_version = record.decision_features.get("contract_version", "")
+        payload_digest = record.decision_features.get("contract_digest", "")
+        if payload_version and payload_version != record.decision_feature_version:
+            raise ValueError("decision feature version does not match structured payload")
+        if payload_digest and payload_digest != record.decision_schema_digest:
+            raise ValueError("decision schema digest does not match structured payload")
+    return {
+        "decision_feature_version": record.decision_feature_version,
+        "decision_schema_digest": record.decision_schema_digest,
+        "rules_version": record.rules_version,
+        "action_space_version": record.action_space_version,
+        "decision_importance": dict(record.decision_importance),
+        "inference_budget": record.inference_budget,
+    }
 
 
 

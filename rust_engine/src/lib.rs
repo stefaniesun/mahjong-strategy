@@ -16,9 +16,12 @@ use crate::encoder_v7::{
 use crate::game::{FastRng, GameEngine};
 use crate::types::{RuleConfig, SelfDrawMode, ACTION_SPACE_SIZE, NUM_TILES};
 
-fn parse_rule_config(base_score: i32, max_fan: i32, self_draw_mode: &str) -> PyResult<RuleConfig> {
+fn parse_rule_config(base_score: i32, max_fan: i32, self_draw_mode: &str, ming_gang_each: i32, buji_gang_each: i32) -> PyResult<RuleConfig> {
     if base_score <= 0 {
         return Err(PyValueError::new_err("base_score must be > 0"));
+    }
+    if ming_gang_each < 0 || buji_gang_each < 0 {
+        return Err(PyValueError::new_err("added kong rates must be non-negative"));
     }
     if max_fan < 0 {
         return Err(PyValueError::new_err("max_fan must be >= 0"));
@@ -32,6 +35,8 @@ fn parse_rule_config(base_score: i32, max_fan: i32, self_draw_mode: &str) -> PyR
         base_score,
         max_fan,
         self_draw_mode: mode,
+        ming_gang_each,
+        buji_gang_each,
     })
 }
 
@@ -43,9 +48,9 @@ pub struct RustGame {
 #[pymethods]
 impl RustGame {
     #[new]
-    #[pyo3(signature = (base_score=1, max_fan=3, self_draw_mode="add_di"))]
-    fn new(base_score: i32, max_fan: i32, self_draw_mode: &str) -> PyResult<Self> {
-        let cfg = parse_rule_config(base_score, max_fan, self_draw_mode)?;
+    #[pyo3(signature = (base_score=1, max_fan=3, self_draw_mode="add_di", ming_gang_each=1, buji_gang_each=0))]
+    fn new(base_score: i32, max_fan: i32, self_draw_mode: &str, ming_gang_each: i32, buji_gang_each: i32) -> PyResult<Self> {
+        let cfg = parse_rule_config(base_score, max_fan, self_draw_mode, ming_gang_each, buji_gang_each)?;
         Ok(Self {
             inner: GameEngine::new(cfg),
         })
@@ -178,9 +183,9 @@ pub struct RustVecEnv {
 #[pymethods]
 impl RustVecEnv {
     #[new]
-    #[pyo3(signature = (num_envs, base_score=1, max_fan=3, self_draw_mode="add_di"))]
-    fn new(num_envs: usize, base_score: i32, max_fan: i32, self_draw_mode: &str) -> PyResult<Self> {
-        let cfg = parse_rule_config(base_score, max_fan, self_draw_mode)?;
+    #[pyo3(signature = (num_envs, base_score=1, max_fan=3, self_draw_mode="add_di", ming_gang_each=1, buji_gang_each=0))]
+    fn new(num_envs: usize, base_score: i32, max_fan: i32, self_draw_mode: &str, ming_gang_each: i32, buji_gang_each: i32) -> PyResult<Self> {
+        let cfg = parse_rule_config(base_score, max_fan, self_draw_mode, ming_gang_each, buji_gang_each)?;
         let envs = (0..num_envs).map(|_| GameEngine::new(cfg)).collect();
         Ok(Self { envs })
     }
@@ -301,7 +306,7 @@ impl RustVecEnv {
 
 /// Pure-Rust random rollout speed benchmark (releases Python GIL).
 #[pyfunction]
-#[pyo3(signature = (num_games=5000, seed_start=1, base_score=1, max_fan=3, self_draw_mode="add_di"))]
+#[pyo3(signature = (num_games=5000, seed_start=1, base_score=1, max_fan=3, self_draw_mode="add_di", ming_gang_each=1, buji_gang_each=0))]
 fn benchmark_random_games(
     py: Python<'_>,
     num_games: usize,
@@ -309,8 +314,10 @@ fn benchmark_random_games(
     base_score: i32,
     max_fan: i32,
     self_draw_mode: &str,
+    ming_gang_each: i32,
+    buji_gang_each: i32,
 ) -> PyResult<(usize, usize, f64, f64)> {
-    let cfg = parse_rule_config(base_score, max_fan, self_draw_mode)?;
+    let cfg = parse_rule_config(base_score, max_fan, self_draw_mode, ming_gang_each, buji_gang_each)?;
     let (total_steps, elapsed) = py.allow_threads(move || {
         let t0 = Instant::now();
         let mut engine = GameEngine::new(cfg);
@@ -342,7 +349,7 @@ fn benchmark_random_games(
 
 /// Pure-Rust rollout + full `encoder.v7` tensor packing speed benchmark.
 #[pyfunction]
-#[pyo3(signature = (num_games=2000, seed_start=1, base_score=1, max_fan=3, self_draw_mode="add_di"))]
+#[pyo3(signature = (num_games=2000, seed_start=1, base_score=1, max_fan=3, self_draw_mode="add_di", ming_gang_each=1, buji_gang_each=0))]
 fn benchmark_v7_encode(
     py: Python<'_>,
     num_games: usize,
@@ -350,8 +357,10 @@ fn benchmark_v7_encode(
     base_score: i32,
     max_fan: i32,
     self_draw_mode: &str,
+    ming_gang_each: i32,
+    buji_gang_each: i32,
 ) -> PyResult<(usize, usize, f64, f64)> {
-    let cfg = parse_rule_config(base_score, max_fan, self_draw_mode)?;
+    let cfg = parse_rule_config(base_score, max_fan, self_draw_mode, ming_gang_each, buji_gang_each)?;
     let (total_steps, elapsed) = py.allow_threads(move || {
         let t0 = Instant::now();
         let mut engine = GameEngine::new(cfg);

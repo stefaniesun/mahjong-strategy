@@ -53,6 +53,7 @@ pub struct PendingDiscard {
 pub struct PendingRobKong {
     pub kong_player: usize,
     pub tile: u8,
+    pub immediate: bool,
     pub winners: Vec<usize>,
     pub robbers: Vec<usize>,
 }
@@ -618,7 +619,7 @@ impl GameEngine {
             from_player: Some(pending.discarder),
         });
         self.remove_last_river_tile(pending.discarder, tile)?;
-        let gang_id = self.record_kong_payment(player, GangKind::Exposed, Some(pending.discarder));
+        let gang_id = self.record_kong_payment(player, GangKind::Exposed, Some(pending.discarder), false);
         self.clear_pending_discard();
         self.current_player = player;
         self.draw_replacement_after_kong(player, Some(gang_id))
@@ -647,36 +648,28 @@ impl GameEngine {
                     exposed: false,
                     from_player: None,
                 });
-                let gang_id = self.record_kong_payment(player, GangKind::Concealed, None);
+                let gang_id = self.record_kong_payment(player, GangKind::Concealed, None, false);
                 self.draw_replacement_after_kong(player, Some(gang_id))
             }
             GangKind::Added => {
                 if self.hands[player].count(tile) < 1 {
                     return Err("player cannot added kong this tile");
                 }
-                let pong_idx = self
-                    .find_pong_meld_index(player, tile)
+                self.find_pong_meld_index(player, tile)
                     .ok_or("added kong requires an existing pong meld")?;
+                let immediate = self.last_drawn[player] == Some(tile);
                 let robbers = self.rob_kong_winners(player, tile);
                 if !robbers.is_empty() {
                     self.pending_rob_kong = Some(PendingRobKong {
                         kong_player: player,
                         tile,
+                        immediate,
                         winners: robbers,
                         robbers: Vec::new(),
                     });
                     return Ok(());
                 }
-                self.hands[player].remove(tile)?;
-                let old_from = self.hands[player].melds[pong_idx].from_player;
-                self.hands[player].melds[pong_idx] = Meld {
-                    kind: MeldKind::Kong,
-                    tile,
-                    exposed: true,
-                    from_player: old_from,
-                };
-                let gang_id = self.record_kong_payment(player, GangKind::Added, None);
-                self.draw_replacement_after_kong(player, Some(gang_id))
+                self.complete_added_kong(player, tile, immediate)
             }
             GangKind::Exposed => Err("unsupported self kong kind"),
         }
@@ -774,7 +767,7 @@ impl GameEngine {
 
     fn resolve_rob_kong(&mut self, pending: PendingRobKong) -> Result<(), &'static str> {
         if pending.robbers.is_empty() {
-            return self.complete_added_kong(pending.kong_player, pending.tile);
+            return self.complete_added_kong(pending.kong_player, pending.tile, pending.immediate);
         }
         self.hands[pending.kong_player].remove(pending.tile)?;
         if !self.finished {
@@ -783,7 +776,7 @@ impl GameEngine {
         Ok(())
     }
 
-    fn complete_added_kong(&mut self, player: usize, tile: u8) -> Result<(), &'static str> {
+    fn complete_added_kong(&mut self, player: usize, tile: u8, immediate: bool) -> Result<(), &'static str> {
         let pong_idx = self
             .find_pong_meld_index(player, tile)
             .ok_or("added kong requires an existing pong meld")?;
@@ -795,7 +788,7 @@ impl GameEngine {
             exposed: true,
             from_player: old_from,
         };
-        let gang_id = self.record_kong_payment(player, GangKind::Added, None);
+        let gang_id = self.record_kong_payment(player, GangKind::Added, None, immediate);
         self.draw_replacement_after_kong(player, Some(gang_id))
     }
 
@@ -875,21 +868,26 @@ impl GameEngine {
         kong_player: usize,
         kind: GangKind,
         from_player: Option<usize>,
+        immediate: bool,
     ) -> i32 {
         let gang_id = self.next_gang_id;
         self.next_gang_id += 1;
-        let amount = self.config.base_score * 2;
+        let rate = match kind {
+            GangKind::Added if immediate => self.config.ming_gang_each,
+            GangKind::Added => self.config.buji_gang_each,
+            _ => 2,
+        };
+        let amount = self.config.base_score * rate;
         let mut payments = Vec::new();
         match kind {
-            GangKind::Added => {}
             GangKind::Exposed => {
                 let fp = from_player.expect("exposed kong requires from_player");
                 self.transfer(fp, kong_player, amount);
                 payments.push((fp, amount));
             }
-            GangKind::Concealed => {
+            GangKind::Concealed | GangKind::Added => {
                 for p in 0..4 {
-                    if !self.won[p] && p != kong_player {
+                    if amount > 0 && !self.won[p] && p != kong_player {
                         self.transfer(p, kong_player, amount);
                         payments.push((p, amount));
                     }

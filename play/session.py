@@ -18,7 +18,7 @@ from engine.actions import Action, ActionKind
 from engine.game import Game
 from engine.gang import GangKind
 from engine.meld import MeldKind
-from engine.tiles import Suit, parse_tile, tile_to_str
+from engine.tiles import Suit, Tile, parse_tile, tile_to_str
 from policies.base_policy import BasePolicy
 from policies.decision_boundary import choose_policy_action
 
@@ -34,7 +34,7 @@ HUMAN = 0
 FEEDBACK_INBOX = Path(__file__).resolve().parents[1] / "outputs" / "play" / "feedback_inbox.jsonl"
 DECISION_LOG = Path(__file__).resolve().parents[1] / "outputs" / "play" / "decisions.jsonl"
 TACT_RE = re.compile(r"^(碰|明杠|暗杠|补杠)([^\[]+)\[([^\]]+)\]:?(.*)$")
-KONG_NAMES = {GangKind.CONCEALED: "暗杠", GangKind.EXPOSED: "明杠", GangKind.ADDED: "补杠"}
+KONG_NAMES = {GangKind.CONCEALED: "暗杠", GangKind.EXPOSED: "直明杠", GangKind.ADDED: "补杠"}
 SUIT_BY_VALUE = {suit.value: suit for suit in Suit}
 
 
@@ -58,12 +58,14 @@ def action_from_dict(data: dict[str, Any]) -> Action:
     )
 
 
-def button_label(action: Action) -> str:
+def button_label(action: Action, last_drawn: Tile | None = None) -> str:
     kind = action.kind
     if kind is ActionKind.PONG:
         return "碰"
     if kind is ActionKind.KONG:
-        return f"{KONG_NAMES.get(action.kong_kind, '杠')} {label(tile_to_str(action.tile))}"
+        immediate = action.kong_kind is GangKind.ADDED and last_drawn == action.tile
+        name = "明杠" if immediate else KONG_NAMES.get(action.kong_kind, "杠")
+        return f"{name} {label(tile_to_str(action.tile))}"
     if kind is ActionKind.WIN:
         return "胡"
     if kind is ActionKind.SELF_WIN:
@@ -209,15 +211,16 @@ class GameSession:
         return len(self.human_legal()) > 1
 
     def _step(self, player: int, action: Action) -> None:
+        last_drawn = self.state.last_drawn[player]
         self.recorder.step(player, action)
         self.log.steps.append({"player": player, "action": action_to_dict(action)})
-        event = self._event(player, action)
+        event = self._event(player, action, last_drawn)
         if event is not None:
             self.events.append(event)
         if self.state.finished and not self.settled:
             self._settle()
 
-    def _event(self, player: int, action: Action) -> dict[str, Any] | None:
+    def _event(self, player: int, action: Action, last_drawn: Tile | None) -> dict[str, Any] | None:
         kind = action.kind
         name = seat_name(player, HUMAN)
         tile = None if action.tile is None else tile_to_str(action.tile)
@@ -232,7 +235,8 @@ class GameSession:
         elif kind is ActionKind.PONG:
             text = f"{name}碰 {label(tile)}"
         elif kind is ActionKind.KONG:
-            text = f"{name}{KONG_NAMES.get(action.kong_kind, '杠')} {label(tile)}" if action.kong_kind is not GangKind.CONCEALED or player == HUMAN else f"{name}暗杠"
+            hidden = action.kong_kind is GangKind.CONCEALED and player != HUMAN
+            text = f"{name}暗杠" if hidden else name + button_label(action, last_drawn)
         elif kind in (ActionKind.WIN, ActionKind.SELF_WIN, ActionKind.ROB_KONG_WIN):
             record = self.state.win_records[player]
             tile = None if record is None or record.tile is None else tile_to_str(record.tile)
@@ -517,7 +521,7 @@ class GameSession:
                 "phase": state.phase,
                 "discard": sorted({tile_to_str(a.tile) for a in legal if a.kind is ActionKind.DISCARD}),
                 "buttons": [
-                    {"index": i, "label": button_label(a), "kind": a.kind.value}
+                    {"index": i, "label": button_label(a, state.last_drawn[HUMAN]), "kind": a.kind.value}
                     for i, a in enumerate(legal)
                     if a.kind not in (ActionKind.DISCARD, ActionKind.SWAP_THREE, ActionKind.DECLARE_VOID)
                 ],

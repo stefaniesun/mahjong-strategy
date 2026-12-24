@@ -1,0 +1,321 @@
+"use strict";
+
+const $ = id => document.getElementById(id);
+const suits = {W:"万", T:"条", B:"筒"};
+const names = ["我","下家","对家","上家"];
+const kinds = {pong:"碰", kong:"杠", self_win:"自摸", self_draw:"自摸", win:"胡", rob_kong:"抢杠胡", rob_kong_win:"抢杠胡", pass:"过", discard:"打"};
+const routes = {pure_suit_W:"清一色·万",pure_suit_T:"清一色·条",pure_suit_B:"清一色·筒",all_triplets:"碰碰胡",seven_pairs:"七对",ordinary_fast_win:"平胡快攻",defense_fallback:"优先防守"};
+const modes = {attack:"进攻", defense:"防守", balanced:"攻守平衡", pursue_big_hand:"冲大牌", switch_fast_win:"转快胡"};
+const phases = {swap_three:"换三张",declare_void:"定缺",play:"行牌",finished:"本局结算"};
+const paths = {
+  download:"M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
+  help:"M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M9 9a3 3 0 1 1 5 2c-1 1-2 1-2 3m0 3v.05",
+  history:"M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l4 2",
+  prev:"m14 6-6 6 6 6",close:"m6 6 12 12M6 18 18 6",
+  flag:"M5 21V4q3-2 7 0t7 0v10q-3 2-7 0t-7 0",
+  spark:"M10 3q0 9 8 9-8 0-8 9 0-9-8-9 8 0 8-9Zm9-1v6m-3-3h6",
+};
+function icon(key) {
+  return `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[key]}"/></svg>`;
+}
+document.querySelectorAll("[data-icon]").forEach(el=>el.insertAdjacentHTML("afterbegin",icon(el.dataset.icon)));
+const esc = v => String(v??"").replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[c]));
+const tileName = c => c ? c[0]+suits[c[1]] : "";
+const list = codes => codes.map(tileName).join(" ");
+const signed = n => (n>0?"+":"")+n;
+const tile = code => tileHtml(code, "mini");
+const tiles = codes => codes.map(c=>tile(c)).join("");
+function label(a) {
+  if (!a) return "—";
+  if (a.kind==="swap_three") return "换出 "+list(a.tiles);
+  if (a.kind==="declare_void") return "缺"+suits[a.suit];
+  const name = ({added:a.tile===view.drawn?"明杠":"补杠",concealed:"暗杠",exposed:"直明杠"})[a.kong_kind] || kinds[a.kind];
+  return (name||a.kind)+(a.tile?" "+tileName(a.tile):"");
+}
+
+let view, ctx, snapshot, candidates, hand, selected=[], tab="advice", pending=false, replay=false;
+let toastTimer;
+function notify(text) {
+  $("toast").textContent=text; $("toast").hidden=false;
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(()=>$("toast").hidden=true,2700);
+}
+async function request(url, payload) {
+  const res=await fetch(url,{cache:"no-store",signal:AbortSignal.timeout(20000),...(payload===undefined ? {} : {
+    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
+  })});
+  const data=await res.json();
+  if (!res.ok) throw Error(typeof data.detail==="string"?data.detail:"请求未成功，请重新同步");
+  return data;
+}
+const byId = id => candidates.find(c=>c.action_id===id);
+const topPick = () => byId(ctx.recommended_action_ids[0]);
+const sameTiles = (a,b) => [...a].sort().join() === [...b].sort().join();
+function chosenCandidate() {
+  const codes=selected.map(codeAt);
+  return candidates.find(({action:a})=>a.kind==="swap_three" ? sameTiles(a.tiles,codes)
+    : a.kind==="discard" && codes.length===1 && codes[0]===a.tile);
+}
+
+const codeAt = key => key==="drawn"?view.drawn:hand[key];
+let paused=false, fastForward=false, delay=1800, lastDiscardSeat=null, timer, resultTimer;
+try { delay=Number(localStorage.getItem("mj.delay.v3"))||delay; } catch {}
+function decisionForTable() {
+  if (replay || view.finished || view.automatic || !candidates.length) return null;
+  const options=kind=>candidates.filter(c=>c.action.kind===kind);
+  return {
+    swap:options("swap_three").length>0,
+    void:options("declare_void").map(c=>c.action.suit),
+    discard:options("discard").map(c=>c.action.tile),
+    buttons:candidates.filter(c=>!["swap_three","declare_void","discard"].includes(c.action.kind)).map(c=>{
+      const a=c.action;
+      const text=a.kind==="kong"?label(a):kinds[a.kind];
+      return {kind:a.kind,index:c.action_id,label:text};
+    })
+  };
+}
+
+// Only the public snapshot feeds the classic floating panels.
+function tableHints() {
+  if (view.phase!=="play") return null;
+  const rows=ctx.tile_location.map(r=>{
+    const slots=["next","across","previous"];
+    const count=r.unresolved_count;
+    const winner=slots.reduce((s,k,i)=>s+(view.seats[i+1].won?r.probabilities[k]*count:0),0);
+    const wall=r.probabilities.wall*count;
+    return {code:r.tile,tile:tileName(r.tile),rank:Number(r.tile[0]),unseen:count,remaining:count,
+      wall_expected:wall,winner_expected:winner,active_opp_expected:Math.max(0,count-wall-winner)};
+  });
+  const waits=(codes,key)=>codes.map(code=>({...rows.find(r=>r.code===code),fan:view.wait_fans?.[key]?.[code]}));
+  const own=ctx.own_hand_structure;
+  const ordered=[...new Set([...ctx.recommended_action_ids,...candidates.map(c=>c.action_id)])].map(byId);
+  const options=ordered.filter(c=>c.action.kind==="discard"&&c.hand_shape.keeps_ting).map(c=>({
+    tile:tileName(c.action.tile),shanten_after:0,waits:waits(c.extensions.useful_tiles,c.action.tile)
+  }));
+  const pong=ctx.strategy?.tactics.find(t=>t.waits_after?.length);
+  const suit_inference=Object.keys(suits).map(suit=>{
+    const tiles=rows.filter(r=>r.code[1]===suit);
+    const sum=key=>tiles.reduce((s,r)=>s+r[key],0);
+    const void_seats=view.seats.slice(1).filter(s=>s.void===suit&&!s.won).map(s=>s.name);
+    return {suit,label:suits[suit],tiles,is_my_void:view.seats[0].void===suit,void_seats,opp_void_count:void_seats.length,
+      wall_expected:sum("wall_expected"),wall_share:sum("wall_expected")/Math.max(1,view.wall),
+      winner_expected:sum("winner_expected"),active_opp_expected:sum("active_opp_expected")};
+  });
+  const opp_waits=ctx.opponent_wait.map(w=>{
+    const s=view.seats[w.player_id];
+    return {seat:s.seat,name:s.name,hidden:s.hidden,n_melds:s.melds.length,tenpai_prob:w.tenpai_probability,
+      waits:w.tile_probabilities.map((prob,i)=>({tile:rows[i].tile,prob})).filter(x=>x.prob>0)
+        .sort((a,b)=>b.prob-a.prob).slice(0,4)};
+  });
+  return {opp_waits,suit_inference,own_info:{
+    mode:view.decision?.discard.length?"discard":"wait",shanten:own.shanten,
+    waits:waits(own.ting_tiles,"current"),candidates:options
+  },pong};
+}
+
+function renderHistory() {
+  const history=view.history;
+  const index=replay?history.findIndex(x=>x.id===view.position_id):history.length;
+  $("history").innerHTML='<option value="">当前牌局</option>'+[...history].reverse().map(item=>
+    `<option value="${esc(item.id)}" ${item.id===view.position_id?"selected":""}>${item.disagreement?"分歧 · ":""}${item.critical?"★ ":""}第 ${item.step} 步 · ${label(item.action)}</option>`).join("");
+  $("prev").disabled=index<=0;
+  $("prev").onclick=()=>load("/api/state?position_id="+history[index-1].id);
+  $("live").disabled=!replay;
+  $("count").textContent=view.review_count;
+  $("rules").textContent=`对手为 ${view.ai_name}，自摸${view.rules.self_draw_mode==="add_fan"?"加番":"加底"}，${view.rules.max_fan} 番封顶。`;
+  const sw=view.swap_info;
+  const opening=sw?`换给${names[sw.given_to]} ${list(sw.given)}，从${names[sw.received_from]}换入 ${list(sw.received)}`:"";
+  $("events").innerHTML=(opening?`<p>${opening}</p>`:"")+[...snapshot.public.events].reverse().map(e=>{
+    const mode=e.mode==="tsumogiri"?"摸切":e.mode==="tedashi"?"手切":"";
+    const action=e.kong_kind==="added"?"加杠 "+tileName(e.tile):label({kind:e.kind,tile:e.tile,kong_kind:e.kong_kind});
+    return `<p>${e.sequence+1}　${names[e.player_id]} ${action}　${mode}</p>`;
+  }).join("");
+}
+
+function apply(data, animate) {
+  const prev=view;
+  view=data.view; ctx=data.review_context; snapshot=data.decision_snapshot;
+  replay=view.position_id!==view.live_id;
+  candidates=ctx.candidate_table.candidates;
+  hand=view.hand; selected=[];
+  if (!prev || prev.hand_no!==view.hand_no) {
+    fastForward=false; suitHudSelected=null; tab="advice";
+  }
+  if (view.finished) tab="advice";
+  view.seats=view.seats.map((seat,i)=>({
+    ...seat,name:names[i],is_ai:i!==0,total:view.totals[i],
+    hidden:Math.max(0,seat.hidden-(seat.known_tiles?.length||0)-(seat.win?.how==="自摸"&&seat.win.tile?1:0)),
+    melds:seat.melds.map(m=>({...m,tile:m.tiles[0],concealed:!m.exposed}))
+  }));
+  view.seats[0].hand=hand;
+  view.swap_direction??=snapshot.public.swap_direction?.value;
+  view.events??=snapshot.public.events.map(e=>({seat:e.player_id,kind:e.kind,tile:e.tile,
+    text:names[e.player_id]+label({kind:e.kind,tile:e.tile,kong_kind:e.kong_kind})}));
+  const events=animate && prev?view.events.filter(e=>e.n>prev.step):[];
+  const last=[...view.events].reverse().find(e=>["discard","pong","kong"].includes(e.kind));
+  lastDiscardSeat=last?.kind==="discard"?last.seat:null;
+  freshSeats=new Set(events.filter(e=>e.kind==="discard").map(e=>e.seat));
+  view.decision=decisionForTable();
+  view.hints=tableHints();
+  $("layer").replaceChildren();
+  document.querySelectorAll(".burst,.discard-pop,.callout").forEach(el=>el.remove());
+  document.body.classList.toggle("reviewing",replay);
+  renderHistory(); renderTop(); renderTable(); renderAnalysis(); renderPacing();
+  for (const e of events) {
+    if (e.kind==="discard") showDiscardPop(e);
+    if (e.kind==="kong" || e.kind==="pong") showCallout(e);
+    if (e.kind.includes("win") && !fastForward) burst(e);
+  }
+  if (view.finished) resultTimer=setTimeout(showResult,events.some(e=>e.kind.includes("win"))?1600:450);
+  return events;
+}
+
+function renderPacing() {
+  $("pauseBtn").classList.toggle("paused",paused);
+  $("pauseBtn").textContent=paused?"▶ 继续":"⏸ 暂停";
+  $("stepBtn").hidden=!paused;
+  $("stepBtn").disabled=!view?.automatic || replay || pending;
+  $("pauseBtn").disabled=replay || view?.finished;
+}
+
+function schedule(events=[]) {
+  clearTimeout(timer);
+  if (!view?.automatic || replay || paused || pending || document.querySelector("dialog[open]") || !$("error").hidden) return;
+  let ms=delay;
+  if (events.some(e=>e.kind.includes("win"))) ms+=750;
+  else if (events.some(e=>["pong","kong"].includes(e.kind))) ms+=450;
+  else if (view.phase!=="play") ms*=.65;
+  timer=setTimeout(()=>{ if (!document.querySelector("dialog[open]")) advance(); },fastForward?0:ms);
+}
+function advance() {
+  if (view?.automatic && !replay) load("/api/advance",{position_id:view.position_id});
+}
+function toggleFast() {
+  fastForward=!fastForward;
+  if (fastForward) paused=false;
+  renderPacing(); renderTable(); schedule();
+}
+async function load(url="/api/state", payload) {
+  if (pending) return false;
+  clearTimeout(timer); clearTimeout(resultTimer);
+  pending=true; $("error").hidden=true; $("toast").hidden=true;
+  $("felt").inert=true; $("navigation").inert=true;
+  let events=[];
+  try {
+    const data=await request(url,payload);
+    events=apply(data,Boolean(payload));
+    return true;
+  } catch (err) {
+    $("error").querySelector("span").textContent=err.message;
+    $("error").hidden=false;
+    if (view?.finished) closeLayer();
+    return false;
+  } finally {
+    pending=false; $("felt").inert=false; $("navigation").inert=false;
+    renderPacing(); schedule(events);
+  }
+}
+
+function act(id) {
+  if (pending || replay || !view.decision || !byId(id)) return;
+  return load("/api/act",{position_id:view.position_id,action_id:id,paced:true});
+}
+function declareVoid(suit) { act(candidates.find(c=>c.action.suit===suit)?.action_id); }
+function confirmSwap() { if (selected.length===3) act(chosenCandidate()?.action_id); }
+function pressButton(id) { act(id); }
+async function passWinThenAct(passId,kind) {
+  const original=view.pending;
+  if (!await act(passId)) return;
+  // Earlier responders may still be passing. A single paced step stops at
+  // the first visible action, or when our own pending choice becomes legal.
+  if (view.automatic && view.pending?.seat===original.seat) {
+    if (!await load("/api/advance",{position_id:view.position_id})) return;
+  }
+  const follow=candidates.find(c=>c.action.kind===kind&&c.action.tile===original.tile);
+  if (view.pending?.seat===original.seat && follow) act(follow.action_id);
+}
+function nextHand() { if (view.finished&&!replay) load("/api/new_hand",{}); }
+
+function preview(id) {
+  if (pending || replay || !view.decision) return;
+  const a=byId(id)?.action;
+  if (!a) return;
+  document.querySelector(".aside").classList.remove("open");
+  if (a.kind==="declare_void") return declareVoid(a.suit);
+  if (!["swap_three","discard"].includes(a.kind)) return;
+  selected=[];
+  for (const code of a.tiles||[a.tile]) {
+    const idx=hand.findIndex((c,i)=>c===code&&!selected.includes(i));
+    if (idx>=0) selected.push(idx);
+    else if (view.drawn===code) selected.push("drawn");
+  }
+  updateChoice();
+}
+function updateChoice() {
+  // Retain the hand nodes so the second click can land on the raised tile.
+  document.querySelectorAll("#hand [data-i]").forEach(el=>{
+    const on=selected.includes(slot(el));
+    el.classList.toggle("sel",on); el.setAttribute("aria-pressed",String(on));
+  });
+  const swap=$("felt").querySelector(".prompt .btn-act");
+  if (swap) {swap.disabled=!chosenCandidate();swap.textContent=`换出 (${selected.length}/3)`;}
+  updateTenpaiPreview(null);
+  if (view.hints) renderSuitHudDock();
+  if ($("comparison")) $("comparison").innerHTML=compareSelection();
+  document.querySelectorAll("[data-preview]").forEach(el=>{
+    el.classList.toggle("focus",Number(el.dataset.preview)===chosenCandidate()?.action_id);
+  });
+  if ($("choiceDetail")) $("choiceDetail").innerHTML=choiceDetail();
+}
+const slot = el => el.dataset.i==="drawn"?"drawn":Number(el.dataset.i);
+function onTileClick(key,code) {
+  const d=view.decision;
+  if (pending||replay||!d) return;
+  if (d.swap) {
+    if (selected.includes(key)) selected=selected.filter(i=>i!==key);
+    else {
+      selected=selected.filter(i=>codeAt(i)[1]===code[1]);
+      if (selected.length<3) selected.push(key);
+    }
+  } else if (d.discard.includes(code)) {
+    if (selected[0]===key) return act(chosenCandidate()?.action_id);
+    selected=[key];
+  } else return;
+  updateChoice();
+}
+function bindHand() {
+  document.querySelectorAll("#hand .tile.can").forEach(el=>{
+    const code=el.dataset.c;
+    el.setAttribute("role","button"); el.tabIndex=0;
+    el.insertAdjacentHTML("beforeend",'<span class="hit-area" aria-hidden="true"></span>');
+    el.setAttribute("aria-label",tileName(code));
+    el.onclick=()=>onTileClick(slot(el),code);
+    el.onkeydown=e=>{
+      if (!e.repeat && ["Enter"," "].includes(e.key)) {e.preventDefault();el.click();}
+    };
+    const hover=on=>{
+      document.querySelectorAll("#analysis [data-preview]").forEach(btn=>{
+        btn.closest("tr")?.classList.toggle("hl",on && byId(+btn.dataset.preview)?.action.tile===code);
+      });
+      document.querySelector(`#analysis [data-remaining="${code}"]`)?.classList.toggle("hl",on);
+      updateTenpaiPreview(on?code:null);
+    };
+    el.onmouseenter=()=>hover(true);
+    el.onmouseleave=()=>hover(false);
+  });
+}
+
+$("pauseBtn").onclick=()=>{paused=!paused;renderPacing();schedule();};
+$("stepBtn").onclick=advance;
+$("speedRange").oninput=e=>{setDelay(e.target.value);schedule();};
+document.querySelectorAll("#speed button").forEach(btn=>btn.onclick=()=>{setDelay(btn.dataset.v);schedule();});
+setDelay(delay);
+$("history").onchange=e=>load("/api/state?position_id="+encodeURIComponent(e.target.value));
+$("live").onclick=$("retry").onclick=()=>load();
+$("guideBtn").onclick=()=>$("guide").showModal();
+$("logBtn").onclick=()=>$("logDialog").showModal();
+$("panelBtn").onclick=()=>document.querySelector(".aside").classList.toggle("open");
+$("panelClose").onclick=()=>document.querySelector(".aside").classList.remove("open");
+document.querySelectorAll("[data-close]").forEach(el=>el.onclick=()=>el.closest("dialog").close());
+document.querySelectorAll("dialog").forEach(el=>el.onclose=()=>schedule());
+window.addEventListener("DOMContentLoaded",()=>load());

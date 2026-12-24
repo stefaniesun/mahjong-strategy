@@ -189,6 +189,8 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
             base_score=cfg.base_score,
             max_fan=cfg.max_fan,
             self_draw_mode=cfg.self_draw_mode,
+            ming_gang_each=cfg.ming_gang_each,
+            buji_gang_each=cfg.buji_gang_each,
         )
         rs_game.reset_from_wall(raw_wall_indices, dealer, dice)
 

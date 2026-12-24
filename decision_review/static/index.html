@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>川麻研习室 · 决策复核</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/table.css">
+  <script defer src="/static/classic.js"></script>
+  <script defer src="/static/table.js"></script>
+  <script defer src="/static/strategy.js"></script>
+  <script defer src="/static/analysis.js"></script>
+</head>
+<body>
+  <div class="orientation-hint">请将手机横向旋转<br><small>横屏后即可开始四川麻将对局</small></div>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">四川麻将<small>血战到底</small></div>
+      <div class="topinfo" id="topinfo"></div>
+      <div class="spacer"></div>
+      <div class="scoreboard" id="scoreboard"></div>
+      <button class="pause-btn" id="pauseBtn" title="暂停/继续 AI 自动出牌">⏸ 暂停</button>
+      <button class="pause-btn" id="stepBtn" title="暂停状态下点一下推进 1 步 AI 动作" hidden>⏭ 下一步</button>
+      <div class="speed" style="gap:6px">节奏
+        <input id="speedRange" type="range" min="500" max="4000" step="100" value="1800"
+          style="width:92px;accent-color:#e8c46a;cursor:pointer" title="拖动自由调节每步间隔(0.5秒 ~ 4.0秒)" />
+        <span id="speedVal" style="min-width:34px;font-weight:700;color:#ffd36a;font-size:12px">1.8s</span>
+        <div class="seg" id="speed"><button data-v="2600">2.6s</button><button data-v="1800">1.8s</button><button
+            data-v="1000">1.0s</button></div>
+      </div>
+    <button id="panelBtn" class="pause-btn">辅助</button></header>
+    <div class="main">
+      <section class="stage">
+        <div class="frame">
+          <div class="felt" id="felt"></div>
+        </div>
+      </section>
+      <aside class="panel aside">
+        <div class="bar aside-head">
+          <h2>打牌辅助</h2><span id="source"></span>
+          <button id="mark" class="mark-btn" data-icon="flag">实时反馈</button>
+          <button id="panelClose" class="light" data-icon="close" aria-label="关闭辅助"></button>
+        </div>
+      <nav id="tabs" aria-label="查看分析">
+        <button data-tab="advice" class="active">当前建议</button>
+        <button data-tab="opponents">对手读牌</button>
+        <button data-tab="wall">余牌分布</button>
+        <button data-tab="trace">推断依据</button>
+      </nav>
+      <section id="analysis" tabindex="0"></section>
+      <footer>
+        <div id="navigation" class="nav">
+          <button id="prev" class="light" data-icon="prev" title="上一步" aria-label="上一步"></button>
+          <select id="history" aria-label="回看本局决策"></select>
+          <button id="live" class="light">回到当前</button>
+          <button id="logBtn" class="light" data-icon="history">牌局记录</button>
+        </div>
+        <div class="line"><span id="step"></span>
+          <button id="guideBtn" class="light" data-icon="help" aria-label="使用说明"></button>
+          <a href="/api/review/export" class="btn" download data-icon="download">导出标记 <span id="count">0</span></a>
+        </div>
+      </footer>
+    </aside>
+    </div>
+  </div>
+  <div id="owDock" class="owdock" hidden></div>
+  <div id="suitHudDock" class="dockwrap" hidden></div>
+  <div id="layer"></div>
+  <dialog id="logDialog">
+    <div class="bar"><h2>牌局记录</h2><button class="light" data-close data-icon="close" aria-label="关闭"></button></div>
+    <div id="events"></div>
+  </dialog>
+  <dialog id="feedback">
+    <form id="noteForm">
+      <div class="bar"><h2 data-icon="flag">标记决策</h2><button type="button" class="light" data-close aria-label="关闭" data-icon="close"></button></div>
+      <div id="target" class="hint"></div>
+      <fieldset><legend>这一步的判断</legend>
+        <label><input type="radio" name="status" value="correct">合理</label>
+        <label><input type="radio" name="status" value="wrong">有问题</label>
+        <label><input type="radio" name="status" value="uncertain" checked>待确认</label>
+      </fieldset>
+      <fieldset id="tags"><legend>核对重点 · 可多选</legend></fieldset>
+      <label>我会怎么打<input type="text" name="expected_action" maxlength="200" placeholder="例如，打 4 万换听 2、5 万"></label>
+      <label>牌理或遗漏的信息<textarea name="note" rows="4" maxlength="4000" placeholder="例如，下家一直没打条子，清一色的风险是不是估低了？"></textarea></label>
+      <div class="bar"><small id="feedbackHint">绑定当前牌面、建议和实际选择</small><button class="primary" type="submit">保存标记</button></div>
+    </form>
+  </dialog>
+  <dialog id="guide">
+    <div class="bar"><h2>如何边打边核对</h2><button class="light" data-close data-icon="close" aria-label="关闭"></button></div>
+    <p><b>选择手牌</b>　换三张选同一花色，点换出。出牌时单击选中，再点同一张或双击打出。右侧建议和弃牌候选可预选。定缺、碰、杠、胡、过直接点击执行。</p>
+    <p><b>对局节奏</b>　顶部可调速、暂停和单步推进。胡牌后可快进到结算。悬停手牌可预览听口，浮窗可拖动。</p>
+    <p><b>核对分析</b>　暗杠宣告后牌面公开，四张都计入已见。进张数包括其他人手里的未见牌。路线可以重叠，概率与风险尚未用实战频率校准。</p>
+    <p><b>尾局枚举</b>　牌墙剩 12 张以内时，假设其余在场对手已听牌。完整算出且不超过 5 万种时，可在「当前建议」展开查看三家手牌数与听口。未得出总数时可查看「推断依据」。</p>
+    <p><b>同局对照</b>　新策略和旧版规则使用同一份可见信息。简化版只比较换牌、定缺和弃牌。记录中的「分歧」表示新策略更改了旧版首选，点开即可回看依据。</p>
+    <p><b>回看与标记</b>　辅助栏下方可回看本局每次选择前的牌面。进入下一局后，本局回看结束。保存的标记会保留，可以导出当前服务目录下的公开记录。后台另存牌局回放与真值。</p>
+    <p id="rules"></p>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+  <div id="error" role="alert" hidden><span></span> <button class="btn" id="retry">重新同步</button></div>
+</body>
+</html>

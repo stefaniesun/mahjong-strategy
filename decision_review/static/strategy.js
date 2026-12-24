@@ -1,0 +1,111 @@
+"use strict";
+
+const strategyNames = {
+  swap_v2:"换三张 v2", void_v3:"定缺 v3", discard_v2:"弃牌 v2", kong:"杠牌判断",
+  pong:"碰牌判断", pass:"过牌判断", win_or_pass:"胡过判断", forced:"唯一选择", none:"结算"
+};
+const scoreOf = id => ctx.strategy?.discards.find(r=>r.action_id===id);
+const openingOf = id => ctx.strategy?.opening_scores.find(r=>r.action_id===id);
+
+function modelPanel() {
+  const s=ctx.strategy;
+  if (!s) return "";
+  const current=topPick(), reference=byId(s.legacy_action_id), simple=byId(s.simple_action_id);
+  const simplified=simple ? label(simple.action) : "未排序";
+  const different=s.disagreement || (simple && simple!==current);
+  const cell=(name,text,marked)=>`<div class="${marked?"changed":""}">${name}<strong>${text}</strong></div>`;
+  const compare=title("同局对照",s.disagreement?"新旧首选不同":different?"简化版选择不同":"新旧首选一致")+
+    `<div class="metrics models">${cell("新策略",label(current.action))}${cell("旧版规则",label(reference.action),s.disagreement)}${cell("简化版",simplified,simple&&simple!==current)}</div>`;
+  if (s.disagreement && s.arbitration?.reason==="core_dominance") {
+    const delta=(a,b)=>pct(a,2)+" → "+pct(b,2);
+    return compare+`<div class="reason">旧版前两名评分相差 ${fixed(s.arbitration.gap,4)}，向听相同。新底座估计摸进率 ${delta(reference.future.wall_draw_probability,current.future.wall_draw_probability)}，点炮风险 ${delta(reference.defense.multi_ron_probability,current.defense.multi_ron_probability)}。</div>`;
+  }
+  if (s.tactics.length && !s.discards.length)
+    return compare+hint(simple?"简化版只给出放弃特殊操作后的弃牌参考。":"简化版未对本次响应做选择。");
+  return compare;
+}
+
+function tacticPanel() {
+  const s=ctx.strategy;
+  if (!s?.tactics.length) return "";
+  const rows=s.tactics.map(row=>{
+    let info="";
+    if (row.best_discard) {
+      info=grid(["方案","牌型","有效张","评分"],[
+        ["过",shanten(row.sh_no),row.live_no,fixed(row.pass_ev,3)],
+        ["碰后打 "+esc(row.best_discard),shanten(row.sh_yes),row.live_yes,fixed(row.pong_ev,3)]
+      ])+hint("碰后弃牌风险 "+pct(row.discard_risk)+"。综合判断另计碰牌后的出牌次序和手牌灵活性。");
+    } else if (row.kind) {
+      info=hint(`不杠 ${shanten(row.before)}，杠后补摸前 ${shanten(row.after)}。`);
+    } else if (row.ev) {
+      info=hint(`直接胡 ${fixed(row.ev.ev_win)} 分，过牌估计 ${fixed(row.ev.ev_pass)} 分。`);
+    }
+    const reasons=row.reasons?.length?`<details><summary>判断细节</summary>${row.reasons.map(r=>hint(esc(r))).join("")}</details>`:"";
+    return `<div class="evidence"><b>${label(byId(row.action_id).action)} · ${esc(row.verdict)}</b>　${esc(row.summary)}</div>${info}${reasons}`;
+  });
+  return title("操作依据","按胡、杠、碰的顺序判断")+rows.join("");
+}
+
+function strategyReason(c) {
+  const s=ctx.strategy, o=openingOf(c.action_id);
+  if (o && c.action.kind==="swap_three") {
+    return `模拟换入后平均 ${fixed(o.exp_shanten)} 向听，预计需清缺 ${fixed(o.exp_void_cnt)} 张。送牌代价 ${fixed(o.gift_cost,3)}，已计入换牌方向和接收方庄闲。`;
+  }
+  if (o) return `需清缺 ${o.void_cnt} 张，保留牌型 ${shanten(o.shanten)}，有效进张 ${o.live} 张。${esc(o.ctx_note)}`;
+  const score=scoreOf(c.action_id);
+  if (score) {
+    const h=ctx.own_hand_structure;
+    const why=s.arbitration.reason==="clear_void"
+      ? `优先清缺。手里还有 ${h.void_tile_count} 张${suits[h.void_suit]}，${h.void_tile_count===1?"打出即可清完":"清完才能胡牌"}。`
+      : score.ev_push ? "保留清一色机会。" : s.disagreement ? "两张牌评分接近，新底座调整了首选。" : "";
+    return why+`打出后 ${shanten(c.hand_shape.post_shanten)}，未见进张 ${c.hand_shape.useful_live_count} 张，估计摸进率 ${pct(c.future.wall_draw_probability,2)}，点炮风险 ${pct(c.defense.multi_ron_probability,2)}。`;
+  }
+  const chosen=s.tactics.find(row=>row.action_id===c.action_id) || s.tactics.at(-1);
+  if (!chosen) return "当前只有一个合法动作。";
+  return esc(chosen.summary||chosen.verdict)+(chosen.best_discard&&c.action.kind==="pong"?`　碰后建议打 ${esc(chosen.best_discard)}。`:"");
+}
+
+function openingTable() {
+  const swap=view.phase==="swap_three", scores=ctx.strategy.opening_scores;
+  const head=swap?["换出","预计向听","送牌代价","总代价"]:["定缺","缺门张数","向听","有效张","总代价"];
+  const rows=scores.map(r=>[actionPreview(byId(r.action_id)),...(swap
+    ?[fixed(r.exp_shanten),fixed(r.gift_cost,3)]
+    :[r.void_cnt,shanten(r.shanten),r.live]),fixed(r.total_cost,3)]);
+  return title("开局对比","总代价越低越好")+grid(head,rows.slice(0,4),"scores")+
+    (rows.length>4?`<details><summary>其余 ${rows.length-4} 种选择</summary>${grid(head,rows.slice(4),"scores")}</details>`:"");
+}
+
+function scoreDetail(candidate) {
+  const r=scoreOf(candidate.action_id);
+  if (!r) return "";
+  const clear=ctx.strategy.arbitration?.reason==="clear_void";
+  const note=clear?(candidate.action.tile.endsWith(ctx.own_hand_structure.void_suit)
+    ?"清缺顺序考虑生熟张、中张、缺门对子与点炮风险。":"未清缺，旧版会对打出其他花色施加排序惩罚。")
+    :esc(r.ev_push_note||r.ev_reason).replaceAll("100%安全","旧版判为安全");
+  return `<div class="evidence"><b>旧版评分 ${fixed(r.ev_score,4)}</b>　攻 ${fixed(r.ev_offense,3)}　番 ${fixed(r.ev_fan,3)}　防 ${fixed(r.ev_defense,3)}<br>${note}</div>`+
+    hint(`旧版估计摸进率 ${pct(r.p_next,2)}，点炮风险 ${pct(r.dealin_prob,2)}。评分用于排序，不能直接换算为结算分。`);
+}
+
+function strategyTrace() {
+  const s=ctx.strategy, a=s.arbitration;
+  const why={
+    clear_void:"手里还有缺门牌，沿用旧版清缺顺序。",
+    protected:"只有一个候选，或涉及冲大牌的判断，保留原顺序。",
+    ev_gap:"前两名评分差距超过比较范围。",
+    shape_or_fan:"两种选择的向听、进张或番型条件不满足调整要求。",
+    unknown:"摸进率或点炮风险信息不足。",
+    no_dominance:"次选未能在当前攻守方向上改善，同时保持另一项不变差。",
+    core_dominance:"次选在当前攻守方向上有优势，且另一项没有变差。"
+  };
+  const rules={
+    swap_v2:"按换入牌组合估算向听、有效张、清缺负担及清一色潜力，再计入送牌代价。",
+    void_v3:"比较清缺负担、保留牌型和进张。接近时再看换入、换出和换牌方向。",
+    win_or_pass:"自摸和抢杠胡直接胡。点炮胡仅在零番、可过、余牌至少 24 张且仍有至少两家对手时，评估过胡搏大。",
+    discard_v2:"旧版综合进张、牌型、听口质量、大番潜力和点炮损失，保留清缺顺序及清一色专项判断。"
+  };
+  return hint(`${esc(s.version)} · ${strategyNames[s.source]}。旧版规则用同一份可见信息重算。简化版单独列出供对照。v7 PPO 没有参与建议排序。`)+
+    hint(rules[s.source]||"先评估杠牌，再考虑碰牌后的弃牌、进张与风险。未通过判断时过牌或出牌。")+
+    (a?hint(`旧版前两名评分差不超过 ${fixed(a.max_gap)} 时才进一步比较。向听相同、未见进张和番型指标不降，才考虑摸进率更高或点炮风险更低的选择。${why[a.reason]}`):"")+
+    hint("路线表与攻守判断来自新底座。旧版另算进张和风险，两个估计可能不同。公开过牌只作参考，不使用对手是否能胡的内部数据。")+
+    `<details><summary>查看本步策略与分项</summary><pre>${esc(JSON.stringify(s,null,2))}</pre></details>`;
+}

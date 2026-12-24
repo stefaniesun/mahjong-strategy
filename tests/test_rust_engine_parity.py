@@ -21,7 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from engine.actions import Action, ActionKind
-from engine.config import active_rule_config
+from engine.config import RuleConfig, active_rule_config
+from engine.gang import GangKind
 from engine.game import Game
 from engine.settlement import assert_zero_sum
 from engine.tiles import SUITS, full_wall, tile_to_str
@@ -54,7 +55,7 @@ def _py_legal_map(py_game: Game, actor: int) -> dict[int, Action]:
     return mapping
 
 
-def _verify_one_game(mahjong_rust, seed: int, dealer: int, cfg) -> int:
+def _verify_one_game(mahjong_rust, seed: int, dealer: int, cfg, *, expected_added_rate=None) -> int:
     # Prepare exact Python wall and dice via the same RNG sequence as Game.reset()
     py_game = Game(seed=seed, dealer=dealer, config=cfg)
     py_rng_clone = random.Random(seed)
@@ -70,11 +71,14 @@ def _verify_one_game(mahjong_rust, seed: int, dealer: int, cfg) -> int:
         base_score=cfg.base_score,
         max_fan=cfg.max_fan,
         self_draw_mode=cfg.self_draw_mode,
+        ming_gang_each=cfg.ming_gang_each,
+        buji_gang_each=cfg.buji_gang_each,
     )
     rs_game.reset_from_wall(raw_wall_indices, dealer, dice)
 
     act_rng = random.Random(seed * 9973 + 17)
     steps = 0
+    checked_added = False
     while True:
         assert rs_game.phase == py_state.phase, f"seed={seed} step={steps} phase: rs={rs_game.phase} py={py_state.phase}"
         assert rs_game.finished == py_state.finished, f"seed={seed} step={steps} finished mismatch"
@@ -113,8 +117,17 @@ def _verify_one_game(mahjong_rust, seed: int, dealer: int, cfg) -> int:
         chosen_idx = act_rng.choice(py_legal_indices)
         py_game.step(py_actor, py_legal_map[chosen_idx])
         rs_game.step_index(rs_actor, chosen_idx)
+        if expected_added_rate is not None and py_legal_map[chosen_idx].kong_kind is GangKind.ADDED:
+            record = py_state.gang_records[-1]
+            assert record.gang_type is GangKind.ADDED
+            assert record.payments == tuple(
+                (p, cfg.base_score * expected_added_rate)
+                for p in range(4) if p != py_actor and not py_state.won[p]
+            )
+            checked_added = True
         steps += 1
 
+    assert expected_added_rate is None or checked_added, f"seed={seed} did not exercise added kong"
     return steps
 
 
@@ -156,6 +169,12 @@ def main() -> None:
 
     assert mahjong_rust.action_space_size() == action_space_size(), "action_space_size mismatch!"
 
+    # These fixed walls exercise delayed and immediate upgrades with different nonzero rates.
+    custom = RuleConfig(base_score=2, max_fan=3, ming_gang_each=3, buji_gang_each=1)
+    for seed, rate in ((10002, 1), (10006, 3)):
+        _verify_one_game(mahjong_rust, seed, seed % 4, custom, expected_added_rate=rate)
+    print("[PASS] Delayed and immediate added-kong payments")
+
     cfg = active_rule_config()
     print(f"Rules: base_score={cfg.base_score}, max_fan={cfg.max_fan}, self_draw_mode={cfg.self_draw_mode}")
     print(f"Running {args.games} differential parity games (Python engine vs mahjong_rust)...")
@@ -176,6 +195,8 @@ def main() -> None:
         cfg.base_score,
         cfg.max_fan,
         cfg.self_draw_mode,
+        cfg.ming_gang_each,
+        cfg.buji_gang_each,
     )
     speedup = rs_gps / max(py_gps, 1e-9)
     print(f"Python engine : {args.py_bench:5d} games | {py_steps:7d} steps | {py_sec:.3f}s | {py_gps:8.1f} games/s")

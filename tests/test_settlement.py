@@ -48,7 +48,7 @@ def test_exposed_and_concealed_kong_payments():
     assert_zero_sum(scores)
 
 
-def test_added_kong_has_no_payment():
+def test_delayed_added_kong_has_no_payment():
     scores = [0, 0, 0, 0]
 
     apply_kong_payment(scores, kong_player=1, kind="added")
@@ -71,7 +71,7 @@ def test_record_kong_payment_returns_auditable_record():
     assert_zero_sum(scores)
 
 
-def test_added_kong_record_has_no_payments():
+def test_delayed_added_kong_record_has_no_payments():
     scores = [0, 0, 0, 0]
 
     record = record_kong_payment(scores, gang_id=8, kong_player=1, kind=GangKind.ADDED)
@@ -80,6 +80,21 @@ def test_added_kong_record_has_no_payments():
     assert record.total_amount == 0
     assert scores == [0, 0, 0, 0]
     assert_zero_sum(scores)
+
+
+def test_added_kong_custom_rates_transfer_and_refund():
+    from engine.config import RuleConfig
+
+    config = RuleConfig(base_score=2, ming_gang_each=3, buji_gang_each=1)
+    scores = [0] * 4
+    record = record_kong_payment(scores, 1, 0, GangKind.ADDED, config=config, immediate=True)
+    assert record.payments == ((1, 6), (2, 6), (3, 6))
+    record = apply_kong_transfer(scores, record, 1)
+    assert scores == [0, 12, -6, -6]
+    hands = [hand("1B 2B 3B 4W 5W 6W 7W 8W 9W 2T 3T 4T 5T") for _ in range(4)]
+    refunded = settle_drawn_game(scores, hands, [False] * 4, [Suit.WAN] * 4, [record], config)
+    assert refunded[0].refunded and scores == [0] * 4
+    assert apply_kong_payment(scores, 0, "added", config=config, immediate=False) == 6
 
 
 def test_kong_transfer_moves_full_amount_to_winner():

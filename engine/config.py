@@ -22,6 +22,12 @@ class RuleConfig:
     enable_heavenly_hand: bool = False
     enable_earthly_hand: bool = False
     enable_eighteen_arhats: bool = False
+    ming_gang_each: int = 1
+    buji_gang_each: int = 0
+
+    def added_kong_payment(self, immediate: bool) -> int:
+        """Payment per active opponent for upgrading a pong."""
+        return self.base_score * (self.ming_gang_each if immediate else self.buji_gang_each)
 
     @classmethod
     def from_mapping(cls, data: dict[str, Any]) -> "RuleConfig":
@@ -30,6 +36,10 @@ class RuleConfig:
         return config
 
     def validate(self) -> None:
+        for name in ("ming_gang_each", "buji_gang_each"):
+            rate = getattr(self, name)
+            if type(rate) is not int or rate < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
         if not isinstance(self.base_score, int) or self.base_score <= 0:
             raise ValueError("base_score must be a positive integer")
         if not isinstance(self.max_fan, int) or self.max_fan < 0:

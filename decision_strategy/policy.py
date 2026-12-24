@@ -1,0 +1,101 @@
+"""Compose phase evaluators. No game, opponent policy, recorder or truth access."""
+
+from __future__ import annotations
+
+from decision_core.contract import decision_contract_v1
+from decision_core.opening_assist import compare_openings
+from decision_core.types import DecisionSnapshot
+from decision_strategy.discard import MAX_GAP, discard_rows, select_discard
+from decision_strategy.opening import opening_scores
+from decision_strategy.projection import assistant_view
+from decision_strategy.tactics import PlayAnalysis, win_choice
+
+
+def recommend(snapshot: DecisionSnapshot, *, openings: list[dict] | None = None) -> dict:
+    """Return versioned decisions and evidence keyed by legal action ID.
+
+    The optional precomputed opening comparison only supplies the simple
+    reference. Neither it nor the simple discard ranking selects the action.
+    """
+    decision_contract_v1().assert_compatible_with(snapshot.contract)
+    legal = {c.action_id: c for c in snapshot.candidates["table"].candidates if c.legal}
+    candidates = list(legal.values())
+    result = {
+        "version": "strategy.v1", "source": "none", "recommended_action_ids": [],
+        "legacy_action_id": None, "simple_action_id": None, "disagreement": False,
+        "opening_scores": [], "discards": [], "tactics": [], "arbitration": None,
+    }
+    if not legal:
+        return result
+    state = assistant_view(snapshot.public)
+    assist = snapshot.derived["big_hand_assist"]
+    opening = state.phase in {"swap_three", "declare_void"}
+    if opening:
+        simple = compare_openings(snapshot) if openings is None else openings
+        simple_ids = [r["action_id"] for r in simple]
+    else:
+        simple_ids = assist.recommended_action_ids
+    result["simple_action_id"] = next((i for i in simple_ids if i in legal), None)
+
+    def finish(source, legacy, ids=None):
+        picks = [legacy] if ids is None else ids
+        if legacy not in legal or not picks or any(i not in legal for i in picks):
+            raise ValueError("strategy returned an illegal action")
+        result.update(source=source, legacy_action_id=legacy, recommended_action_ids=picks,
+                      disagreement=picks[0] != legacy)
+        return result
+
+    if opening:
+        scores = opening_scores(state, candidates)
+        result["opening_scores"] = scores
+        source = "swap_v2" if state.phase == "swap_three" else "void_v3"
+        return finish(source, scores[0]["action_id"], [r["action_id"] for r in scores[:3]])
+
+    by_kind = {c.kind: c for c in candidates}
+    skip = by_kind.get("pass")
+    for kind in ("rob_kong_win", "self_win", "win"):
+        if kind in by_kind:
+            pick, detail = win_choice(state, by_kind[kind], skip)
+            result["tactics"].append(detail)
+            return finish("win_or_pass", pick)
+    if len(candidates) == 1 and skip:
+        return finish("forced", skip.action_id)
+
+    analysis = PlayAnalysis(state)
+    # Preserve the engine's legal order for multiple kongs. The table itself
+    # is sorted by action ID and may have reordered them.
+    if "kong" in by_kind:
+        kong_by_tile = {c.action["tile"]: c for c in candidates if c.kind == "kong"}
+        for action in snapshot.public.legal_actions.value:
+            if action["kind"] != "kong" or action["tile"] not in kong_by_tile:
+                continue
+            kong = kong_by_tile[action["tile"]]
+            detail = analysis.kong(kong)
+            result["tactics"].append(detail)
+            if detail["verdict"] in {"建议明杠", "建议补杠", "建议暗杠"}:
+                return finish("kong", kong.action_id)
+    if "pong" in by_kind:
+        pong = by_kind["pong"]
+        detail = analysis.pong(pong)
+        result["tactics"].append(detail)
+        if detail["verdict"] in {"强烈建议碰", "建议碰", "可碰"}:
+            return finish("pong", pong.action_id)
+    if skip:
+        return finish("pass", skip.action_id)
+
+    rows = discard_rows(analysis.discards(), candidates)
+    result["discards"] = rows
+    legacy = rows[0]["action_id"]
+    own = snapshot.derived["own_hand_structure"]
+    eligible = rows
+    if own.void_suit and own.void_tile_count:
+        eligible = [r for r in rows if legal[r["action_id"]].action["tile"].endswith(own.void_suit)] or rows
+        pick, reason = eligible[0]["action_id"], "clear_void"
+    else:
+        pick, reason = select_discard(rows, candidates, mode=assist.recommended_mode)
+    result["arbitration"] = {
+        "reason": reason, "mode": assist.recommended_mode, "max_gap": MAX_GAP,
+        "gap": round(rows[0]["ev_score"] - rows[1]["ev_score"], 4) if len(rows) > 1 else None,
+    }
+    ids = [pick] + [r["action_id"] for r in eligible if r["action_id"] != pick]
+    return finish("discard_v2", legacy, ids[:3])

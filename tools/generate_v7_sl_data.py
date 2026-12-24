@@ -134,6 +134,8 @@ def _generate_shard(args: tuple) -> dict:
         base_score=cfg.base_score,
         max_fan=cfg.max_fan,
         self_draw_mode=cfg.self_draw_mode,
+        ming_gang_each=cfg.ming_gang_each,
+        buji_gang_each=cfg.buji_gang_each,
     )
 
     total_steps = 0

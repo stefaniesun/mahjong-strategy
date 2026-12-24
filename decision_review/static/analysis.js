@@ -1,0 +1,360 @@
+"use strict";
+
+const pct = (n,d=1) => n==null?"—":(n*100).toFixed(d)+"%";
+const fixed = (n,d=2) => n==null?"—":n.toFixed(d);
+const shanten = n => n==null?"—":n<0?"已成胡":n===0?"听牌":n+" 向听";
+const title = (name,hint="") => `<h3>${name}<small>${hint}</small></h3>`;
+const hint = text => `<p class="hint">${text}</p>`;
+function grid(head, rows,cls="") {
+  const tr=(row,tag)=>`<tr>${row.map(x=>`<${tag}>${x}</${tag}>`).join("")}</tr>`;
+  return `<table class="${cls}"><thead>${tr(head,"th")}</thead><tbody>${rows.map(r=>tr(r,"td")).join("")}</tbody></table>`;
+}
+const metrics = rows=>`<div class="metrics">${rows.map(([k,v])=>`<div>${k}<strong>${v}</strong></div>`).join("")}</div>`;
+function renderAnalysis() {
+  const t=ctx.inference_trace;
+  const source=view.automatic?"行牌中":ctx.strategy?strategyNames[ctx.strategy.source]:"简化版";
+  $("source").textContent=`${source} · ${({fast:"快速", standard:"标准",deep:"深入"})[t.budget]}推断 ${t.depth} 层`;
+  $("step").innerHTML=replay?`回看 · 实选 ${label(view.actual_action)}`:
+    `第 ${view.hand_no} 局 · 第 ${view.step} 步 ${ctx.decision_importance.critical?'<b>关键决策</b>':""}`;
+  document.querySelectorAll("[data-tab]").forEach(b=>{
+    b.classList.toggle("active",b.dataset.tab===tab);
+    b.setAttribute("aria-pressed",b.dataset.tab===tab);
+  });
+  const content=({advice:advicePanel, opponents:opponentsPanel, wall:wallPanel, trace:tracePanel})[tab]();
+  $("analysis").innerHTML=content;
+  updateChoice();
+  $("analysis").scrollTop=0;
+}
+function choiceDetail() {
+  const c=chosenCandidate()||topPick();
+  if (!c || c.action.kind!=="discard") return "";
+  const useful=c.extensions.useful_tiles;
+  const risks=ctx.opponent_wait.map((w,i)=>names[w.player_id]+" "+pct(c.defense.opponent_probabilities[i])).join("　");
+  return `<div class="detail"><b>${label(c.action)} 后</b>　${shanten(c.hand_shape.post_shanten)} · 进张 ${c.hand_shape.useful_live_count} 张
+    <p>${useful?.length?list(useful):"暂无有效进张"}</p><small>点炮估计　${risks||"—"}</small>${scoreDetail(c)}</div>`;
+}
+function compareSelection() {
+  const alt=chosenCandidate() || byId(view.actual_action?.action_id);
+  const best=topPick();
+  if (!best || !alt || alt===best) return "";
+  const name=label(alt.action);
+  if (best.action.kind!==alt.action.kind || !["discard","swap_three","declare_void"].includes(best.action.kind))
+    return `<div class="compare">${replay?"实选":"已选"} ${name}，建议 ${label(best.action)}。</div>`;
+  let difference;
+  if (ctx.strategy && ctx.opening.length) {
+    const a=openingOf(alt.action_id), b=openingOf(best.action_id);
+    difference=`开局总代价 ${signed(+(a.total_cost-b.total_cost).toFixed(4))}`;
+  } else if (ctx.opening.length) {
+    const a=ctx.opening.find(x=>x.action_id===alt.action_id),b=ctx.opening[0];
+    difference=`保留牌型向听 ${signed(a.retained_shanten-b.retained_shanten)}，进张种类 ${signed(a.useful_kinds-b.useful_kinds)}`;
+  } else {
+    const delta=(alt.defense.multi_ron_probability-best.defense.multi_ron_probability)*100;
+    difference=`向听 ${signed(alt.hand_shape.post_shanten-best.hand_shape.post_shanten)}，进张 ${signed(alt.hand_shape.useful_live_count-best.hand_shape.useful_live_count)} 张，点炮 ${signed(+delta.toFixed(2))} 个百分点`;
+    if (scoreOf(alt.action_id)) difference+=`，旧版评分 ${signed(+(scoreOf(alt.action_id).ev_score-scoreOf(best.action_id).ev_score).toFixed(4))}`;
+  }
+  return `<div class="compare"><b>${replay?"实选":"已选"} ${name}</b><br>与建议相比，${difference}。</div>`;
+}
+
+// Surface limitations next to the relevant decision. No scores are changed here.
+function reviewChecks() {
+  const issues=[];
+  const c=topPick(),h=ctx.own_hand_structure;
+  if (view.finished) return issues;
+  if (c?.action.kind==="discard" && c.hand_shape.useful_live_count===0)
+    issues.push(["wait","建议打出后没有未见进张，请核对是否已绝张。"]);
+  if (c?.action.kind==="discard" && h.void_tile_count && !c.action.tile.endsWith(h.void_suit))
+    issues.push(["bad_action",`建议打出后还剩 ${h.void_tile_count} 张定缺牌，需要清缺后才能胡。`]);
+  if (ctx.strategy?.disagreement)
+    issues.push(["bad_action",`旧版规则建议${label(byId(ctx.strategy.legacy_action_id).action)}，新策略改为${label(c.action)}，请核对取舍。`]);
+  if (!ctx.strategy && candidates.some(x=>["win","self_win","rob_kong_win","pong","kong"].includes(x.action.kind)))
+    issues.push(["missing_feature","碰、杠、胡与其他选择还未统一比较收益。"]);
+  if (view.swap_info)
+    issues.push(["missing_feature",`换给${names[view.swap_info.given_to]}的 ${list(view.swap_info.given)} 已记录，新底座余牌分布尚未用它约束持牌概率。`]);
+  if (view.seats.slice(1).some(s=>s.melds.some(m=>!m.tiles.length)))
+    issues.push(["missing_feature","旧快照缺少已宣告的杠牌牌面，余牌估计可能有误。"]);
+  if (!ctx.strategy && view.phase==="swap_three")
+    issues.push(["missing_feature","开局排序只比较保留的手牌，未模拟换入牌和送牌风险。"]);
+  if (view.phase==="play" && candidates.some(x=>x.score.expected_score==null))
+    issues.push(["missing_feature","候选动作没有精确的结算收益估计。"]);
+  return issues;
+}
+function checkList() {
+  const issues=reviewChecks();
+  if (!issues.length) return "";
+  return title("待核对项","点选可直接标记")+issues.map(([tag,text],i)=>
+    `<button class="check" data-check="${i}">${text}${icon("flag")}</button>`).join("");
+}
+function actionPreview(c) {
+  const a=c.action;
+  const body=a.tiles?tiles(a.tiles):a.tile?tile(a.tile):label(a);
+  const top=c===topPick();
+  const id=c.action_id;
+  const enabled=!replay && ["declare_void","discard","swap_three"].includes(a.kind);
+  return `<button class="option ${top?"preferred":""}" ${enabled?`data-preview="${id}"`:"disabled"} aria-label="${label(a)}">${body}${top?"<b>荐</b>":""}</button>`;
+}
+function actionTable() {
+  if (ctx.strategy?.opening_scores.length) return openingTable();
+  if (ctx.opening.length) {
+    const swap=view.phase==="swap_three";
+    const rows=ctx.opening.map(row=>[actionPreview(byId(row.action_id)),shanten(row.retained_shanten),row.same_suit_left+" 张",row.useful_kinds+" 种"]);
+    const head=[swap?"换出":"定缺","保留牌型",swap?"同门余牌":"缺门张数","进张"];
+    return title("候选对比",swap && !replay?"点牌面预选":"按开局规则排序")+
+      grid(head,rows.slice(0,4))+(rows.length>4?`<details><summary>其余 ${rows.length-4} 种选择</summary>${grid(head,rows.slice(4))}</details>`:"");
+  }
+  const ranked=ctx.recommended_action_ids.filter(id=>byId(id)?.action.kind==="discard");
+  const discards=candidates.filter(c=>c.action.kind==="discard");
+  if (!discards.length) return "";
+  const first=ranked.map(byId);
+  const scored=ctx.strategy?.discards.length>0;
+  const order=scored?ctx.strategy.discards.map(r=>byId(r.action_id)):discards;
+  const others=order.filter(c=>!ranked.includes(c.action_id));
+  const fast=scored||ctx.big_hand_assist.reasons.includes("fast_win_draw_risk");
+  const row=c=>[actionPreview(c),shanten(c.hand_shape.post_shanten),c.hand_shape.useful_live_count+" 张",
+    ...(fast?[pct(c.future.wall_draw_probability)]:[]),pct(c.defense.multi_ron_probability,2),
+    ...(scored?[fixed(scoreOf(c.action_id).ev_score)]:[])];
+  const head=["打出","牌型","进张",...(fast?["摸进率"]:[]),"点炮",...(scored?["旧评分"]:[])];
+  return title("弃牌对比",replay?"出牌前估算":"点牌面查看进张")+
+    (first.length?grid(head,first.map(row),"scores"):"")+`<div id="choiceDetail">${choiceDetail()}</div>`+
+    (others.length?`<details><summary>${ranked.length?"其余":"全部"} ${others.length} 种弃牌 · ${scored?"按旧版顺序":"按牌序"}</summary>${grid(head,others.map(row),"scores")}</details>`:"");
+}
+function adviceHero() {
+  const a=topPick()?.action;
+  const swap=view.phase==="swap_three";
+  const special=candidates.filter(c=>!["discard","declare_void","swap_three"].includes(c.action.kind));
+  let heading,body,reason,select=false;
+  if (ctx.strategy && a) {
+    const discard=a.kind==="discard";
+    heading=swap?"建议换出":a.kind==="declare_void"?"建议定缺":discard?"建议打出":"建议操作";
+    body=swap?tiles(a.tiles):discard?tile(a.tile)+tileName(a.tile):label(a);
+    reason=strategyReason(topPick());
+    select=swap||discard;
+  } else if (ctx.opening.length) {
+    const alt=ctx.opening[0];
+    heading=swap?"建议换出":"建议定缺";
+    body=swap?tiles(a.tiles):"缺"+suits[a.suit];
+    reason=swap?`换出后余 ${alt.same_suit_left} 张${suits[a.tiles[0][1]]}，保留牌型 ${shanten(alt.retained_shanten)}。尚未计入换回的三张。`:
+      `排除 ${alt.same_suit_left} 张${suits[a.suit]}后，余牌 ${shanten(alt.retained_shanten)}，有 ${alt.useful_kinds} 种进张。`;
+    select=swap;
+  } else if (a) {
+    heading=special.length?"若选择打牌":"建议打出";
+    body=tile(a.tile)+tileName(a.tile);
+    select=true;
+    const b=ctx.big_hand_assist;
+    const route=b.recommended_mode==="defense"?"优先防守":`${modes[b.recommended_mode]}，${routes[b.recommended_route]}`;
+    const h=ctx.own_hand_structure;
+    const clear=b.reasons.includes("clear_void_first");
+    const priority=clear?`优先清缺。手里还有 ${h.void_tile_count} 张${suits[h.void_suit]}，${h.void_tile_count===1?"打出即可清完":"清完才能胡牌"}。`:route+"。";
+    reason=`${priority}打出后 ${shanten(topPick().hand_shape.post_shanten)}，未见进张 ${topPick().hand_shape.useful_live_count} 张，估计点炮风险 ${pct(topPick().defense.multi_ron_probability,2)}。`;
+  } else {
+    heading="待你判断";
+    body=special.map(c=>label(c.action)).join(" / ");
+    reason="底座目前只列出响应后果，尚未给出优先顺序。";
+  }
+  const previewBtn=select&&!replay?`<button class="btn" data-preview="${topPick().action_id}">选中建议</button>`:"";
+  const all=ctx.big_hand_assist.routes;
+  const fast=all.find(x=>x.route==="ordinary_fast_win");
+  const big=all.filter(x=>x!==fast).sort((x,y)=>y.score_value-x.score_value)[0];
+  const routeLink=fast&&big?`<button class="routeLink" data-routes>完成估计　${routes[big.route]} ${pct(big.completion_probability)}　快胡 ${pct(fast.completion_probability)}<span>详情 ↓</span></button>`:"";
+  const consequences=special.map(c=>{
+    const ext=c.extensions;
+    const note=ext.terminal?"胡牌后离场":ext.pass_hu_lock?"过胡将受限":ext.requires_replacement_draw?"杠后补摸一张":c.action.kind==="pong"?"亮出一组，随后出牌":"放弃本次响应";
+    return `<div class="line"><b>${label(c.action)}</b>${note}</div>`;
+  }).join("");
+  return `<div class="hero"><b>${heading}</b><div class="line"><strong>${body}</strong>${previewBtn}</div><p>${reason}</p>
+    ${consequences?`<div class="extra">${consequences}</div>`:""}${routeLink}</div>
+    <div id="comparison">${compareSelection()}</div>
+    ${reviewChecks().slice(0,1).map(([tag,text])=>tag==="missing_feature"?"":`<button class="check" data-check="0">${text}${icon("flag")}</button>`).join("")}`;
+}
+function routePanel() {
+  const b=ctx.big_hand_assist;
+  const sorted=[...b.routes].sort((x,y)=>y.score_value-x.score_value);
+  return '<div id="routeTable">'+title("做牌路线",modes[b.recommended_mode]+" · 置信度 "+pct(b.confidence,0))+
+    grid(["路线","倾向","完成","估番","评分"],sorted.map(r=>[
+      `<span class="${r.route===b.recommended_route?"green":""}">${routes[r.route]}${r.route===b.recommended_route?" ✓":""}</span>`,
+      pct(r.probability),pct(r.completion_probability),fixed(r.expected_fan,1),fixed(r.score_value)
+    ]))+hint("各路线可能重叠。估番是模型权重，实际结算按本局规则封顶。")+'</div>';
+}
+function remainingPanel() {
+  // The location model counts visible tiles. The board also knows which
+  // exchanged copies are still held, and the fourth tile of a pending kong.
+  const recipient=view.swap_info && view.seats[view.swap_info.given_to];
+  const known=recipient?.known_tiles ?? [];
+  const added=view.pending?.rob?view.pending.tile:null;
+  const own=[...view.hand,view.drawn];
+  const rivers=view.seats.flatMap(s=>s.river);
+  const melds=view.seats.flatMap(s=>s.melds.flatMap(m=>m.tiles));
+  const cells=ctx.tile_location.map(r=>{
+    const count=tiles=>tiles.filter(code=>code===r.tile).length;
+    const unseen=r.tile===added?0:r.unresolved_count;
+    const held=Math.min(unseen,count(known));
+    const left=unseen-held;
+    const tip=[tileName(r.tile)+" · 余 "+left+" 张"];
+    const hand=count(own),river=count(rivers),meld=count(melds);
+    const shown=4-unseen-hand-river-meld;
+    if (hand) tip.push("手牌 "+hand);
+    if (river) tip.push("牌河 "+river);
+    if (meld) tip.push("碰杠 "+meld);
+    if (shown>0) tip.push((r.tile===added?"补杠 ":"胡牌 ")+shown);
+    if (held) tip.push("换出后仍在"+recipient.name+"手中 "+held+" 张");
+    const state=left===0?"zero":left===1?"last":"";
+    return `<div class="rem-cell ${state}" data-remaining="${r.tile}" title="${esc(tip.join(" · "))}">
+      ${tile(r.tile)}<b>${left===0?(held?"锁绝":"绝"):left}</b></div>`;
+  });
+  return title("已知余牌","含对手未知手牌 · 悬停看明细")+
+    `<div class="rem-grid">${cells.join("")}</div>`;
+}
+const countText = n=>n.toLocaleString("zh-CN");
+function enumerationPanel(explain=false) {
+  const e=ctx.endgame_enumeration;
+  if (!e) return "";
+  if (e.status!=="complete") {
+    const reason=e.status==="no_match"?"假设其余在场对手都已听牌，找不到与当前牌面相符的组合。":
+      e.status==="incomplete"?"公开牌张信息不足，无法核对总数。":
+      e.reason==="worlds" ? `联合组合超过 ${countText(e.limit)} 种，已停止枚举。` :
+      "候选手牌或配对规模超出计算预算，未得出完整总数。";
+    return explain?title("尾局枚举")+hint(reason):"";
+  }
+  const live=e.seats.filter(s=>!s.won);
+  const assumption=live.length===1?"假设"+names[live[0].seat]+"已听":"假设在场对手均已听";
+  const stats=e.seats.map(s=>`<span>${names[s.seat]} <b>${countText(s.compatible)}</b></span>`).join("");
+  const range=e.suit_ranges.map(([lo,hi],i)=>Object.values(suits)[i]+" "+(lo===hi?lo:lo+"–"+hi)).join("　");
+  const groups=live.map(s=>{
+    const note=s.no_wall_outs===e.worlds?`所有组合中，牌墙都没有${names[s.seat]}当前的胡张。`:
+      `有 ${countText(s.no_wall_outs)} 种联合组合的牌墙中没有${names[s.seat]}当前的胡张。`;
+    return `<details><summary>${names[s.seat]} · ${s.wait_groups} 组听口</summary>
+      <div class="wait-groups">${s.waits.map(g=>`<span>${list(g.tiles)} <b>×${countText(g.hands)}</b></span>`).join("")}</div>
+      ${hint("× 表示对应的不同暗手数，包含死听。"+(view.wall?note:""))}</details>`;
+  }).join("");
+  const allocations=e.allocations?.map((a,i)=>`<div class="allocation"><b>组合 ${i+1}</b>
+    ${a.hands.map((h,j)=>`<div>${names[e.seats[j].seat]}　${list(h)||"无"}</div>`).join("")}
+    <div>牌墙　${list(a.wall)||"已空"}</div></div>`).join("");
+  return `<details class="enumeration" ${explain?"open":""}>
+    <summary><span>尾局枚举 <strong>${countText(e.worlds)}</strong> 种</span>
+      <span>${view.wall?"牌墙 "+countText(e.walls)+" 种":"牌墙已空"}</span>
+      <span class="enum-stats"><span>${assumption}</span>${stats}</span></summary>
+    <div class="enum-body">
+      ${grid(["座位","状态","独立手牌","联合后"],e.seats.map(s=>[names[s.seat],s.won?"已胡":"假设已听",countText(s.independent),countText(s.compatible)]))}
+      ${hint("按三家暗手的搭配计数，同牌不分副本，牌墙不计顺序。组合数不代表实战概率。")}
+      ${view.wall?hint("牌墙张数　"+range+(e.certain_wall.length?"<br>必在牌墙　"+list(e.certain_wall):"")):""}
+      ${groups}
+      ${allocations?`<details><summary>全部 ${e.worlds} 种搭配</summary>${hint("只列未亮出的暗手，不含副露和已亮胡牌张。")}${allocations}</details>`:""}
+    </div></details>`;
+}
+function advicePanel() {
+  if (view.automatic) {
+    const note=view.seats[0].won?"你已胡牌，可以继续看牌或快进到结束。":"轮到你操作时，这里会显示本步建议。";
+    return `<div class="hero"><b>${names[view.current]||"牌桌"} · ${phases[view.phase]}</b><p>${note}</p></div>`+
+      remainingPanel()+(view.phase==="play"?pressure()+routePanel():"");
+  }
+  if (view.finished) return `<div class="hero"><b>本局结算</b><div class="line"><strong>${signed(view.seats[0].score)} 分</strong></div>选择牌局记录中的任一步，可回看当时的手牌和建议。</div>`+
+    title("四家得分")+grid(["玩家","胡牌情况","本局","累计"],view.seats.map(s=>[names[s.seat],s.won?s.win.how+" "+tileName(s.win.tile):"未胡",signed(s.score),signed(view.totals[s.seat])]));
+  const h=ctx.own_hand_structure,s=ctx.strategy_context;
+  const shape=title("我的牌型",h.tile_count+" 张暗牌")+metrics([["当前牌型",shanten(h.shanten)],["对子",h.pair_count+" 组"],["刻子",h.triplet_count+" 组"],["万 / 条 / 筒",h.suit_counts.join(" / ")]])+
+    (h.ting_tiles.length?hint("听牌　"+list(h.ting_tiles)):"");
+  const strategy=title("攻守判断",modes[s.recommended_mode])+metrics([["胡牌估计",pct(s.own_win_probability)],["进攻值",fixed(s.own_attack_value)],["对手威胁",fixed(s.opponent_threat_score)],["局面风险",pct(s.deal_in_risk)]]);
+  return adviceHero()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
+    (ctx.opening.length?strategy:"");
+}
+function pressure() {
+  return title("定缺势力","仅统计在场玩家")+
+    grid(["花色","我持有","未见","定缺","进攻值","防守值"],Object.values(ctx.suit_pressure).map(s=>[
+      suits[s.suit],s.own_count,s.remaining_count,view.phase==="play"||view.finished?s.active_void_count:"—",fixed(s.attack_value),fixed(s.defense_value)
+    ]));
+}
+function opponentsPanel() {
+  const lookup=(key,id)=>ctx[key].find(r=>r.player_id===id);
+  const data=view.seats.slice(1).map(s=>{
+    const id=s.seat;
+    const w=lookup("opponent_wait",id), b=lookup("opponent_hand_type",id), st=lookup("opponent_hand_structure",id), ev=lookup("opponent_discard_evidence",id);
+    const head=title(names[id]+(s.void?" · 缺"+suits[s.void]:""),s.won?"已胡":"暗牌 "+s.hidden+" 张");
+    if (s.won || !w) return head+hint("已退出本局后续决策。");
+    const top=w.tile_probabilities.map((v,i)=>[ctx.tile_location[i].tile,v]).sort((a,b)=>b[1]-a[1]).slice(0,4);
+    const retained=Object.values(suits).filter((_,i)=>ev.early_suit_retention[i]===1);
+    const known=s.melds.filter(m=>!m.exposed&&m.tiles.length).map(m=>tileName(m.tiles[0])).join("、");
+    return head+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌",pct(w.tenpai_probability)],["换听",pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
+      grid(["花色","弃出","暗手占比","清一色倾向"],Object.values(suits).map((name,i)=>[name,ev.suit_counts[i],pct(st.suit_distribution[i]),pct(b.pure_suit[i])]))+
+      hint(`手切 ${ev.tedashi_count} 次 · 摸切 ${ev.tsumogiri_count} 次 · 重复打出 ${ev.repeated_tile_count} 次`)+
+      (retained.length && ev.discard_count>=4?hint(`前 ${Math.min(6,ev.discard_count)} 次出牌没有打过${retained.join("、")}。`):"")+
+      hint(`对子 ${pct(st.pair_probability)}　刻子 ${pct(st.triplet_probability)}　顺子 ${pct(st.sequence_probability)}`)+
+      (ev.discard_count?hint("可能听张　"+top.map(([c,v])=>tileName(c)+" "+pct(v)).join("　")):"");
+  });
+  return hint("按公开弃牌和定缺估算。摸切按摸到后打出同种牌识别，无法区分同牌的不同副本。")+pressure()+data.join("");
+}
+function wallPanel() {
+  const e=ctx.endgame_analysis;
+  const known=view.seats.some(s=>s.known_tiles?.length)?"这里的「未见」包含换出后仍在对手手中的已知牌，「当前建议」已扣除这些牌。":"";
+  return title("牌张去向","共 27 种")+hint(known+"每张未见牌落在牌墙或另外三家的概率。风险列是牌墙加权后的听张风险，弃牌对比单独计算各家合并点炮风险。")+
+    grid(["牌","未见","牌墙","下家","对家","上家","风险"],ctx.tile_location.map(r=>{
+      const p=r.probabilities;
+      return [tile(r.tile),r.unresolved_count,...[p.wall,p.next,p.across,p.previous].map(x=>r.unresolved_count?pct(x,0):"—"),pct(e.risk_by_tile_named[r.tile])];
+    }),"wallGrid")+pressure();
+}
+function tracePanel() {
+  const t=ctx.inference_trace,e=ctx.endgame_analysis,imp=ctx.decision_importance;
+  const reasons={forced_action:"仅一个选项",changes_shanten:"向听变化",risk_reward_gap:"风险差距",strategy_mode_pressure:"攻守侧重",endgame_pressure:"尾局压力",multiple_legal_actions:"多项选择"};
+  const received=view.swap_info;
+  return enumerationPanel(true)+checkList()+title("输入与推断",ctx.contract_version)+
+    metrics([["推断深度",t.depth+" 层"],["样本数",t.sample_count],["置信度",pct(t.confidence)],["重要性",fixed(imp.score)]])+
+    hint("判断依据　"+imp.reasons.map(k=>reasons[k]||k).join("、"))+
+    hint(`已录入 ${snapshot.public.events.length} 个公开动作。${received?"已记录本人换入和换出。":"尚无换牌结果。"}`)+
+    title("建议来源与排序")+
+    (ctx.strategy?strategyTrace():hint("当前建议由 decision_core 启发式规则生成。旧辅助器的综合评分和 v7 PPO 均未参与出牌排序。对手模型只负责另外三家的动作。")+
+    (ctx.big_hand_assist.reasons.includes("clear_void_first")?hint("先清定缺花色。本次只推荐缺门牌，其他合法选择仍可展开比较。"):"")+
+    hint(ctx.opening.length?"依次比较保留牌型向听数、该花色余张数、进张种类数。相同时按动作编号排序。":
+      ctx.big_hand_assist.reasons.includes("fast_win_draw_risk")?
+      "快胡先比较向听数。同向听时按「摸进率 − 2 × 点炮风险」从高到低排序，平分时优先进张多的牌。摸进率是有效牌在估计牌墙中的占比。":
+      "弃牌先比较向听、点炮风险和路线偏好组成的代价，再比较未见进张数。响应动作单列。"))+
+    hint("推断采用启发式规则和有限候选枚举，概率尚未校准。速度、风险惩罚和评分为不同的模型指标。")+
+    title("路线分解")+grid(["路线","速度","风险惩罚","评分"],ctx.big_hand_assist.routes.map(r=>[routes[r.route],fixed(r.speed_value,3),fixed(r.risk_penalty,3),fixed(r.score_value,3)]))+
+    title("尾局分析")+metrics([["估计听牌",fixed(e.likely_tenpai_opponents,1)+" 家"],["听张风险峰值",pct(e.max_wait_tile_risk)],["尾张压力",pct(e.last_tile_pressure)],["深入推断",e.deep_analysis_required?"需要":"未触发"]])+
+    (snapshot.metadata.inference_steps.length?grid(["传播深度","最大位置变化","最大听张变化"],snapshot.metadata.inference_steps.map(x=>[x.depth,pct(x.max_location_delta,2),pct(x.max_wait_delta,2)])):"")+
+    hint("推断方法　"+esc(t.method))+
+    `<details><summary>查看完整公开快照</summary>${hint("对手手牌候选仅为模型假设。")}<pre>${esc(JSON.stringify(snapshot,null,2))}</pre></details>`;
+}
+$("tabs").onclick=e=>{
+  const btn=e.target.closest("[data-tab]");
+  if (btn) {tab=btn.dataset.tab;renderAnalysis();}
+};
+$("analysis").onclick=e=>{
+  if (e.target.closest("[data-routes]")) return $("routeTable").scrollIntoView({block:"nearest"});
+  const check=e.target.closest("[data-check]");
+  if (check) return openFeedback(reviewChecks()[+check.dataset.check]);
+  const btn=e.target.closest("[data-preview]") || e.target.closest("tr")?.querySelector("[data-preview]");
+  if (btn) preview(+btn.dataset.preview);
+};
+const tags={missing_feature:"缺失信息",bad_probability:"概率不合理",bad_action:"动作不合理",bad_route:"攻守与路线",opponent:"对手读牌",wait:"听牌与换听",good_case:"值得保留"};
+$("tags").insertAdjacentHTML("beforeend",Object.entries(tags).map(([key,name])=>
+  `<label><input type="checkbox" name="tags" value="${key}">${name}</label>`).join(""));
+$("mark").onclick=()=>openFeedback();
+function openFeedback(issue) {
+  const form=$("noteForm");
+  form.reset();
+  form.dataset.id=view.position_id;
+  if (issue) {
+    form.querySelector(`input[value="${issue[0]}"]`).checked=true;
+    form.elements.note.value=issue[1];
+  }
+  const picked=chosenCandidate()?.action||view.actual_action;
+  if (picked) form.elements.expected_action.value=label(picked);
+  $("target").textContent=`第 ${view.hand_no} 局 · 第 ${view.step} 步　${topPick()?"建议 "+label(topPick().action):"无动作排序"}${view.actual_action?"　实选 "+label(view.actual_action):""}`;
+  $("feedbackHint").textContent="绑定当前牌面、建议和实际选择";
+  $("feedback").showModal();
+};
+$("noteForm").onsubmit=async e=>{
+  e.preventDefault();
+  const form=e.currentTarget;
+  const data=new FormData(form);
+  const btn=form.querySelector("[type=submit]");
+  btn.disabled=true;
+  try {
+    const result=await request("/api/review/feedback",{
+      position_id:form.dataset.id,section:tab,status:data.get("status"),tags:data.getAll("tags"),
+      expected_action:data.get("expected_action"),note:data.get("note")
+    });
+    $("feedback").close();
+    $("count").textContent=result.count;
+    notify(`已标记第 ${view.hand_no} 局第 ${view.step} 步`);
+  } catch(err) {
+    $("feedbackHint").textContent=err.message;
+  } finally { btn.disabled=false; }
+};

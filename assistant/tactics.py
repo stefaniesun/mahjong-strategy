@@ -11,7 +11,7 @@ from typing import Sequence
 
 from engine.hand import Hand
 from engine.meld import Meld, MeldKind
-from engine.tiles import SUITS, Suit, Tile, parse_tile
+from engine.tiles import SUITS, Suit, Tile, parse_tile, tile_to_str
 
 from assistant.counting import TileCounts, compute_counts, p_draw_any, wall_backed_count
 from assistant.discard_v2 import (
@@ -748,20 +748,25 @@ def advise_kong(
             verdict = "建议明杠"
             summary = f"明杠{label(tile.index)}稳收 {income} 分 + 1 根(杠后向听 {sh_after})"
     else:  # added
-        reasons.append("补杠不收杠钱, 收益为 +1 根(+1 番) 与 1 次杠上补牌")
+        immediate = state.own_last_drawn == tile_to_str(tile)
+        name = "明杠" if immediate else "补杠"
+        each = state.rule_config.added_kong_payment(immediate)
+        payment = f"成杠后收 {active_n * each} 分（{active_n} 家各付 {each} 分）" if each else "不收杠钱"
+        reasons.append(f"{name}{payment}，加 1 根并补牌一次")
         if tile_dealin_prob >= 0.10:
-            verdict = "慎补杠"
-            summary = f"补杠{label(tile.index)}有较高被抢杠胡风险(估计约 {tile_dealin_prob:.0%}), 且无直接杠钱"
+            verdict = "慎杠" if immediate else "慎补杠"
+            summary = f"{name}{label(tile.index)}有较高被抢杠胡风险(估计约 {tile_dealin_prob:.0%})，被抢不收杠钱"
         elif sh_after > sh_before and sh_before <= 1:
-            verdict = "建议不补杠"
-            summary = f"补杠{label(tile.index)}会退向听({sh_before}→{sh_after})"
+            verdict = "建议不杠" if immediate else "建议不补杠"
+            summary = f"{name}{label(tile.index)}会退向听({sh_before}→{sh_after})"
         else:
-            verdict = "建议补杠"
-            summary = f"补杠{label(tile.index)}安全(+1 根与摸牌提速)"
+            verdict = f"建议{name}"
+            summary = f"{name}{label(tile.index)}，{payment}"
 
     return {
         "tile": label(tile.index),
         "kind": kong_kind,
+        **({"name": name, "payment": payment} if kong_kind == "added" else {}),
         "verdict": verdict,
         "summary": summary,
         "reasons": reasons,

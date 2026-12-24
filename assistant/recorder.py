@@ -38,6 +38,7 @@ class PublicRecorder:
         wall_top = state.wall[-1] if state.wall else None
         pending = state.pending_discard
         rob = state.pending_rob_kong
+        gang_count = len(state.gang_records)
         was_tsumogiri = (
             action.kind is ActionKind.DISCARD
             and action.tile is not None
@@ -48,6 +49,15 @@ class PublicRecorder:
         self.game.step(player, action)
         state = self.game.state
         kind = action.kind
+        # A robbable kong settles on the last PASS, not when it was announced.
+        if len(state.gang_records) > gang_count:
+            gang = state.gang_records[-1]
+            tile = rob.tile if rob is not None else action.tile
+            assert tile is not None
+            key = (gang.gang_player, tile_to_str(tile))
+            self.kong_income[key] = gang.total_amount
+            if gang.gang_type is GangKind.ADDED:
+                self.added_kongs.add(key)
 
         if kind is ActionKind.DISCARD and action.tile is not None:
             t_str = tile_to_str(action.tile)
@@ -78,10 +88,6 @@ class PublicRecorder:
         elif kind is ActionKind.KONG and action.tile is not None:
             self.passed_since_tedashi[player].clear()
             self.cannot_win_since_tedashi[player].clear()
-            if action.kong_kind is GangKind.ADDED:
-                self.added_kongs.add((player, tile_to_str(action.tile)))
-            if state.gang_records and state.gang_records[-1].gang_player == player:
-                self.kong_income[(player, tile_to_str(action.tile))] = state.gang_records[-1].total_amount
             self.events.append(
                 {"type": "kong", "seat": player, "tile": tile_to_str(action.tile), "kong_kind": action.kong_kind.value if action.kong_kind else None}
             )
