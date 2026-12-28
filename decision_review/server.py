@@ -118,13 +118,16 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--seed", type=int, default=None, help="固定会话随机种子")
     parser.add_argument("--log-dir", type=Path, default=None)
+    parser.add_argument("--resume", type=Path, default=None, help="从指定日志目录恢复未打完的牌局")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     ai, ai_name = load_ai(args.ai, args.checkpoint)
-    log_dir = args.log_dir or ROOT / "outputs" / "decision_review" / time.strftime("%Y%m%d_%H%M%S")
+    log_dir = args.log_dir or args.resume or (ROOT / "outputs" / "decision_review" / time.strftime("%Y%m%d_%H%M%S"))
     session = DecisionReviewSession(ai, ai_name=ai_name, log_dir=log_dir, rng_seed=args.seed)
+    resumed = bool(args.resume and session.resume_from(args.resume))
     url = f"http://127.0.0.1:{args.port}"
-    print(f"对手 {ai_name}\n审核记录 {log_dir}\n打开 {url}", flush=True)
+    status = f"（已恢复第 {session.game_session.hand_no} 局第 {len(session.game_session.log.steps)} 步）" if resumed else ""
+    print(f"对手 {ai_name}\n审核记录 {log_dir}{status}\n打开 {url}", flush=True)
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     uvicorn.run(create_app(session), host=args.host, port=args.port, log_level="warning")

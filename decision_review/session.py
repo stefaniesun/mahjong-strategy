@@ -26,7 +26,7 @@ from engine.fan_calc import WinContext, calculate_fan
 from engine.hand import Hand
 from engine.tiles import parse_tile, tile_to_str
 from engine.ting_check import ting_tiles
-from play.session import GameSession, HUMAN, action_to_dict, next_actor
+from play.session import GameSession, HUMAN, action_from_dict, action_to_dict, next_actor
 from state.action_space import action_to_index
 
 
@@ -260,10 +260,77 @@ class DecisionReviewSession:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.reviews = self.log_dir / "reviews.jsonl"
         self.decisions = self.log_dir / "decisions.jsonl"
+        self.checkpoint = self.log_dir / "live_state.json"
         self.review_count = sum(1 for _ in _records(self.reviews))
         self.game_session = GameSession(ai, ai_name=ai_name, log_dir=self.log_dir / "game", rng_seed=rng_seed)
         self.positions: dict[str, Position] = {}
         self.hand_id = uuid4().hex
+
+    def _save_checkpoint(self) -> None:
+        gs = self.game_session
+        payload = {
+            "hand_no": gs.hand_no,
+            "totals": list(gs.totals),
+            "history": list(gs.history),
+            "replay": gs.log.to_dict(),
+        }
+        tmp = self.checkpoint.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(self.checkpoint)
+
+    def resume_from(self, source_dir: Path) -> bool:
+        """Restore the exact live hand from `live_state.json` or replay `decisions.jsonl`."""
+        src = Path(source_dir)
+        ckpt = src / "live_state.json"
+        if ckpt.is_file():
+            payload = json.loads(ckpt.read_text(encoding="utf-8"))
+            self.game_session.restore(payload)
+            self.positions.clear()
+            self.hand_id = uuid4().hex
+            self._save_checkpoint()
+            return True
+
+        dec_path = src / "decisions.jsonl"
+        rows = list(_records(dec_path))
+        if not rows:
+            return False
+        last_hand = max(int(r["hand_no"]) for r in rows)
+        hand_rows = [r for r in rows if int(r["hand_no"]) == last_hand]
+        seed = int(hand_rows[0]["seed"])
+        dealer = int(hand_rows[0]["decision_snapshot"]["public"]["dealer"]["value"])
+        # Reconstruct cumulative totals & history from completed hand logs in src/game/
+        totals = [0, 0, 0, 0]
+        history: list[dict[str, Any]] = []
+        game_dir = src / "game"
+        if game_dir.is_dir():
+            for path in sorted(game_dir.glob("hand*.json")):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    h_no = int(data.get("hand_no") or 0)
+                    if 0 < h_no < last_hand:
+                        if isinstance(data.get("totals"), list) and len(data["totals"]) == 4:
+                            totals = [int(x) for x in data["totals"]]
+                        elif isinstance(data.get("scores"), list) and len(data["scores"]) == 4:
+                            totals = [totals[i] + int(data["scores"][i]) for i in range(4)]
+                        history.append({"hand_no": h_no, "scores": data.get("scores")})
+                except Exception:
+                    continue
+
+        self.game_session.restore({
+            "hand_no": last_hand,
+            "totals": totals,
+            "history": history,
+            "replay": {"seed": seed, "dealer": dealer, "steps": []},
+        })
+        self.positions.clear()
+        self.hand_id = uuid4().hex
+        for rec in hand_rows:
+            self.advance(paced=False)
+            act = action_from_dict(rec["actual_action"])
+            self.game_session._step(HUMAN, act)
+        self.advance(paced=False)
+        self._save_checkpoint()
+        return True
 
     @property
     def state(self):
@@ -283,6 +350,7 @@ class DecisionReviewSession:
         self.game_session.new_hand(seed)
         self.positions.clear()
         self.hand_id = uuid4().hex
+        self._save_checkpoint()
 
     def _legal(self) -> dict[int, Action]:
         return {
@@ -295,13 +363,16 @@ class DecisionReviewSession:
         for _ in range(500):
             actor = next_actor(self.game_session.game)
             if actor is None:
+                self._save_checkpoint()
                 return
             if actor == HUMAN:
                 actions = self.game_session.human_legal()
                 if len(actions) != 1 or actions[0].kind is not ActionKind.PASS:
+                    self._save_checkpoint()
                     return
             events = self.game_session.advance(max_steps=1)
             if paced and events:
+                self._save_checkpoint()
                 return
         raise RuntimeError("未能在 500 步内到达下一决策点")
 
@@ -323,6 +394,7 @@ class DecisionReviewSession:
         })
         self.game_session._step(HUMAN, action)
         position.chosen = chosen
+        self._save_checkpoint()
         if not paced:
             self.advance()
 
