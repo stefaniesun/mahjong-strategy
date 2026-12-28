@@ -459,13 +459,18 @@ function pureSuitMonitorPanel() {
       ).join("　")}</div>`
     : "";
   const cells=items.map(x=>{
-    if (x.won) return `<div class="flush-cell won"><span>${x.name}</span><strong>已胡</strong><div class="flush-bar"><i style="width:0%"></i></div><small>已离场</small></div>`;
     const pPct=Math.round(x.prob*100);
     const suitTxt=x.suitName?`${x.suitName}清 ${pPct}%`:`${pPct}%`;
-    return `<div class="flush-cell ${x.level}" title="${esc(`${x.name} 最高清一色率 ${suitTxt}（警戒≥45% · 高危≥65%）`)}">
-      <span>${x.name}</span><strong>${suitTxt}</strong>
+    let lockNote="";
+    if (x.won && Array.isArray(x.expectedSuits)) {
+      const topSuits=["万","条","筒"].map((nm,i)=>[nm,x.expectedSuits[i]||0]).filter(([,n])=>n>=0.5).sort((a,b)=>b[1]-a[1]);
+      if (topSuits.length) lockNote=` · 扣${topSuits[0][0]}${topSuits[0][1].toFixed(1)}`;
+    }
+    const cls=x.won?(x.level==="danger"||x.level==="watch"?`${x.level} is-won`:"won"):x.level;
+    return `<div class="flush-cell ${cls}" title="${esc(`${x.name}${x.won?"（已胡离场）":""} 最高清一色率 ${suitTxt}（警戒≥45% · 高危≥65%）`)}">
+      <span>${x.name}${x.won?' <em class="won-mini">已胡</em>':""}</span><strong>${suitTxt}</strong>
       <div class="flush-bar"><i style="width:${pPct}%"></i></div>
-      <small>${x.label}</small></div>`;
+      <small>${x.label}${lockNote}</small></div>`;
   }).join("");
   return `<div class="flush-monitor ${alerts.some(x=>x.level==="danger")?"has-danger":alerts.length?"has-watch":""}">
     <div class="flush-monitor-head"><b>各家清一色监控</b><small>≥45% 警戒 · ≥65% 高危</small></div>
@@ -518,7 +523,17 @@ function opponentsPanel() {
       flushSt?.level==="watch"?`<span class="badge-rhythm">${flushSt.label} ${pct(flushSt.prob,0)}</span>`:""
     ].filter(Boolean).join(" ");
     const head=title(names[id]+(s.void?" · 缺"+suits[s.void]:"")+(badges?" "+badges:""),s.won?"已胡":"暗牌 "+s.hidden+" 张");
-    if (s.won || !w) return head+hint("已退出本局后续决策。");
+    if (s.won) {
+      const winDesc=s.win?`已${s.win.how} ${tileName(s.win.tile)}（第 ${s.win.order} 家离场），暗手锁牌不参与后续摸打。`:"已离场。";
+      const flushMeter=flushSt
+        ? `<div class="opp-flush-row ${flushSt.level}"><span>已胡清一色推演${flushSt.suitName?`（${flushSt.suitName}）`:""}${flushSt.exact?` · ${countText(flushSt.exactCandidates)}种组合`:""}</span><b>${pct(flushSt.prob,0)} · ${flushSt.label}</b><div class="flush-bar"><i style="width:${Math.round(flushSt.prob*100)}%"></i></div></div>`
+        : "";
+      const lockRow=flushSt?.expectedSuits
+        ? metrics([["扣万(估)",fixed(flushSt.expectedSuits[0],1)+" 张"],["扣条(估)",fixed(flushSt.expectedSuits[1],1)+" 张"],["扣筒(估)",fixed(flushSt.expectedSuits[2],1)+" 张"],["清一色率",pct(flushSt.prob,0)]])
+        : "";
+      return head+flushMeter+lockRow+hint(winDesc);
+    }
+    if (!w) return head+hint("已退出本局后续决策。");
     const top=w.tile_probabilities.map((v,i)=>[ctx.tile_location[i].tile,v]).sort((a,b)=>b[1]-a[1]).slice(0,4);
     const retained=Object.values(suits).filter((_,i)=>ev.early_suit_retention[i]===1);
     const known=s.melds.filter(m=>!m.exposed&&m.tiles.length).map(m=>tileName(m.tiles[0])).join("、");

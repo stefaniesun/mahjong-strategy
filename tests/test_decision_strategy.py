@@ -549,6 +549,38 @@ def test_decision_review_settlement_reveals_all_hands_and_patterns_only_after_fi
         assert "hand" not in seat
 
 
+def test_winner_beliefs_continues_pure_suit_inference_for_won_opponents():
+    from decision_review.session import _winner_beliefs
+    from engine.state import WinRecord
+
+    game = Game(seed=11)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.WAN, Suit.WAN, Suit.BING, Suit.TIAO]
+    state.won = [False, True, True, False]
+    # Seat 1: won on 6B with two B melds + dumped T in river -> strong pure-suit B winner
+    state.hands[1] = Hand.from_strings("3B 4B 5B 7B 7B 9B 9B".split())
+    state.hands[1].add_meld(Meld(MeldKind.PONG, (parse_tile("2B"),) * 3, exposed=True, from_player=0))
+    state.hands[1].add_meld(Meld(MeldKind.PONG, (parse_tile("8B"),) * 3, exposed=True, from_player=2))
+    state.rivers[1] = [parse_tile(c) for c in ("1W", "3W", "4T", "5T", "6T", "7T")]
+    state.win_records[1] = WinRecord(tile=parse_tile("6B"), kind="discard", from_player=3)
+    # Seat 2: won on 5W with a T meld -> structurally impossible to be pure suit
+    state.hands[2] = Hand.from_strings("1W 2W 3W 4W 6W 7W 8W 9W 9W 2T".split())
+    state.hands[2].add_meld(Meld(MeldKind.PONG, (parse_tile("3T"),) * 3, exposed=True, from_player=0))
+    state.win_records[2] = WinRecord(tile=parse_tile("5W"), kind="discard", from_player=0)
+    state.win_order = [1, 2]
+
+    snap = snapshot(game)
+    wbs = {row["player_id"]: row for row in _winner_beliefs(snap)}
+    assert 1 in wbs and 2 in wbs
+    assert wbs[1]["pure_suit"][2] >= 0.70
+    assert wbs[1]["pure_suit"][0] == 0.0 and wbs[1]["pure_suit"][1] == 0.0
+    assert wbs[1]["expected_suit_counts"][2] >= 4.5
+    assert wbs[2]["pure_suit"] == [0.0, 0.0, 0.0]
+
+
+
 
 
 

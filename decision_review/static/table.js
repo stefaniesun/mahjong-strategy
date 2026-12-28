@@ -94,12 +94,45 @@ function safetyByTileMap() {
 function pureSuitStatus(seatId) {
   const s = view?.seats?.[seatId];
   if (!s) return null;
-  if (s.won) return { seat: seatId, name: names[seatId], won: true, suit: null, suitName: "", prob: 0, gap: 0, level: "won", label: "已胡", impossible: false };
+  const codes = ["W", "T", "B"];
+  if (s.won) {
+    const wb = ctx?.winner_beliefs?.find(r => r.player_id === seatId);
+    if (!wb || !Array.isArray(wb.pure_suit)) {
+      return { seat: seatId, name: names[seatId], won: true, suit: null, suitName: "", prob: 0, gap: 0, level: "won", label: "已胡", impossible: false, expectedSuits: null, exact: false };
+    }
+    const ranked = wb.pure_suit.map((p, i) => ({
+      suit: codes[i],
+      suitName: suits[codes[i]],
+      prob: Math.max(0, Math.min(1, Number(p) || 0)),
+    })).sort((a, b) => b.prob - a.prob);
+    const top = ranked[0];
+    const second = ranked[1]?.prob ?? 0;
+    const gap = top.prob - second;
+    const exact = wb.status === "complete";
+    let level = "won";
+    let label = exact && top.prob < 0.01 ? "已胡·非清" : "已胡·常规";
+    if (top.prob >= PURE_SUIT_DANGER && (gap >= 0.15 || top.prob >= 0.70)) {
+      level = "danger";
+      label = `已胡·高危${top.suitName}清`;
+    } else if (top.prob >= PURE_SUIT_WATCH && gap >= 0.12) {
+      level = "watch";
+      label = `已胡·疑似${top.suitName}清`;
+    }
+    return {
+      seat: seatId, name: names[seatId], won: true,
+      suit: top.prob > 0 ? top.suit : (wb.win_tile ? wb.win_tile.slice(-1) : null),
+      suitName: top.prob > 0 ? top.suitName : (wb.win_tile ? suits[wb.win_tile.slice(-1)] : ""),
+      prob: top.prob, secondProb: second, gap,
+      level, label, impossible: exact && top.prob < 0.01,
+      expectedSuits: wb.expected_suit_counts || null,
+      exact,
+      exactCandidates: wb.exact_candidates ?? null,
+    };
+  }
   const b = ctx?.opponent_hand_type?.find(r => r.player_id === seatId);
   if (!b || !Array.isArray(b.pure_suit)) {
-    return { seat: seatId, name: names[seatId], won: false, suit: null, suitName: "", prob: 0, gap: 0, level: "normal", label: "常规", impossible: false };
+    return { seat: seatId, name: names[seatId], won: false, suit: null, suitName: "", prob: 0, gap: 0, level: "normal", label: "常规", impossible: false, expectedSuits: null, exact: false };
   }
-  const codes = ["W", "T", "B"];
   const e = ctx?.endgame_enumeration;
   const impossibleSuits = new Set([
     ...((e?.isolated_suits || []).filter(x => x.seat === seatId && x.pure_suit_status === "impossible_insufficient_tiles").map(x => x.suit)),
@@ -130,6 +163,7 @@ function pureSuitStatus(seatId) {
     seat: seatId, name: names[seatId], won: false,
     suit: top.suit, suitName: top.suitName, prob: top.prob, secondProb: second, gap,
     level, label, impossible: impossibleSuits.size > 0,
+    expectedSuits: null, exact: false,
   };
 }
 function label(a) {

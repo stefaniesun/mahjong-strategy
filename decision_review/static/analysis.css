@@ -95,7 +95,9 @@ aside footer { border-top:1px solid var(--line); background:#fbfcfa; padding:13p
 .flush-cell.watch strong,.flush-cell.watch small { color:#9c530e }
 .flush-cell.danger { border-color:#e9a797; background:#fff4f2 }
 .flush-cell.danger strong,.flush-cell.danger small { color:#b22717 }
-.flush-cell.won { opacity:.58 }
+.flush-cell.won { opacity:.76 }
+.flush-cell.is-won { opacity:.95 }
+.won-mini { font-style:normal; font-size:9px; padding:0 4px; border-radius:4px; background:#e4ebe7; color:#4f665d; margin-left:2px }
 .flush-bar { height:5px; border-radius:999px; background:#e7eeea; overflow:hidden }
 .flush-bar i { display:block; height:100%; border-radius:999px; background:#2e8b69 }
 .flush-cell.watch .flush-bar i,.opp-flush-row.watch .flush-bar i { background:#d97706 }

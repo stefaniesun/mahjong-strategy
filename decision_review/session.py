@@ -9,13 +9,17 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from assistant.counting import compute_counts
+from assistant.known_holdings import swap_floors
 from assistant.tiles import label
+from assistant.winner_inference import infer_winners
 from decision_core import build_decision_snapshot
 from decision_core.opening_assist import compare_openings
 from decision_core.inference.own_hand import observed_hand
 from decision_core.types import DecisionSnapshot, PublicEvent
 from decision_strategy import recommend
 from decision_strategy.endgame import enumerate_endgame
+from decision_strategy.projection import assistant_view
 from engine.actions import Action, ActionKind
 from engine.config import RuleConfig
 from engine.fan_calc import WinContext, calculate_fan
@@ -34,6 +38,7 @@ class Position:
     strategy: dict
     truth: dict
     enumeration: dict | None = None
+    winner_beliefs: list[dict] | None = None
     chosen: dict | None = None
 
     def context(self) -> dict:
@@ -48,6 +53,7 @@ class Position:
             "opening": self.opening,
             "strategy": self.strategy,
             "endgame_enumeration": self.enumeration,
+            "winner_beliefs": self.winner_beliefs or [],
             "recommended_action_ids": self.strategy["recommended_action_ids"],
             **{key: snapshot["beliefs"][key] for key in (
                 "opponent_hand_structure", "opponent_hand_type", "opponent_wait", "tile_location"
@@ -145,6 +151,83 @@ def _settlement_pattern(state: Any, seat: int, rules: RuleConfig) -> str:
     if waits:
         return "听 " + "、".join(label(tile_to_str(t)) for t in waits[:6])
     return "未听牌"
+
+
+def _winner_beliefs(snapshot: DecisionSnapshot) -> list[dict]:
+    """Infer pure-suit probabilities and locked suit counts for already-won opponents strictly from public state."""
+    public = snapshot.public
+    if not any(p.relative_position != 0 and bool(p.won.value) for p in public.players):
+        return []
+    state = assistant_view(public)
+    counts = compute_counts(state)
+    floors = swap_floors(state)
+    inferences = infer_winners(state, counts, floors=floors)
+    suit_codes = ("W", "T", "B")
+    out: list[dict] = []
+    for wi in inferences:
+        if wi.seat == HUMAN:
+            continue
+        pv = state.players[wi.seat]
+        meld_suits = {m.tile[-1] for m in pv.melds if m.tile}
+        win_suit = wi.tile[-1] if wi.tile else None
+        exp_suits = [round(sum(wi.expected[s * 9 : (s + 1) * 9]), 2) for s in range(3)]
+        tot_exp = max(1e-6, sum(exp_suits))
+        non_void_river = [t for t in pv.river if pv.void_suit is None or t[-1] != pv.void_suit]
+        pure: list[float] = []
+        for s_idx, s_code in enumerate(suit_codes):
+            if (
+                pv.void_suit == s_code
+                or (meld_suits - {s_code})
+                or (win_suit is not None and win_suit != s_code)
+            ):
+                pure.append(0.0)
+                continue
+            exact_mass: float | None = None
+            if wi.complete and wi.candidates.shape[0] > 0:
+                other_cols = [j for j in range(27) if j // 9 != s_idx]
+                is_pure = wi.candidates[:, other_cols].sum(axis=1) == 0
+                exact_mass = float(wi.weights[is_pure].sum())
+                if exact_mass <= 1e-6:
+                    pure.append(0.0)
+                    continue
+                if exact_mass >= 0.995:
+                    pure.append(1.0)
+                    continue
+
+            # Calibrated river + meld flush signal for a winner whose winning tile & melds match s_code
+            m_s = sum(1 for m in pv.melds if m.tile and m.tile[-1] == s_code)
+            n_target = sum(1 for t in non_void_river if t[-1] == s_code)
+            other_disc = [t for t in non_void_river if t[-1] != s_code]
+            n_other = len(other_disc)
+            other_mid = sum(1 for t in other_disc if "3" <= t[0] <= "7")
+            target_mid = sum(1 for t in non_void_river if t[-1] == s_code and "3" <= t[0] <= "7")
+            if n_target == 0 and (m_s >= 1 or n_other >= 2):
+                flush_sig = min(0.95, 0.22 + 0.22 * min(3, m_s) + 0.11 * min(5, n_other) + 0.06 * min(3, other_mid))
+            elif n_other > n_target:
+                flush_sig = min(0.75, 0.14 + 0.16 * min(3, m_s) + 0.08 * (n_other - n_target) - 0.10 * target_mid)
+            else:
+                flush_sig = max(0.02, 0.12 + 0.10 * min(2, m_s) - 0.08 * n_target - 0.06 * target_mid)
+            flush_sig = max(0.0, min(0.95, flush_sig))
+
+            if exact_mass is not None:
+                # Gate behavioral signal by combinatorial feasibility so near-impossible pools stay low
+                feas = min(1.0, exact_mass / 0.08)
+                est = max(exact_mass, (0.30 * exact_mass + 0.70 * flush_sig) * feas)
+                if flush_sig >= 0.75 and exact_mass >= 0.15:
+                    est = max(est, flush_sig * 0.92)
+            else:
+                share = exp_suits[s_idx] / tot_exp
+                est = 0.35 * (share ** 1.5) + 0.65 * flush_sig
+            pure.append(round(max(0.0, min(0.98, est)), 4))
+        out.append({
+            "player_id": wi.seat,
+            "win_tile": wi.tile,
+            "pure_suit": pure,
+            "expected_suit_counts": exp_suits,
+            "status": wi.status,
+            "exact_candidates": int(wi.candidates.shape[0]) if wi.complete else None,
+        })
+    return out
 
 
 def _records(path: Path):
@@ -268,9 +351,10 @@ class DecisionReviewSession:
             view["seats"].append(seat_entry)
         opening = compare_openings(snapshot)
         enumeration = enumerate_endgame(snapshot.public)
+        winner_beliefs = _winner_beliefs(snapshot)
         strategy = recommend(snapshot, openings=opening, endgame=enumeration)
         position = Position(view, snapshot.to_dict(), opening, strategy, session._ground_truth_snapshot(),
-                            enumeration=enumeration)
+                            enumeration=enumeration, winner_beliefs=winner_beliefs)
         self.positions[position_id] = position
         return position
 
