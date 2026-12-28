@@ -14,14 +14,14 @@ function modelPanel() {
   const simplified=simple ? label(simple.action) : "未排序";
   const different=s.disagreement || (simple && simple!==current);
   const cell=(name,text,marked)=>`<div class="${marked?"changed":""}">${name}<strong>${text}</strong></div>`;
-  const compare=title("同局对照",s.disagreement?"新旧首选不同":different?"简化版选择不同":"新旧首选一致")+
-    `<div class="metrics models">${cell("新策略",label(current.action))}${cell("旧版规则",label(reference.action),s.disagreement)}${cell("简化版",simplified,simple&&simple!==current)}</div>`;
+  const compare=title("同局对照",s.disagreement?"新策略调整了首选":different?"简化版选择不同":"与战术基线一致")+
+    `<div class="metrics models">${cell("新策略",label(current.action))}${cell("战术基线",label(reference.action),s.disagreement)}${cell("简化版",simplified,simple&&simple!==current)}</div>`;
   if (s.disagreement && s.arbitration?.reason==="core_dominance") {
     const delta=(a,b)=>pct(a,2)+" → "+pct(b,2);
-    return compare+`<div class="reason">旧版前两名评分相差 ${fixed(s.arbitration.gap,4)}，向听相同。新底座估计摸进率 ${delta(reference.future.wall_draw_probability,current.future.wall_draw_probability)}，点炮风险 ${delta(reference.defense.multi_ron_probability,current.defense.multi_ron_probability)}。</div>`;
+    return compare+`<div class="reason">基线前两名评分相差 ${fixed(s.arbitration.gap,4)}，向听相同。新底座估计摸进率 ${delta(reference.future.wall_draw_probability,current.future.wall_draw_probability)}，点炮风险 ${delta(reference.defense.multi_ron_probability,current.defense.multi_ron_probability)}。</div>`;
   }
   if (s.disagreement && (s.arbitration?.reason==="exact_endgame_avoid_pong_tenpai" || s.arbitration?.reason==="pure_suit_avoid_pong_tenpai")) {
-    return compare+`<div class="reason">尾局推演发现旧版首选 ${label(reference.action)} 会喂未听牌对手碰牌进听（破坏查叫），改打同向听安全张 ${label(current.action)}。</div>`;
+    return compare+`<div class="reason">尾局推演发现基线首选 ${label(reference.action)} 会喂未听牌对手碰牌进听（破坏查叫），改打同向听安全张 ${label(current.action)}。</div>`;
   }
   if (s.disagreement && ["exact_endgame_zero_risk","exact_endgame_risk_reduction","exact_endgame_dead_wait_safety","exact_endgame_dominance","isolated_pure_suit_defense"].includes(s.arbitration?.reason)) {
     return compare+`<div class="reason">尾局精确推演调整首选：由 ${label(reference.action)} 改为风险更优的 ${label(current.action)}。</div>`;
@@ -120,15 +120,29 @@ function openingTable() {
     (rows.length>4?`<details><summary>其余 ${rows.length-4} 种选择</summary>${grid(head,rows.slice(4),"scores")}</details>`:"");
 }
 
+const adjKinds = {
+  late_tedashi_neighbor: ["晚切靠张↑", "up"],
+  early_isolated_neighbor: ["早切孤张邻张↓", "down"],
+  swap_floor_adj1: ["换牌紧邻警戒↑", "up"],
+  swap_floor_adj2: ["换牌嵌张警戒↑", "up"],
+};
+
 function scoreDetail(candidate) {
   const r=scoreOf(candidate.action_id);
   if (!r) return "";
   const clear=ctx.strategy.arbitration?.reason==="clear_void";
   const note=clear?(candidate.action.tile.endsWith(ctx.own_hand_structure.void_suit)
-    ?"清缺顺序考虑生熟张、中张、缺门对子与点炮风险。":"未清缺，旧版会对打出其他花色施加排序惩罚。")
-    :esc(r.ev_push_note||r.ev_reason).replaceAll("100%安全","旧版判为安全");
-  return `<div class="evidence"><b>旧版评分 ${fixed(r.ev_score,4)}</b>　攻 ${fixed(r.ev_offense,3)}　番 ${fixed(r.ev_fan,3)}　防 ${fixed(r.ev_defense,3)}<br>${note}</div>`+
-    hint(`旧版估计摸进率 ${pct(r.p_next,2)}，点炮风险 ${pct(r.dealin_prob,2)}。评分用于排序，不能直接换算为结算分。`);
+    ?"清缺顺序考虑生熟张、中张、缺门对子与点炮风险。":"未清缺，基线会对打出其他花色施加排序惩罚。")
+    :esc(r.ev_push_note||r.ev_reason).replaceAll("100%安全","基线判为安全");
+  const adjHtml=r.risk_adjustments?.length
+    ? `<div class="adj-row"><span class="opp-chip-label">防守因子</span>${r.risk_adjustments.map(a=>{
+        const [text,dir]=adjKinds[a.kind] || [a.kind,"up"];
+        return `<span class="adj-chip ${dir}">${names[a.seat]}${text} ×${fixed(a.factor,2)}</span>`;
+      }).join("")}</div>`
+    : "";
+  return `<div class="evidence"><b>战术基线分 ${fixed(r.ev_score,4)}</b>　攻 ${fixed(r.ev_offense,3)}　番 ${fixed(r.ev_fan,3)}　防 ${fixed(r.ev_defense,3)}<br>${note}</div>`+
+    adjHtml+
+    hint(`基线估计摸进率 ${pct(r.p_next,2)}，点炮风险 ${pct(r.dealin_prob,2)}（已融合早晚切/换牌邻张防守与海底规则）。评分用于排序，不能直接换算为结算分。`);
 }
 
 function strategyTrace() {
@@ -156,11 +170,11 @@ function strategyTrace() {
     swap_v2:"按换入牌组合估算向听、有效张、清缺负担及清一色潜力，再计入送牌代价。",
     void_v3:"比较清缺负担、保留牌型和进张。接近时再看换入、换出和换牌方向。",
     win_or_pass:"自摸和抢杠胡直接胡。点炮胡仅在零番、可过、余牌至少 24 张且仍有至少两家对手时，评估过胡搏大。",
-    discard_v2:"旧版综合进张、牌型、听口质量、大番潜力和点炮损失，保留清缺顺序及清一色专项判断。"
+    discard_v2:"战术基线综合进张、牌型、听口质量、大番潜力、早晚切/换牌邻张防守及海底规则，保留清缺顺序与清一色专项判断。"
   };
-  return hint(`${esc(s.version)} · ${strategyNames[s.source]}。旧版规则用同一份可见信息重算。简化版单独列出供对照。v7 PPO 没有参与建议排序。`)+
+  return hint(`${esc(s.version)} · ${strategyNames[s.source]}。战术基线用同一份可见信息计算，再经新底座与尾局精确推演仲裁。简化版单独列出供对照。v7 PPO 没有参与建议排序。`)+
     hint(rules[s.source]||"先评估杠牌，再考虑碰牌后的弃牌、进张与风险。未通过判断时过牌或出牌。")+
-    (a?hint(`旧版前两名评分差不超过 ${fixed(a.max_gap)} 时才进一步比较。向听相同、未见进张和番型指标不降，才考虑摸进率更高或点炮风险更低的选择。${why[a.reason]}`):"")+
-    hint("路线表与攻守判断来自新底座。旧版另算进张和风险，两个估计可能不同。公开过牌只作参考，不使用对手是否能胡的内部数据。")+
+    (a?hint(`基线前两名评分差不超过 ${fixed(a.max_gap)} 时进一步比较新底座；尾局命中精确防炮/防喂碰条件时直接仲裁。${why[a.reason]}`):"")+
+    hint("路线表与攻守判断来自新底座。战术基线另算进张和风险，两个估计可能不同。公开过牌只作参考，不使用对手是否能胡的内部数据。")+
     `<details><summary>查看本步策略与分项</summary><pre>${esc(JSON.stringify(s,null,2))}</pre></details>`;
 }

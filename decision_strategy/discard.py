@@ -15,15 +15,28 @@ ENDGAME_PONG_TRAP_GAP = 0.80
 ENDGAME_PONG_TRAP_FLOOR = 0.50
 
 
-def discard_rows(options: list[dict], candidates: list[ActionCandidate]) -> list[dict]:
+def discard_rows(
+    options: list[dict],
+    candidates: list[ActionCandidate],
+    *,
+    risk_adjustments: dict[int, list[dict]] | None = None,
+) -> list[dict]:
     legal = {c.action_id for c in candidates if c.kind == "discard"}
     fields = ("ev_score", "ev_offense", "ev_defense", "ev_fan", "ev_reason",
               "ev_exp_dealin_loss", "ev_push", "ev_push_note", "ev_push_e_big", "ev_push_e_small",
               "shanten_after", "live", "max_fan", "dealin_prob", "p_next", "wall_expected_live")
     # In action_space.v1 discard IDs equal tile indices. Do not sort by score:
     # the legacy flush-push override intentionally promotes a particular row.
-    return [{"action_id": r["index"], **{k: r[k] for k in fields if k in r}}
-            for r in options if r["index"] in legal]
+    rows = []
+    for r in options:
+        idx = r["index"]
+        if idx not in legal:
+            continue
+        row = {"action_id": idx, **{k: r[k] for k in fields if k in r}}
+        if risk_adjustments and risk_adjustments.get(idx):
+            row["risk_adjustments"] = [dict(item) for item in risk_adjustments[idx]]
+        rows.append(row)
+    return rows
 
 
 def _exact_endgame_draw_prob(cand: ActionCandidate, expected_wall: list[float]) -> float:

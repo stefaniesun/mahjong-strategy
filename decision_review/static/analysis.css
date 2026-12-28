@@ -40,6 +40,22 @@ aside footer { border-top:1px solid var(--line); background:#fbfcfa; padding:13p
 .iso-banner p { margin:4px 0 0; color:#2b5482 }
 .badge-iso { display:inline-block; background:#255b94; color:#fff; font-size:11px; font-weight:700; padding:1px 6px; border-radius:5px; vertical-align:middle; margin-right:4px }
 .pong-warn { margin-top:6px; padding:6px 9px; border-radius:7px; background:#fff4dc; border:1px solid #f0d39a; color:#8f4b14; font-size:12px; line-height:1.6 }
+.haidi-banner { margin-top:8px; padding:10px 12px; border-radius:10px; border:1px solid #e8c78a; background:#fff7e6; color:#7c4710; font-size:12px; line-height:1.65 }
+.haidi-banner p { margin:4px 0 0; color:#8a5418 }
+.badge-haidi { display:inline-block; background:#b66412; color:#fff; font-size:11px; font-weight:700; padding:1px 6px; border-radius:5px; vertical-align:middle; margin-right:4px }
+.exact-cost { margin-top:6px; padding:6px 9px; border-radius:7px; font-size:12px; line-height:1.6 }
+.exact-cost.warn { background:#fdf1ec; border:1px solid #ecc2b3; color:#7c2817 }
+.exact-cost.safe { background:#e9f7f0; border:1px solid #b8dfcd; color:#184a3d }
+.exact-cost small { color:inherit; opacity:.9 }
+.exact-zero { color:#146553; font-weight:600 }
+.cost-tag { display:inline-block; margin-left:4px; padding:0 4px; border-radius:4px; background:#fce5dc; color:#9d2d18; font-size:11px; font-weight:600 }
+.opp-chip-row,.adj-row { display:flex; flex-wrap:wrap; align-items:center; gap:4px 5px; margin:6px 0 2px; font-size:12px }
+.opp-chip-label { color:#5d746a; font-size:11px; margin-right:2px }
+.opp-chip,.adj-chip { display:inline-block; padding:1px 6px; border-radius:5px; font-size:11px; font-weight:600; line-height:1.5 }
+.opp-chip.known { background:#eef5fc; border:1px solid #c6d7eb; color:#214e7d }
+.opp-chip.safe { background:#e9f7f0; border:1px solid #b8dfcd; color:#146553 }
+.adj-chip.up { background:#fdf1ec; border:1px solid #ecc2b3; color:#9d2d18 }
+.adj-chip.down { background:#e9f7f0; border:1px solid #b8dfcd; color:#146553 }
 #analysis h3 { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:15px; padding-top:20px; margin:0 0 10px }
 #analysis h3:first-child { padding-top:0 }
 h3 small { font-weight:400 }

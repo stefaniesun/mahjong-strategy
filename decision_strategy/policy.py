@@ -185,7 +185,11 @@ def recommend(
     if skip:
         return finish("pass", skip.action_id)
 
-    rows = discard_rows(analysis.discards(), candidates)
+    rows = discard_rows(
+        analysis.discards(),
+        candidates,
+        risk_adjustments=analysis.risk_adjustments,
+    )
     result["discards"] = rows
     legacy = rows[0]["action_id"]
     own = snapshot.derived["own_hand_structure"]

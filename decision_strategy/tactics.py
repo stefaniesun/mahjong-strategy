@@ -59,11 +59,16 @@ class PlayAnalysis:
         self.winners = infer_winners(state, self.counts, floors=self.floors)
         self.reads = read_all_opponents(state, self.floors)
         self.danger, _ = analyze_danger(state, self.counts, self.winners, self.floors, opponent_reads=self.reads)
+        self.risk_adjustments: dict[int, list[dict]] = {}
         if discard_evidence:
             self._apply_discard_neighbor_evidence(discard_evidence)
         if self.floors:
             self._apply_swap_floor_neighbor_evidence()
         self.risks = {tidx(from_label(r["tile"])): r.get("total_dealin_prob", 0.) for r in self.danger}
+
+    def _record_risk_adjustment(self, tile_index: int, seat: int, kind: str, factor: float) -> None:
+        items = self.risk_adjustments.setdefault(tile_index, [])
+        items.append({"seat": int(seat), "kind": kind, "factor": round(float(factor), 2)})
 
     def _apply_discard_neighbor_evidence(
         self,
@@ -99,7 +104,12 @@ class PlayAnalysis:
                 if dp > 0.0 and seat in nbr_by_seat:
                     r_opp = self.reads.get(seat)
                     if r_opp is not None and ti not in r_opp.disc_set and ti not in r_opp.passed_same_hand_set:
-                        dp = max(0.0, min(0.65, dp * nbr_by_seat[seat][ti]))
+                        factor = nbr_by_seat[seat][ti]
+                        dp = max(0.0, min(0.65, dp * factor))
+                        if factor >= 1.05:
+                            self._record_risk_adjustment(ti, seat, "late_tedashi_neighbor", factor)
+                        elif factor <= 0.95:
+                            self._record_risk_adjustment(ti, seat, "early_isolated_neighbor", factor)
                 entry_copy = dict(entry)
                 entry_copy["dealin_prob"] = round(dp, 4)
                 per_opp.append(entry_copy)
@@ -160,6 +170,12 @@ class PlayAnalysis:
                                 mult = 1.30 if 1 <= r <= 7 else 1.15
                             if mult != 1.0:
                                 dp = max(0.0, min(0.65, dp * mult))
+                                self._record_risk_adjustment(
+                                    ti,
+                                    seat,
+                                    "swap_floor_adj1" if adj1 else "swap_floor_adj2",
+                                    mult,
+                                )
                 entry_copy = dict(entry)
                 entry_copy["dealin_prob"] = round(dp, 4)
                 per_opp.append(entry_copy)

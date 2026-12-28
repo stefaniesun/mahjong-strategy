@@ -3,6 +3,12 @@
 const pct = (n,d=1) => n==null?"—":(n*100).toFixed(d)+"%";
 const fixed = (n,d=2) => n==null?"—":n.toFixed(d);
 const shanten = n => n==null?"—":n<0?"已成胡":n===0?"听牌":n+" 向听";
+const tileIdx = code => code ? ["W","T","B"].indexOf(code[1])*9 + (+code[0]-1) : -1;
+function knownVoidTilesFor(seat) {
+  const s = view.seats[seat];
+  if (!s || s.won || !s.void || !s.known_tiles?.length) return [];
+  return s.known_tiles.filter(t => t.endsWith(s.void));
+}
 const title = (name,hint="") => `<h3>${name}<small>${hint}</small></h3>`;
 const hint = text => `<p class="hint">${text}</p>`;
 function grid(head, rows,cls="") {
@@ -32,14 +38,32 @@ function choiceDetail() {
   const unreadySeats=ctx.endgame_enumeration?.proven_unready_seats || [];
   const risks=ctx.opponent_wait.map((w,i)=>{
     const isUnready=unreadySeats.includes(w.player_id);
-    return names[w.player_id]+" "+(isUnready?"0%（未听）":pct(c.defense.opponent_probabilities[i]));
+    const hasVoid=knownVoidTilesFor(w.player_id).length>0;
+    return names[w.player_id]+" "+(isUnready?"0%（未听）":hasVoid?"0%（握缺门）":pct(c.defense.opponent_probabilities[i]));
   }).join("　");
+  const e=ctx.endgame_enumeration;
+  const idx=tileIdx(c.action.tile);
+  let exactCostNote="";
+  if (e?.status==="complete" && idx>=0 && Array.isArray(e.expected_dealin_cost)) {
+    const totalProb=e.weighted_dealin_prob?.[idx] ?? 0;
+    const totalCost=e.expected_dealin_cost[idx] ?? 0;
+    const bySeatProb=e.dealin_by_seat || {};
+    const bySeatCost=e.expected_dealin_cost_by_seat || {};
+    const seatParts=view.seats.slice(1).filter(s=>!s.won).map(s=>{
+      const k=String(s.seat);
+      if (unreadySeats.includes(s.seat)) return `${names[s.seat]} 0%（未听）`;
+      const sp=bySeatProb[k]?.[idx] ?? 0;
+      const sc=bySeatCost[k]?.[idx] ?? 0;
+      return sc>0.005 ? `${names[s.seat]} ${pct(sp,1)} / ${fixed(sc,2)}分` : `${names[s.seat]} ${pct(sp,1)}`;
+    }).join("　");
+    exactCostNote=`<div class="exact-cost ${totalCost>0.005?"warn":"safe"}"><b>尾局精确炮损</b>　合计 ${pct(totalProb,1)}${totalCost>0.005?` · 期望失 <b>${fixed(totalCost,2)}</b> 分`:" · 0 分"}${seatParts?`<br><small>${seatParts}</small>`:""}</div>`;
+  }
   const trap=(ctx.endgame_enumeration?.pong_traps || []).filter(t=>t.tile===c.action.tile);
   const trapNote=trap.length
     ? `<div class="pong-warn">⚠ 喂碰进听：打出 ${tileName(c.action.tile)} 有 ${trap.map(t=>`${names[t.seat]} ${pct(t.prob,0)}${t.post_waits?.length?"（碰后听 "+t.post_waits.map(tileName).join("、")+"）":""}`).join("；")} 概率让未听牌对手碰牌直接进听。</div>`
     : "";
   return `<div class="detail"><b>${label(c.action)} 后</b>　${shanten(c.hand_shape.post_shanten)} · 进张 ${c.hand_shape.useful_live_count} 张
-    <p>${useful?.length?list(useful):"暂无有效进张"}</p><small>点炮估计　${risks||"—"}</small>${trapNote}${scoreDetail(c)}</div>`;
+    <p>${useful?.length?list(useful):"暂无有效进张"}</p><small>点炮估计　${risks||"—"}</small>${exactCostNote}${trapNote}${scoreDetail(c)}</div>`;
 }
 function compareSelection() {
   const alt=chosenCandidate() || byId(view.actual_action?.action_id);
@@ -58,7 +82,7 @@ function compareSelection() {
   } else {
     const delta=(alt.defense.multi_ron_probability-best.defense.multi_ron_probability)*100;
     difference=`向听 ${signed(alt.hand_shape.post_shanten-best.hand_shape.post_shanten)}，进张 ${signed(alt.hand_shape.useful_live_count-best.hand_shape.useful_live_count)} 张，点炮 ${signed(+delta.toFixed(2))} 个百分点`;
-    if (scoreOf(alt.action_id)) difference+=`，旧版评分 ${signed(+(scoreOf(alt.action_id).ev_score-scoreOf(best.action_id).ev_score).toFixed(4))}`;
+    if (scoreOf(alt.action_id)) difference+=`，战术基线分 ${signed(+(scoreOf(alt.action_id).ev_score-scoreOf(best.action_id).ev_score).toFixed(4))}`;
   }
   return `<div class="compare"><b>${replay?"实选":"已选"} ${name}</b><br>与建议相比，${difference}。</div>`;
 }
@@ -73,11 +97,9 @@ function reviewChecks() {
   if (c?.action.kind==="discard" && h.void_tile_count && !c.action.tile.endsWith(h.void_suit))
     issues.push(["bad_action",`建议打出后还剩 ${h.void_tile_count} 张定缺牌，需要清缺后才能胡。`]);
   if (ctx.strategy?.disagreement)
-    issues.push(["bad_action",`旧版规则建议${label(byId(ctx.strategy.legacy_action_id).action)}，新策略改为${label(c.action)}，请核对取舍。`]);
+    issues.push(["bad_action",`战术基线建议${label(byId(ctx.strategy.legacy_action_id).action)}，新策略改为${label(c.action)}，请核对取舍。`]);
   if (!ctx.strategy && candidates.some(x=>["win","self_win","rob_kong_win","pong","kong"].includes(x.action.kind)))
     issues.push(["missing_feature","碰、杠、胡与其他选择还未统一比较收益。"]);
-  if (view.swap_info)
-    issues.push(["missing_feature",`换给${names[view.swap_info.given_to]}的 ${list(view.swap_info.given)} 已记录，新底座余牌分布尚未用它约束持牌概率。`]);
   if (view.seats.slice(1).some(s=>s.melds.some(m=>!m.tiles.length)))
     issues.push(["missing_feature","旧快照缺少已宣告的杠牌牌面，余牌估计可能有误。"]);
   if (!ctx.strategy && view.phase==="swap_three")
@@ -117,13 +139,23 @@ function actionTable() {
   const order=scored?ctx.strategy.discards.map(r=>byId(r.action_id)):discards;
   const others=order.filter(c=>!ranked.includes(c.action_id));
   const fast=scored||ctx.big_hand_assist.reasons.includes("fast_win_draw_risk");
+  const e=ctx.endgame_enumeration;
+  const hasExact=e?.status==="complete" && Array.isArray(e.expected_dealin_cost) && Array.isArray(e.weighted_dealin_prob);
+  const dealinCell=c=>{
+    if (!hasExact) return pct(c.defense.multi_ron_probability,2);
+    const idx=tileIdx(c.action.tile);
+    const p=e.weighted_dealin_prob[idx] ?? 0;
+    const cost=e.expected_dealin_cost[idx] ?? 0;
+    if (p<=0 && cost<=0.005) return '<span class="exact-zero">0%</span>';
+    return pct(p,1)+(cost>0.005?`<span class="cost-tag">${fixed(cost,1)}分</span>`:"");
+  };
   const row=c=>[actionPreview(c),shanten(c.hand_shape.post_shanten),c.hand_shape.useful_live_count+" 张",
-    ...(fast?[pct(c.future.wall_draw_probability)]:[]),pct(c.defense.multi_ron_probability,2),
+    ...(fast?[pct(c.future.wall_draw_probability)]:[]),dealinCell(c),
     ...(scored?[fixed(scoreOf(c.action_id).ev_score)]:[])];
-  const head=["打出","牌型","进张",...(fast?["摸进率"]:[]),"点炮",...(scored?["旧评分"]:[])];
+  const head=["打出","牌型","进张",...(fast?["摸进率"]:[]),hasExact?"精确点炮":"点炮",...(scored?["战术分"]:[])];
   return title("弃牌对比",replay?"出牌前估算":"点牌面查看进张")+
     (first.length?grid(head,first.map(row),"scores"):"")+`<div id="choiceDetail">${choiceDetail()}</div>`+
-    (others.length?`<details><summary>${ranked.length?"其余":"全部"} ${others.length} 种弃牌 · ${scored?"按旧版顺序":"按牌序"}</summary>${grid(head,others.map(row),"scores")}</details>`:"");
+    (others.length?`<details><summary>${ranked.length?"其余":"全部"} ${others.length} 种弃牌 · ${scored?"按战术分顺序":"按牌序"}</summary>${grid(head,others.map(row),"scores")}</details>`:"");
 }
 function adviceHero() {
   const a=topPick()?.action;
@@ -213,6 +245,10 @@ function remainingPanel() {
     `<div class="rem-grid">${cells.join("")}</div>`;
 }
 const countText = n=>n.toLocaleString("zh-CN");
+function haidiBanner() {
+  if (view.phase!=="play" || view.finished || view.wall!==0) return "";
+  return `<div class="haidi-banner"><div><span class="badge-haidi">海底最后一打</span> <b>牌墙已空（0 张）</b></div><p>本步点炮计海底捞月 <b>+1 番翻倍</b>，后续无摸牌进张，仅计保叫 / 查叫与避炮收益。</p></div>`;
+}
 function unreadyBanner() {
   const e=ctx.endgame_enumeration;
   if (!e) return "";
@@ -338,7 +374,7 @@ function advicePanel() {
   const shape=title("我的牌型",h.tile_count+" 张暗牌")+metrics([["当前牌型",shanten(h.shanten)],["对子",h.pair_count+" 组"],["刻子",h.triplet_count+" 组"],["万 / 条 / 筒",h.suit_counts.join(" / ")]])+
     (h.ting_tiles.length?hint("听牌　"+list(h.ting_tiles)):"");
   const strategy=title("攻守判断",modes[s.recommended_mode])+metrics([["胡牌估计",pct(s.own_win_probability)],["进攻值",fixed(s.own_attack_value)],["对手威胁",fixed(s.opponent_threat_score)],["局面风险",pct(s.deal_in_risk)]]);
-  return adviceHero()+unreadyBanner()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
+  return adviceHero()+haidiBanner()+unreadyBanner()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
     (ctx.opening.length?strategy:"");
 }
 function pressure() {
@@ -356,14 +392,32 @@ function opponentsPanel() {
     const id=s.seat;
     const w=lookup("opponent_wait",id), b=lookup("opponent_hand_type",id), st=lookup("opponent_hand_structure",id), ev=lookup("opponent_discard_evidence",id);
     const isProvenUnready=!s.won && unreadySeats.includes(id);
-    const head=title(names[id]+(s.void?" · 缺"+suits[s.void]:"")+(isProvenUnready?' <span class="badge-unready">明确未听牌</span>':""),s.won?"已胡":"暗牌 "+s.hidden+" 张");
+    const knownTiles=s.known_tiles || [];
+    const knownVoidTiles=knownVoidTilesFor(id);
+    const holdsKnownVoid=!s.won && knownVoidTiles.length>0;
+    const confirmedUnready=isProvenUnready || holdsKnownVoid;
+    const badges=[
+      isProvenUnready?'<span class="badge-unready">明确未听牌</span>':"",
+      holdsKnownVoid?'<span class="badge-unready">握换出缺门 · 0%听</span>':""
+    ].filter(Boolean).join(" ");
+    const head=title(names[id]+(s.void?" · 缺"+suits[s.void]:"")+(badges?" "+badges:""),s.won?"已胡":"暗牌 "+s.hidden+" 张");
     if (s.won || !w) return head+hint("已退出本局后续决策。");
     const top=w.tile_probabilities.map((v,i)=>[ctx.tile_location[i].tile,v]).sort((a,b)=>b[1]-a[1]).slice(0,4);
     const retained=Object.values(suits).filter((_,i)=>ev.early_suit_retention[i]===1);
     const known=s.melds.filter(m=>!m.exposed&&m.tiles.length).map(m=>tileName(m.tiles[0])).join("、");
+    const passedTiles=[...new Set(ev.passed_since_tedashi || [])];
     const seatTraps=allTraps.filter(t=>t.seat===id);
     const seatIso=allIso.filter(x=>x.seat===id);
     const seatPure=(ctx.endgame_enumeration?.pure_suit_scenarios || []).filter(x=>x.seat===id);
+    const knownVoidNote=holdsKnownVoid
+      ? `<div class="unready-banner compact"><p>换出给${names[id]}的缺门牌 <b>${list(knownVoidTiles)}</b> 尚未打出，规则上确定未清缺（0% 听牌、0% 点炮）。</p></div>`
+      : "";
+    const knownChips=knownTiles.length
+      ? `<div class="opp-chip-row"><span class="opp-chip-label">已知仍持换牌</span>${knownTiles.map(t=>`<span class="opp-chip known">${tileName(t)}</span>`).join("")}</div>`
+      : "";
+    const passedChips=passedTiles.length
+      ? `<div class="opp-chip-row" title="最近一次手切或鸣牌后放过未胡的牌（含1/9端张过水筋推断）"><span class="opp-chip-label">同手已过水</span>${passedTiles.map(t=>`<span class="opp-chip safe">${tileName(t)}</span>`).join("")}</div>`
+      : "";
     const isoNote=seatIso.map(iso=>{
       const sName=suits[iso.suit];
       if (iso.pure_suit_status==="impossible_insufficient_tiles")
@@ -388,12 +442,12 @@ function opponentsPanel() {
           seatTraps.length ? `<div class="pong-warn">⚠ 防喂碰进听：打出 ${seatTraps.map(t=>`${tileName(t.tile)}（${pct(t.prob,0)}${t.post_waits?.length?" → 听 "+t.post_waits.map(tileName).join("、"):""}）`).join("、")} 会让该家碰牌直接进听。</div>` : ""
         }</div>`
       : "";
-    return head+unreadyNote+isoNote+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌",isProvenUnready?"0% · 未听":pct(w.tenpai_probability)],["换听",isProvenUnready?"0%":pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
+    return head+knownVoidNote+unreadyNote+isoNote+knownChips+passedChips+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌",confirmedUnready?"0% · 未听":pct(w.tenpai_probability)],["换听",confirmedUnready?"0%":pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
       grid(["花色","弃出","暗手占比","清一色倾向"],Object.values(suits).map((name,i)=>[name,ev.suit_counts[i],pct(st.suit_distribution[i]),pct(b.pure_suit[i])]))+
       hint(`手切 ${ev.tedashi_count} 次 · 摸切 ${ev.tsumogiri_count} 次 · 重复打出 ${ev.repeated_tile_count} 次`)+
       (retained.length && ev.discard_count>=4?hint(`前 ${Math.min(6,ev.discard_count)} 次出牌没有打过${retained.join("、")}。`):"")+
       hint(`对子 ${pct(st.pair_probability)}　刻子 ${pct(st.triplet_probability)}　顺子 ${pct(st.sequence_probability)}`)+
-      (!isProvenUnready && ev.discard_count?hint("可能听张　"+top.map(([c,v])=>tileName(c)+" "+pct(v)).join("　")):"");
+      (!confirmedUnready && ev.discard_count?hint("可能听张　"+top.map(([c,v])=>tileName(c)+" "+pct(v)).join("　")):"");
   });
   return hint("按公开弃牌和定缺估算。摸切按摸到后打出同种牌识别，无法区分同牌的不同副本。")+pressure()+data.join("");
 }
@@ -413,7 +467,7 @@ function tracePanel() {
   return enumerationPanel(true)+checkList()+title("输入与推断",ctx.contract_version)+
     metrics([["推断深度",t.depth+" 层"],["样本数",t.sample_count],["置信度",pct(t.confidence)],["重要性",fixed(imp.score)]])+
     hint("判断依据　"+imp.reasons.map(k=>reasons[k]||k).join("、"))+
-    hint(`已录入 ${snapshot.public.events.length} 个公开动作。${received?"已记录本人换入和换出。":"尚无换牌结果。"}`)+
+    hint(`已录入 ${snapshot.public.events.length} 个公开动作。${received?`已记录本人换入和换出（换给${names[received.given_to]}的 ${list(received.given)} 已纳入持牌与听口约束）。`:"尚无换牌结果。"}`)+
     title("建议来源与排序")+
     (ctx.strategy?strategyTrace():hint("当前建议由 decision_core 启发式规则生成。旧辅助器的综合评分和 v7 PPO 均未参与出牌排序。对手模型只负责另外三家的动作。")+
     (ctx.big_hand_assist.reasons.includes("clear_void_first")?hint("先清定缺花色。本次只推荐缺门牌，其他合法选择仍可展开比较。"):"")+
@@ -421,7 +475,7 @@ function tracePanel() {
       ctx.big_hand_assist.reasons.includes("fast_win_draw_risk")?
       "快胡先比较向听数。同向听时按「摸进率 − 2 × 点炮风险」从高到低排序，平分时优先进张多的牌。摸进率是有效牌在估计牌墙中的占比。":
       "弃牌先比较向听、点炮风险和路线偏好组成的代价，再比较未见进张数。响应动作单列。"))+
-    hint("推断采用启发式规则和有限候选枚举，概率尚未校准。速度、风险惩罚和评分为不同的模型指标。")+
+    hint("听牌、定缺势力、七对与牌河/换牌邻张风险均已完成离线强桌实证校准；残局支持精确组合枚举与番数加权炮损。速度、风险惩罚和评分为不同的模型指标。")+
     title("路线分解")+grid(["路线","速度","风险惩罚","期望分","评分"],ctx.big_hand_assist.routes.map(r=>[routes[r.route],fixed(r.speed_value,3),fixed(r.risk_penalty,3),fixed(r.expected_score,3),fixed(r.score_value,3)]))+
     title("尾局分析")+metrics([["估计听牌",fixed(e.likely_tenpai_opponents,1)+" 家"],["听张风险峰值",pct(e.max_wait_tile_risk)],["尾张压力",pct(e.last_tile_pressure)],["深入推断",e.deep_analysis_required?"需要":"未触发"]])+
     (snapshot.metadata.inference_steps.length?grid(["传播深度","最大位置变化","最大听张变化"],snapshot.metadata.inference_steps.map(x=>[x.depth,pct(x.max_location_delta,2),pct(x.max_wait_delta,2)])):"")+

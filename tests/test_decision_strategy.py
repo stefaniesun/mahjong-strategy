@@ -390,6 +390,13 @@ def test_play_analysis_applies_swap_floor_adj_neighbors_without_double_counting_
     # ADJ1 (5T) and ADJ2 (6T) get their calibrated boosts (~1.32x and ~1.30x)
     assert seat3_prob(analysis.danger, "5条") > seat3_prob(raw_danger, "5条") * 1.25
     assert seat3_prob(analysis.danger, "6条") > seat3_prob(raw_danger, "6条") * 1.25
+    # Verify structured risk_adjustments tags are recorded for UI surfacing
+    rec = recommend(snap)
+    by_action = {r["action_id"]: r for r in rec["discards"]}
+    adj_5t = by_action[parse_tile("5T").index].get("risk_adjustments") or []
+    adj_6t = by_action[parse_tile("6T").index].get("risk_adjustments") or []
+    assert any(a["seat"] == 3 and a["kind"] == "swap_floor_adj1" and a["factor"] > 1.2 for a in adj_5t)
+    assert any(a["seat"] == 3 and a["kind"] == "swap_floor_adj2" and a["factor"] > 1.2 for a in adj_6t)
 
 
 def test_haidi_last_wall_discard_preserves_dead_tenpai_and_doubles_dealin_loss():
@@ -435,6 +442,25 @@ def test_haidi_last_wall_discard_preserves_dead_tenpai_and_doubles_dealin_loss()
     snap_no_haidi = snapshot(game)
     opts_no_haidi = {o["tile"]: o for o in PlayAnalysis(assistant_view(snap_no_haidi.public)).discards()}
     assert opts["4筒"]["ev_exp_dealin_loss"] > opts_no_haidi["4筒"]["ev_exp_dealin_loss"] * 1.5
+
+
+def test_review_ui_static_assets_reflect_upgraded_engine():
+    from pathlib import Path
+
+    static_dir = Path(__file__).resolve().parents[1] / "decision_review" / "static"
+    analysis_js = (static_dir / "analysis.js").read_text(encoding="utf-8")
+    strategy_js = (static_dir / "strategy.js").read_text(encoding="utf-8")
+    analysis_css = (static_dir / "analysis.css").read_text(encoding="utf-8")
+    assert "尚未用它约束持牌概率" not in analysis_js
+    assert "概率尚未校准" not in analysis_js
+    assert "expected_dealin_cost" in analysis_js
+    assert "passed_since_tedashi" in analysis_js
+    assert "haidiBanner" in analysis_js
+    assert "握换出缺门" in analysis_js
+    assert "risk_adjustments" in strategy_js
+    assert "战术基线分" in strategy_js
+    assert ".haidi-banner" in analysis_css and ".exact-cost" in analysis_css and ".adj-chip" in analysis_css
+
 
 
 
