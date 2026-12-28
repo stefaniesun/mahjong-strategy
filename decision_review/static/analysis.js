@@ -478,7 +478,12 @@ function advicePanel() {
       pureSuitMonitorPanel()+remainingPanel()+(view.phase==="play"?pressure()+routePanel():"");
   }
   if (view.finished) return `<div class="hero"><b>本局结算</b><div class="line"><strong>${signed(view.seats[0].score)} 分</strong></div>选择牌局记录中的任一步，可回看当时的手牌和建议。</div>`+
-    title("四家得分")+grid(["玩家","胡牌情况","本局","累计"],view.seats.map(s=>[names[s.seat],s.won?s.win.how+" "+tileName(s.win.tile):"未胡",signed(s.score),signed(view.totals[s.seat])]));
+    title("四家得分")+grid(["玩家","牌型 / 胡牌","本局","累计"],view.seats.map(s=>[
+      names[s.seat],
+      (s.won?s.win.how+" "+tileName(s.win.tile)+(s.settlement_pattern?" · "+s.settlement_pattern:""):(s.settlement_pattern||"未胡")),
+      signed(s.score),
+      signed(view.totals[s.seat])
+    ]));
   const h=ctx.own_hand_structure,s=ctx.strategy_context;
   const shape=title("我的牌型",h.tile_count+" 张暗牌")+metrics([["当前牌型",shanten(h.shanten)],["对子",h.pair_count+" 组"],["刻子",h.triplet_count+" 组"],["万 / 条 / 筒",h.suit_counts.join(" / ")]])+
     (h.ting_tiles.length?hint("听牌　"+list(h.ting_tiles)):"");

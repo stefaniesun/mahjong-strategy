@@ -724,13 +724,16 @@ function showResult() {
   const v = view;
   const rows = [0, 1, 2, 3].map(i => {
     const s = v.seats[i];
-    const hand = (s.hand || []).slice().sort((a, b) => SUIT_ORDER[a.slice(-1)] * 10 + +a.slice(0, -1) - SUIT_ORDER[b.slice(-1)] * 10 - +b.slice(0, -1));
+    const rawHand = s.revealed_hand || s.hand || [];
+    const hand = rawHand.slice().sort((a, b) => SUIT_ORDER[a.slice(-1)] * 10 + +a.slice(0, -1) - SUIT_ORDER[b.slice(-1)] * 10 - +b.slice(0, -1));
     if (s.win?.how === '自摸' && hand.includes(s.win.tile)) hand.splice(hand.indexOf(s.win.tile), 1);
     const melds = s.melds.map(m => `<span class="sep"></span>${tileHtml(m.tile, 'mini').repeat(m.kind === 'kong' ? 4 : 3)}`).join('');
     const win = s.win ? `<span class="sep"></span>${s.win.tile ? tileHtml(s.win.tile, 'mini won-tile') : ''}<span style="margin-left:6px;color:#ff8a70">${esc(s.win.how)}</span>` : '';
+    const pat = s.settlement_pattern ? `<span class="res-pat">${esc(s.settlement_pattern)}</span>` : '';
     const aiTag = s.ai_tag ? `<small style="color:#ffd36a;margin-left:4px">[${esc(s.ai_tag)}]</small>` : '';
+    const tilesHtml = hand.length ? hand.map(c => tileHtml(c, 'mini')).join('') : (i ? '<span class="private-hand">暗手未公开</span>' : '');
     return `<div class="res-row"><div class="nm">${esc(s.name)}${v.dealer === i ? ' <span class="badge-dealer">庄</span>' : ''}${aiTag}<small>${s.void ? '缺' + SUIT_CN[s.void] : ''}</small></div>
-  <div class="res-tiles">${i ? '<span class="private-hand">暗手未公开</span>' : hand.map(c => tileHtml(c, 'mini')).join('')}${melds}${win}</div>
+  <div class="res-tiles">${tilesHtml}${melds}${win}${pat}</div>
   <div class="delta ${cls(s.score)}">${signed(s.score)}</div><div class="tot">累计 <b class="${cls(s.total)}">${signed(s.total)}</b></div></div>`;
   }).join('');
   const anyWin = v.seats.some(s => s.won);

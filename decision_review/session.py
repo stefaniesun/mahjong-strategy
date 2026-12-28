@@ -19,7 +19,9 @@ from decision_strategy.endgame import enumerate_endgame
 from engine.actions import Action, ActionKind
 from engine.config import RuleConfig
 from engine.fan_calc import WinContext, calculate_fan
-from engine.tiles import parse_tile
+from engine.hand import Hand
+from engine.tiles import parse_tile, tile_to_str
+from engine.ting_check import ting_tiles
 from play.session import GameSession, HUMAN, action_to_dict, next_actor
 from state.action_space import action_to_index
 
@@ -98,6 +100,51 @@ def _wait_fans(snapshot: DecisionSnapshot, rules: RuleConfig) -> dict[str, dict[
             result[discard][code] = calculate_fan(hand, WinContext(), rules).fan
             hand.remove(tile)
     return result
+
+
+_PATTERN_NAMES = {
+    "seven_pairs": "七对",
+    "jin_gou_diao": "金钩钓",
+    "all_pongs": "对对胡",
+    "ping_hu": "平胡",
+    "pure_suit": "清一色",
+    "after_kong": "杠上花",
+    "robbing_kong": "抢杠",
+    "haidi": "海底",
+}
+
+
+def _settlement_pattern(state: Any, seat: int, rules: RuleConfig) -> str:
+    hand = state.hands[seat]
+    void = state.void_suits[seat]
+    if state.won[seat]:
+        rec = state.win_records[seat]
+        trial = Hand(counts=list(hand.counts), melds=list(hand.melds))
+        if rec is not None and rec.tile is not None and rec.kind != "self_draw":
+            trial.add(rec.tile)
+        try:
+            res = calculate_fan(
+                trial,
+                WinContext(
+                    self_draw=bool(rec and rec.kind == "self_draw"),
+                    robbing_kong=bool(rec and rec.kind == "rob_kong"),
+                ),
+                rules,
+            )
+            roots = res.patterns.count("root")
+            names = [_PATTERN_NAMES[p] for p in res.patterns if p in _PATTERN_NAMES]
+            if roots == 1:
+                names.append("带根")
+            elif roots > 1:
+                names.append(f"带{roots}根")
+            pat = " · ".join(names) if names else "胡牌"
+            return f"{pat}（{res.fan}番）"
+        except Exception:
+            return "胡牌"
+    waits = sorted(ting_tiles(hand, void), key=lambda t: t.index)
+    if waits:
+        return "听 " + "、".join(label(tile_to_str(t)) for t in waits[:6])
+    return "未听牌"
 
 
 def _records(path: Path):
@@ -208,13 +255,17 @@ class DecisionReviewSession:
             view["events"].append(item)
         for player in snapshot.public.players:
             seat = player.player_id
-            view["seats"].append({
+            seat_entry = {
                 "seat": seat, "score": player.score.value, "void": player.void_suit.value,
                 "won": player.won.value, "win": base["seats"][seat]["win"],
                 "known_tiles": base["seats"][seat]["known_tiles"],
                 "hidden": player.concealed_count.value, "river": list(player.river.value),
                 "melds": [m.to_dict() for m in player.melds.value],
-            })
+            }
+            if self.state.finished:
+                seat_entry["revealed_hand"] = base["seats"][seat]["hand"] or []
+                seat_entry["settlement_pattern"] = _settlement_pattern(self.state, seat, session.game.config)
+            view["seats"].append(seat_entry)
         opening = compare_openings(snapshot)
         enumeration = enumerate_endgame(snapshot.public)
         strategy = recommend(snapshot, openings=opening, endgame=enumeration)

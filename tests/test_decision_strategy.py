@@ -522,6 +522,34 @@ def test_two_shanten_lookahead_preserves_independent_pair_over_narrow_collapse()
     assert no_2sh["7万"]["ev_score"] > no_2sh["9万"]["ev_score"]
 
 
+def test_decision_review_settlement_reveals_all_hands_and_patterns_only_after_finish(tmp_path):
+    session = DecisionReviewSession(RulePolicy(), ai_name="rule", log_dir=tmp_path, rng_seed=1)
+    opening = session.view()
+    for seat in opening["view"]["seats"][1:]:
+        assert "hand" not in seat
+        assert "revealed_hand" not in seat
+        assert "settlement_pattern" not in seat
+    for _ in range(100):
+        data = session.view()
+        if data["view"]["finished"]:
+            break
+        for seat in data["view"]["seats"][1:]:
+            assert "revealed_hand" not in seat
+        ctx = data["review_context"]
+        actions = ctx["candidate_table"]["candidates"]
+        ids = [item["action_id"] for item in actions]
+        aid = (ctx["recommended_action_ids"] or ids)[0]
+        session.act(data["view"]["position_id"], aid)
+    final = session.view()
+    assert final["view"]["finished"]
+    for seat in final["view"]["seats"]:
+        assert isinstance(seat["revealed_hand"], list) and len(seat["revealed_hand"]) >= 1
+        assert isinstance(seat["settlement_pattern"], str) and seat["settlement_pattern"]
+    for seat in final["view"]["seats"][1:]:
+        assert "hand" not in seat
+
+
+
 
 
 
