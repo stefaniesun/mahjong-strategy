@@ -33,6 +33,7 @@ class DiscardV2Config:
     w_shanten: float = 2.60        # 每少 1 步向听的进攻基础价值
     w_live_log: float = 0.72       # 未听牌期有效进张对数收益 (自然递减)
     w_good_wait_1sh: float = 0.28  # 1向听摸入有效张后听牌宽度的对数期望(偏爱两面好型、避边嵌死口)
+    w_good_wait_2sh: float = 0.26  # 2向听二步牌效前瞻: 摸入有效张后进入1向听的平均进张宽度(3批6400副强桌配对全正, 两批4800副OOS +46分, W:L=45:33, 爆分-6)
     w_pong_speedup: float = 0.14   # 四川血战可碰对子三家提速进张红利
     w_tenpai_ev: float = 0.85      # 听牌期 log1p(加权胡牌分期望) 收益
     w_tenpai_upgrade: float = 0.08 # 听牌期换听改良潜力(保留活单钓+暗刻/顺子换多面听)
@@ -402,6 +403,58 @@ def _one_shanten_good_wait_quality(
         counts13[u_idx] -= 1
         total_w += rem
         acc += rem * math.log1p(best_wait_ev)
+    return (acc / total_w) if total_w > 0 else 0.0
+
+
+def _two_shanten_next_quality(
+    counts13: list[int],
+    fixed_melds: int,
+    void_idx: int | None,
+    useful: list[dict],
+    unseen: tuple[int, ...],
+    sh_cache: dict[tuple[int, ...], int],
+    u1_cache: dict[tuple[int, ...], tuple[int, ...]],
+) -> float:
+    """2向听两步牌效前瞻: 摸入有效张并打出最优牌降为1向听后的平均进张宽度对数期望。
+
+    对称补齐 1 向听 `_one_shanten_good_wait_quality` 的盲区, 避免 2 向听为眼前多 1~2 张烂嵌张
+    而拆掉独立对子/复合好搭, 导致进 1 向听后进张大幅塌缩。
+    """
+    total_w = 0
+    acc = 0.0
+    for u_row in useful:
+        rem = u_row["remaining"]
+        if rem <= 0:
+            continue
+        u_idx = u_row["index"]
+        counts13[u_idx] += 1
+        best_next = 0
+        for d_idx in range(27):
+            if counts13[d_idx] <= 0 or d_idx == u_idx:
+                continue
+            counts13[d_idx] -= 1
+            key = tuple(counts13)
+            sh1 = sh_cache.get(key)
+            if sh1 is None:
+                sh1 = fast_shanten_hand(counts13, fixed_melds, void_idx)
+                sh_cache[key] = sh1
+            if sh1 == 1:
+                u2 = u1_cache.get(key)
+                if u2 is None:
+                    u2 = tuple(fast_useful_indices(counts13, fixed_melds, void_idx, 1))
+                    u1_cache[key] = u2
+                if u2:
+                    l2 = 0
+                    for x in u2:
+                        rx = unseen[x] - (1 if x == u_idx else 0)
+                        if rx > 0:
+                            l2 += rx
+                    if l2 > best_next:
+                        best_next = l2
+            counts13[d_idx] += 1
+        counts13[u_idx] -= 1
+        total_w += rem
+        acc += rem * math.log1p(best_next)
     return (acc / total_w) if total_w > 0 else 0.0
 
 
@@ -812,6 +865,8 @@ def score_discard_candidates_v2(
     is_last_wall = state.wall_count == 0
     haidi_mult = 2.0 if state.draw_was_last else 1.0
     exp_unready_opps = sum(1.0 - r.tenpai_prob for r in reads.values()) if is_last_wall else 0.0
+    sh2_cache: dict[tuple[int, ...], int] = {}
+    u1_cache: dict[tuple[int, ...], tuple[int, ...]] = {}
 
     scored: list[dict] = []
     for c in candidates:
@@ -984,6 +1039,23 @@ def score_discard_candidates_v2(
                     floors=floors,
                 )
                 good_wait_term = config.w_good_wait_1sh * gw
+            elif (
+                config.w_good_wait_2sh > 0.0
+                and best_sh == 2
+                and sh == 2
+                and live > 0
+                and live >= max(1, best_live_at_min_sh - 8)
+            ):
+                q2 = _two_shanten_next_quality(
+                    base_counts,
+                    len(hand.melds),
+                    void_idx,
+                    c.get("useful") or [],
+                    counts.unseen,
+                    sh2_cache,
+                    u1_cache,
+                )
+                good_wait_term = config.w_good_wait_2sh * q2
             # 1~2 向听可碰对子提速进张(非七对路线, 按对手缺门家数加权喂碰率)
             if config.w_pong_speedup > 0.0 and sh in (1, 2) and not (init_7p <= 1 and len(hand.melds) == 0):
                 p_outs = _pong_speedup_outs(

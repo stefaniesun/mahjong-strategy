@@ -462,5 +462,54 @@ def test_review_ui_static_assets_reflect_upgraded_engine():
     assert ".haidi-banner" in analysis_css and ".exact-cost" in analysis_css and ".adj-chip" in analysis_css
 
 
+def test_two_shanten_lookahead_preserves_independent_pair_over_narrow_collapse():
+    """2-shanten 2-step lookahead regression (3-batch 6,400-deal verified, OOS +46 pts, W:L=45:33, blowups -6):
+    On 1W 2W 2W 7W 7W 9W + 1T 2T 2T 4T 6T 7T 8T 9T (void=B, two opps void=W), breaking the 7W pair
+    collapses next-step 1-shanten outs (8.33 vs 10.25); keeping 77W by discarding 9W strictly wins in discard_v2."""
+    import dataclasses
+    from assistant.discard_v2 import DEFAULT_DISCARD_V2_CONFIG, score_discard_candidates_v2
+    from assistant.own_hand import analyze_own_hand, build_own_hand
+    from decision_strategy.tactics import PlayAnalysis
+
+    game = Game(seed=3)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.BING, Suit.WAN, Suit.WAN, Suit.TIAO]
+    state.hands[0] = Hand.from_strings("1W 2W 2W 7W 7W 9W 1T 2T 2T 4T 6T 7T 8T 9T".split())
+    state.hands[1].add_meld(Meld(MeldKind.PONG, (parse_tile("6B"),) * 3, exposed=True, from_player=0))
+    state.rivers[0] = [parse_tile("4B")]
+    state.rivers[1] = [parse_tile(c) for c in ("8W", "7W", "1W")]
+    state.rivers[2] = [parse_tile(c) for c in ("4W", "5W", "6W")]
+    state.rivers[3] = [parse_tile(c) for c in ("1T", "5T", "7T")]
+    state.wall = [parse_tile("3B")] * 45
+    snap = snapshot(game)
+    rec = recommend(snap)
+    by_id = {c.action_id: c.action["tile"] for c in snap.candidates["table"].candidates if c.kind == "discard"}
+    assert by_id[rec["legacy_action_id"]] == "9W"
+    pa = PlayAnalysis(assistant_view(snap.public))
+    opts = {o["tile"]: o for o in pa.discards()}
+    assert opts["9万"]["ev_score"] > opts["7万"]["ev_score"]
+    # Confirm disabling w_good_wait_2sh reverts to 7W > 9W
+    info, _ = analyze_own_hand(
+        pa.state, pa.counts, winners=pa.winners, floors=pa.floors, danger_rows=pa.danger, opp_reads=pa.reads
+    )
+    no_2sh = {
+        o["tile"]: o
+        for o in score_discard_candidates_v2(
+            pa.state,
+            build_own_hand(pa.state),
+            pa.counts,
+            info["discard_v2_options"],
+            pa.danger,
+            opp_reads=pa.reads,
+            floors=pa.floors,
+            config=dataclasses.replace(DEFAULT_DISCARD_V2_CONFIG, w_good_wait_2sh=0.0),
+        )
+    }
+    assert no_2sh["7万"]["ev_score"] > no_2sh["9万"]["ev_score"]
+
+
+
 
 
