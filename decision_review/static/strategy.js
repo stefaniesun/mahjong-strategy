@@ -20,6 +20,12 @@ function modelPanel() {
     const delta=(a,b)=>pct(a,2)+" → "+pct(b,2);
     return compare+`<div class="reason">旧版前两名评分相差 ${fixed(s.arbitration.gap,4)}，向听相同。新底座估计摸进率 ${delta(reference.future.wall_draw_probability,current.future.wall_draw_probability)}，点炮风险 ${delta(reference.defense.multi_ron_probability,current.defense.multi_ron_probability)}。</div>`;
   }
+  if (s.disagreement && (s.arbitration?.reason==="exact_endgame_avoid_pong_tenpai" || s.arbitration?.reason==="pure_suit_avoid_pong_tenpai")) {
+    return compare+`<div class="reason">尾局推演发现旧版首选 ${label(reference.action)} 会喂未听牌对手碰牌进听（破坏查叫），改打同向听安全张 ${label(current.action)}。</div>`;
+  }
+  if (s.disagreement && ["exact_endgame_zero_risk","exact_endgame_risk_reduction","exact_endgame_dead_wait_safety","exact_endgame_dominance","isolated_pure_suit_defense"].includes(s.arbitration?.reason)) {
+    return compare+`<div class="reason">尾局精确推演调整首选：由 ${label(reference.action)} 改为风险更优的 ${label(current.action)}。</div>`;
+  }
   if (s.tactics.length && !s.discards.length)
     return compare+hint(simple?"简化版只给出放弃特殊操作后的弃牌参考。":"简化版未对本次响应做选择。");
   return compare;
@@ -35,8 +41,45 @@ function tacticPanel() {
         ["过",shanten(row.sh_no),row.live_no,fixed(row.pass_ev,3)],
         ["碰后打 "+esc(row.best_discard),shanten(row.sh_yes),row.live_yes,fixed(row.pong_ev,3)]
       ])+hint("碰后弃牌风险 "+pct(row.discard_risk)+"。综合判断另计碰牌后的出牌次序和手牌灵活性。");
+      if (row.endgame_pong) {
+        const p=row.endgame_pong;
+        const optRows=(p.options||[]).map(o=>[
+          "打 "+tileName(o.discard),
+          pct(o.imm_dealin_prob,1),
+          o.keeps_tenpai?(o.waits?.length?o.waits.map(tileName).join("、"):"听牌"):"未听",
+          pct(o.lose_prob,1),
+          fixed(o.ev,2)
+        ]);
+        info+=metrics([
+          ["过牌期望",fixed(p.pass_ev,2)],
+          ["碰牌期望",fixed(p.pong_ev,2)],
+          ["输牌率对比",pct(p.pass_lose_prob,0)+"→"+pct(p.pong_lose_prob,0)],
+          ["扣炮保听率",pct(p.pass_hold_safe_prob,0)+"→"+pct(p.pong_hold_safe_prob,0)]
+        ])+(optRows.length
+          ? `<details ${row.endgame_override?"open":""}><summary>尾局碰牌精确推演（差值 ${p.delta_ev>=0?"+":""}${fixed(p.delta_ev,2)} 分）</summary>${grid(["碰后弃牌","即时点炮","听口","总输牌率","期望分"],optRows,"scores")}</details>`
+          : "");
+      }
     } else if (row.kind) {
       info=hint(`不杠 ${shanten(row.before)}，杠后补摸前 ${shanten(row.after)}。`);
+      if (row.endgame_kong) {
+        const k=row.endgame_kong;
+        const planRows=(k.draw_plan||[]).map(p=>[
+          tileName(p.draw),
+          pct(p.prob,1),
+          p.outcome==="win"?"杠上开花":(p.best_discard?"打 "+tileName(p.best_discard):"—"),
+          p.outcome==="win"?"直接自摸":p.outcome==="tenpai"?(p.waits?.length?p.waits.map(tileName).join("、"):"听牌"):"未听",
+          pct(p.dealin_prob,1)
+        ]);
+        const openPlan=k.next_draw_zimo_prob>=0.45 || row.endgame_override;
+        info+=metrics([
+          ["下巡对手自摸",pct(k.next_draw_zimo_prob,0)],
+          ["杠后安全保听",pct(k.post_kong_safe_tenpai_prob,0)],
+          ["杠上开花",pct(k.kong_win_prob,0)],
+          ["抢杠风险",pct(k.rob_kong_prob,0)]
+        ])+(planRows.length
+          ? `<details ${openPlan?"open":""}><summary>尾局杠后补摸推演（共 ${planRows.length} 种摸牌）</summary>${grid(["补摸","概率","安全应对","听口","点炮"],planRows,"scores")}</details>`
+          : "");
+      }
     } else if (row.ev) {
       info=hint(`直接胡 ${fixed(row.ev.ev_win)} 分，过牌估计 ${fixed(row.ev.ev_pass)} 分。`);
     }
@@ -57,6 +100,8 @@ function strategyReason(c) {
     const h=ctx.own_hand_structure;
     const why=s.arbitration.reason==="clear_void"
       ? `优先清缺。手里还有 ${h.void_tile_count} 张${suits[h.void_suit]}，${h.void_tile_count===1?"打出即可清完":"清完才能胡牌"}。`
+      : s.disagreement && s.arbitration.reason==="exact_endgame_avoid_pong_tenpai"
+      ? "尾局防喂碰进听：避开会让未听牌对手碰牌进听的弃牌，保住查叫。"
       : score.ev_push ? "保留清一色机会。" : s.disagreement ? "两张牌评分接近，新底座调整了首选。" : "";
     return why+`打出后 ${shanten(c.hand_shape.post_shanten)}，未见进张 ${c.hand_shape.useful_live_count} 张，估计摸进率 ${pct(c.future.wall_draw_probability,2)}，点炮风险 ${pct(c.defense.multi_ron_probability,2)}。`;
   }
@@ -98,7 +143,14 @@ function strategyTrace() {
     core_dominance:"次选在当前攻守方向上有优势，且另一项没有变差。",
     preserve_triplet_kong:"旧版首选会拆掉三张暗刻。替代牌向听相同，摸进率和点炮风险没有明显变差，因此保留潜在暗杠机会。",
     single_way_big_hand:"只有一条高价值大牌路线达到可执行门槛。路线收益按本局番数换算为结算分，并计入三家缺门带来的供牌增益。",
-    single_way_big_hand_wait_priority:"单行道目标花色已经保留，随后按听牌张数、摸进率和点炮风险比较同花色弃牌。"
+    single_way_big_hand_wait_priority:"单行道目标花色已经保留，随后按听牌张数、摸进率和点炮风险比较同花色弃牌。",
+    exact_endgame_zero_risk:"尾局精确枚举发现原首选存在高点炮风险，改打同向听 0% 点炮安全张。",
+    exact_endgame_risk_reduction:"尾局精确枚举发现同向听次选大幅降低点炮风险。",
+    exact_endgame_avoid_pong_tenpai:"尾局精确枚举发现原首选会喂未听牌对手碰牌直接进听（破坏查叫），改打同向听不喂碰的安全张。",
+    pure_suit_avoid_pong_tenpai:"疑似清一色条件推演发现对手若为清一色则必无叫，且原首选会喂碰进听，改打不喂碰的同向听安全张。",
+    isolated_pure_suit_defense:"单花色隔离/疑似清一色推演发现原首选命中 3 番以上高危清一色炮张，改打同向听且进张不降的安全张。",
+    exact_endgame_dead_wait_safety:"尾局精确枚举下，首选与备选均为 0% 摸胡的保叫死听，直接改打精确点炮风险更低的安全张。",
+    exact_endgame_dominance:"尾局精确枚举下，次选在速度与安全两项上严格帕累托占优。"
   };
   const rules={
     swap_v2:"按换入牌组合估算向听、有效张、清缺负担及清一色潜力，再计入送牌代价。",

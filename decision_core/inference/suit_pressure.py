@@ -53,9 +53,112 @@ class SuitPressureTable:
         return {item.suit: item.to_dict() for item in self.suits}
 
 
+def _player_discard_events(public: PublicGameState, player: PublicPlayerState) -> list[tuple[str, str | None]]:
+    """Chronological `(tile, mode)` discards for `player` from public events (fallback to river)."""
+    ev_discards = [
+        (e.tile, e.mode)
+        for e in public.events
+        if e.kind == "discard" and e.player_id == player.player_id and e.tile
+    ]
+    river = tuple(player.river.value or ()) if player.river.value is not None else ()
+    if len(ev_discards) >= len(river):
+        return ev_discards
+    return [(t, None) for t in river]
+
+
+def _midgame_flush_pressure(
+    public: PublicGameState,
+    player: PublicPlayerState,
+    suit_code: str,
+    *,
+    remaining_count: int,
+    active_void_count: int,
+    table_suit_releases: int,
+    table_total_releases: int,
+) -> float:
+    """Calibrated mid-game flush likelihood combining P01-B (OOS ROC 0.864) and 5 public signals:
+      1. Non-void discard asymmetry (excludes early dingque clearings from denominator);
+      2. Same-suit meld reinforcement vs cross-suit meld structural cap (preserving active
+         non-void ordering above void_suit for downstream hand_structure.suit_distribution);
+      3. Pool conservation impossibility (`remaining_count < concealed_count -> 0.0`)
+         and abnormal table hoarding when >=2 opponents are void in this suit;
+      4. Hand-discarded (`tedashi`) middle tiles (3..7) in the non-target non-void suit;
+      5. Early middle-tile release penalty vs mild late terminal-only adjustment penalty.
+    """
+    if player.relative_position == 0 or bool(player.won.value):
+        return 0.5
+    void = player.void_suit.value if player.void_suit.status is not ObservationStatus.UNKNOWN else None
+    if void == suit_code:
+        return 0.05
+
+    concealed = int(player.concealed_count.value or 0) if player.concealed_count.value is not None else 0
+    if concealed > 0 and remaining_count < concealed:
+        return 0.0
+
+    melds = player.melds.value or ()
+    meld_suits = [m.tiles[0][-1] for m in melds if m.tiles]
+    m_s = sum(1 for s in meld_suits if s == suit_code)
+    m_other = sum(1 for s in meld_suits if s != suit_code)
+
+    discards = _player_discard_events(public, player)
+    # Exclude void-suit discards so early dingque clearing never distorts flush reads.
+    non_void = [(t, mode) for t, mode in discards if void is None or t[-1] != void]
+    target_discards = [(pos, t, mode) for pos, (t, mode) in enumerate(non_void) if t[-1] == suit_code]
+    other_discards = [(pos, t, mode) for pos, (t, mode) in enumerate(non_void) if t[-1] != suit_code]
+
+    n_target = len(target_discards)
+    n_other = len(other_discards)
+
+    if m_other > 0:
+        # Pure suit in `suit_code` is structurally impossible once another suit is melded.
+        # Keep a small non-zero value above void_suit (0.05) so downstream suit_distribution
+        # still distinguishes active non-void suits from the void suit.
+        return max(0.06, min(0.18, 0.12 + 0.025 * min(2, m_s) - 0.015 * min(4, n_target)))
+
+    other_tedashi_mid = sum(
+        1 for _, t, mode in other_discards
+        if mode == "tedashi" and "3" <= t[0] <= "7"
+    )
+    target_early_mid = sum(
+        1 for pos, t, _ in target_discards
+        if pos < 6 and "3" <= t[0] <= "7"
+    )
+    late_single_terminal = (
+        n_target == 1
+        and n_other >= 4
+        and target_discards[0][0] >= 4
+        and target_discards[0][1][0] in {"1", "9"}
+    )
+
+    # When void_suit is unknown, discards outside `suit_code` mix two suits (one likely void).
+    eff_other = float(n_other) if void is not None else 0.5 * float(n_other)
+    other_weight = 0.72 if n_target == 0 else 0.42
+    target_pen = 0.25 if late_single_terminal else (0.85 * min(5.0, float(n_target)) + 0.20 * min(2, target_early_mid))
+    hoard_bonus = 0.0
+    if active_void_count >= 2 and table_total_releases >= 12 and n_target == 0:
+        suit_flow_rate = table_suit_releases / float(table_total_releases)
+        if suit_flow_rate < 0.18:
+            hoard_bonus = 0.28
+
+    logit = (
+        -1.15
+        + other_weight * min(5.5, eff_other)
+        - target_pen
+        + 0.95 * min(3.5, float(m_s))
+        + 0.18 * min(3, other_tedashi_mid)
+        + hoard_bonus
+    )
+    return max(0.0, min(0.98, _sigmoid(logit)))
+
+
 def infer_suit_pressure(public: PublicGameState) -> SuitPressureTable:
     own = next(player for player in public.players if player.relative_position == 0)
     active = [player for player in public.players if not bool(player.won.value)]
+    table_total_releases = sum(
+        len(player.river.value or ())
+        for player in public.players
+        if player.river.value is not None
+    )
     pressures: list[SuitPressure] = []
     discards_by_player = {
         player.player_id: _player_discards(public, player)
@@ -80,6 +183,11 @@ def infer_suit_pressure(public: PublicGameState) -> SuitPressureTable:
             if player.void_suit.status is not ObservationStatus.UNKNOWN
         )
         active_non_void_count = len(active) - active_void_count
+        table_suit_releases = sum(
+            sum(tile[-1] == suit_code for tile in (player.river.value or ()))
+            for player in public.players
+            if player.river.value is not None
+        )
         release_rates: list[float] = []
         retention: list[float] = []
         player_pressure: list[float] = []
@@ -90,13 +198,14 @@ def infer_suit_pressure(public: PublicGameState) -> SuitPressureTable:
             release_rate = releases / total if total else 0.0
             release_rates.append(release_rate)
             retention.append(1.0 - release_rate if total else 0.5)
-            void = player.void_suit.value if player.void_suit.status is not ObservationStatus.UNKNOWN else None
-            pressure = _compute_player_flush_pressure(
-                player=player,
-                suit_code=suit_code,
-                void_suit=void,
-                discards=discards,
-                meld_suits=meld_suits_by_player[player.player_id],
+            pressure = _midgame_flush_pressure(
+                public,
+                player,
+                suit_code,
+                remaining_count=remaining_count,
+                active_void_count=active_void_count,
+                table_suit_releases=table_suit_releases,
+                table_total_releases=table_total_releases,
             )
             player_pressure.append(pressure)
         release_rate = (sum(release_rates) - release_rates[own.player_id]) / 3.0

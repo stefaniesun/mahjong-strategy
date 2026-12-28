@@ -498,21 +498,13 @@ def test_endgame_expected_dealin_cost_distinguishes_pure_suit_from_ping_hu():
     """P19-A (Lao Hu p19 07:19 motif): when two discards have EQUAL 100% deal-in probability,
     one into a pure-suit giant hand (2T -> seat 2 pure TIAO, 4 pts) and one into a mixed ping-hu
     small hand (2W -> seat 1 mixed W+T, 1 pt), expected_dealin_cost strictly ranks 2T >> 2W."""
-    # Hero holds 2W and 2T among 14 tiles.
-    h0 = Hand.from_strings(["2W", "2T", "4W", "5W", "6W", "7W", "7W", "8W", "8W", "9W", "9W", "4T", "4T", "4T"])
-    # Seat 1 (mixed, void B): 3 melds (3W, 6W, 8T) + concealed [1W, 3W? -> use 1W, 3W unavailable if 3W ponged -> use 1W, 3W? 3W has 4th copy!]
-    # Better: Seat 1 melds = (4W? used), use (7W? used), keep clean distinct ranks:
-    # Seat 1 melds: (6W, 8T, 9T? no 9T for seat 2) -> (6B? void B -> W/T only: 6W, 8W? used -> put BING in h0!)
     h0 = Hand.from_strings(["2W", "2T", "4B", "5B", "6B", "7B", "7B", "8B", "8B", "9B", "9B", "4T", "4T", "4T"])
-    # Seat 1 (mixed W+T, void B): 3 melds (5W, 6W, 8T) + concealed [1W, 3W, 7W, 7W] -> kanchan wait on 2W (ping_hu = 0 fan = 1 pt!)
     h1 = Hand.from_strings(["1W", "3W", "7W", "7W"])
     for code in ("5W", "6W", "8T"):
         h1.add_meld(Meld(MeldKind.PONG, (parse_tile(code),) * 3, exposed=True))
-    # Seat 2 (PURE TIAO, void W): 3 TIAO melds (5T, 6T, 7T) + concealed [1T, 3T, 9T, 9T] -> kanchan wait on 2T (pure_suit = 2 fan = 4 pts!)
     h2 = Hand.from_strings(["1T", "3T", "9T", "9T"])
     for code in ("5T", "6T", "7T"):
         h2.add_meld(Meld(MeldKind.PONG, (parse_tile(code),) * 3, exposed=True))
-    # Seat 3 already won
     h3 = Hand.from_strings(["6B"])
     for code in ("1B", "2B", "3B", "5B"):
         h3.add_meld(Meld(MeldKind.PONG, (parse_tile(code),) * 3, exposed=True))
@@ -525,9 +517,7 @@ def test_endgame_expected_dealin_cost_distinguishes_pure_suit_from_ping_hu():
         for m in hand.melds:
             for t in m.tiles:
                 rest.remove(t)
-    rest.remove(parse_tile("6B"))  # seat 3's winning tile
-    # Wall has 2 BING tiles (void for seat 1, and seat 2 is void W; keep 1B/2B? already used -> 4B/7B/8B/9B remaining in rest)
-    # Use 2 WAN tiles? No, WAN is void for seat 2, so put 2 BING tiles that can't enter seat 1 (void B) and can't form a 2-tile meld for seat 2.
+    rest.remove(parse_tile("6B"))
     wall = [parse_tile("4B"), parse_tile("7B")]
     for t in wall:
         rest.remove(t)
@@ -548,13 +538,570 @@ def test_endgame_expected_dealin_cost_distinguishes_pure_suit_from_ping_hu():
     assert res is not None and res["status"] == "complete"
 
     idx_2w, idx_2t = parse_tile("2W").index, parse_tile("2T").index
-    # Both 2W and 2T have identical 100% deal-in probability!
     assert res["weighted_dealin_prob"][idx_2w] == pytest.approx(1.0)
     assert res["weighted_dealin_prob"][idx_2t] == pytest.approx(1.0)
-    # Yet 2T deals into Seat 2's pure-TIAO (4 pts) while 2W deals into Seat 1's ping-hu (1 pt)!
     assert res["expected_dealin_cost"][idx_2t] == pytest.approx(4.0)
     assert res["expected_dealin_cost"][idx_2w] == pytest.approx(1.0)
     assert res["expected_dealin_cost_by_seat"]["2"][idx_2t] == pytest.approx(4.0)
     assert res["expected_dealin_cost_by_seat"]["1"][idx_2w] == pytest.approx(1.0)
+
+
+def _build_classic_2w_vs_9w_unready_puzzle():
+    """Exact board from classic Sichuan Mahjong puzzle:
+    Hero (seat 0): melds 1W*3, 3W*3, concealed 2W 4W 5W 6W 6W 7W 8W 9W.
+    Seat 3 (Upper): pure WAN (void BING, 0 TIAO unseen), pong 9W*3 + 10 unseen WANs
+    y = [1W, 2W, 2W, 4W, 5W, 5W, 6W, 7W, 8W, 8W] -> 1-shanten (0 tenpai hands!).
+    Discarding 2W lets Seat 3 pong 2W -> discard 1W -> tenpai on 3W/6W!
+    """
+    def pong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.PONG, (t, t, t), exposed=True)
+
+    def make_hand(concealed: list[str], melds: list[Meld]) -> Hand:
+        h = Hand.from_strings(concealed)
+        for m in melds:
+            h.add_meld(m)
+        return h
+
+    p0_r = ["1T", "2T", "3T", "4T", "5T", "6T", "7T", "8T", "9T", "1B", "2B", "3B", "4B"]
+    p1_r = ["2W", "3W", "4W", "5W", "1T", "2T", "3T", "5T", "6T", "7T", "8T", "9T", "7B"]
+    p2_r = ["4W", "6W", "7W", "7W", "8W", "1T", "2T", "3T", "5T", "6T", "7T", "8T", "9T"]
+    p3_r = ["1T", "2T", "3T", "5T", "6T", "7T", "8T", "9T", "1B", "2B", "3B", "4B"]
+    hands = [
+        make_hand(["2W", "4W", "5W", "6W", "6W", "7W", "8W", "9W"], [pong("1W"), pong("3W")]),
+        make_hand(["1B", "2B", "3B", "4B"], [pong("5B"), pong("6B"), pong("8B")]),
+        make_hand(["1B", "2B", "3B", "5B", "6B", "7B", "7B", "7B"], [pong("9B"), pong("4T")]),
+        make_hand(["1W", "2W", "2W", "4W", "5W", "5W", "6W", "7W", "8W", "8W"], [pong("9W")]),
+    ]
+    rivers = [[parse_tile(x) for x in r] for r in (p0_r, p1_r, p2_r, p3_r)]
+    state = GameState(
+        hands=hands,
+        wall=[parse_tile(x) for x in ("4B", "8B", "9B")],
+        phase="play",
+        current_player=0,
+        rivers=rivers,
+        void_suits=[Suit.TIAO, Suit.WAN, Suit.WAN, Suit.BING],
+        won=[False, False, True, False],
+        win_order=[2],
+        win_records=[
+            None,
+            None,
+            WinRecord(tile=parse_tile("7B"), kind="self_draw", from_player=None),
+            None,
+        ],
+    )
+    legal = [{"kind": "discard", "tile": t} for t in ("2W", "4W", "5W", "6W", "7W", "8W", "9W")]
+    return state, legal
+
+
+def test_classic_2w_vs_9w_proves_upper_unready_and_detects_pong_into_tenpai():
+    state, legal = _build_classic_2w_vs_9w_unready_puzzle()
+    public = from_engine(state, 0, legal_actions=legal).public
+    eg = enumerate_endgame(public)
+    assert eg is not None
+    assert eg["status"] == "complete"
+    assert eg["proven_unready_seats"] == [3]
+
+    seat3 = next(s for s in eg["seats"] if s["seat"] == 3)
+    assert seat3["readiness"] == "proven_unready"
+    assert seat3["tenpai_possible"] is False
+    assert eg["dealin_by_seat"]["3"] == [0.0] * 27
+
+    idx_2w, idx_5w, idx_6w, idx_8w, idx_9w = (parse_tile(t).index for t in ("2W", "5W", "6W", "8W", "9W"))
+    assert eg["pong_into_tenpai_prob"][idx_2w] == pytest.approx(1.0)
+    assert eg["pong_into_tenpai_prob"][idx_8w] == pytest.approx(1.0)
+    assert eg["pong_into_tenpai_prob"][idx_5w] == pytest.approx(0.0)
+    assert eg["pong_into_tenpai_prob"][idx_6w] == pytest.approx(0.0)
+    assert eg["pong_into_tenpai_prob"][idx_9w] == pytest.approx(0.0)
+
+    trap_2w = next(t for t in eg["pong_traps"] if t["seat"] == 3 and t["tile"] == "2W")
+    assert trap_2w["prob"] == pytest.approx(1.0)
+    assert trap_2w["post_waits"] == ["3W", "6W"]
+
+    # Even if legacy EV ranks 2W #1 (e.g., higher fan or wider wait count), exact endgame arbitration
+    # refuses to feed the 2W pong-into-tenpai trap and switches to a safe same-shanten discard!
+    snap = build_decision_snapshot(state, 0, legal_actions=legal)
+    by_tile = {c.action["tile"]: c for c in snap.candidates["table"].candidates}
+    c2, c9, c6 = by_tile["2W"], by_tile["9W"], by_tile["6W"]
+    rows = [
+        {"action_id": c2.action_id, "ev_score": 4.80, "ev_fan": 3.0, "shanten_after": 0},
+        {"action_id": c9.action_id, "ev_score": 4.35, "ev_fan": 2.0, "shanten_after": 0},
+        {"action_id": c6.action_id, "ev_score": 4.30, "ev_fan": 2.0, "shanten_after": 0},
+    ]
+    pick, reason = select_discard(rows, [c2, c9, c6], mode="defense", endgame=eg)
+    assert pick == c9.action_id
+    assert reason == "exact_endgame_avoid_pong_tenpai"
+
+
+def test_proven_unready_surfaces_even_when_joint_enumeration_hits_budget():
+    state, legal = _build_classic_2w_vs_9w_unready_puzzle()
+    public = from_engine(state, 0, legal_actions=legal).public
+    # Tight world limit forces joint enumeration to abort, yet proven-unready status must still be surfaced!
+    eg = enumerate_endgame(public, EnumerationLimits(worlds=5))
+    assert eg is not None
+    assert eg["status"] == "unready_detected"
+    assert eg["proven_unready_seats"] == [3]
+    seat3 = next(s for s in eg["seats"] if s["seat"] == 3)
+    assert seat3["readiness"] == "proven_unready"
+    assert seat3["tenpai_possible"] is False
+
+
+def test_classic_9w_ankong_denies_100pct_haidi_zimo_and_guarantees_safe_tenpai():
+    """Exact reproduction of classic Sichuan Mahjong puzzle #2:
+    Hero (seat 0): melds 4W*3, 6W*3, concealed 1W 2W 7W 8W 9W 9W 9W 9W.
+    Seat 3 (Upper, pure WAN, only remaining live opponent): melds 3W*3, 5W*3 + 7 concealed.
+    Last 1 wall tile + Upper's 7 concealed tiles = exact 8 unseen WANs [1W, 2W, 3W, 6W, 7W, 8W, 8W, 8W],
+    which form a complete winning hand (123W + 678W + 88W)!
+    - Not konging gives Upper 100% guaranteed haidi self-draw win (next_draw_zimo_prob == 1.0).
+    - Concealed kong 9W steals the last wall tile and guarantees 100% safe tenpai across all 6 drawn ranks!
+    """
+    def pong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.PONG, (t, t, t), exposed=True)
+
+    def make_hand(concealed: list[str], melds: list[Meld]) -> Hand:
+        h = Hand.from_strings(concealed)
+        for m in melds:
+            h.add_meld(m)
+        return h
+
+    h0 = make_hand(["1W", "2W", "7W", "8W", "9W", "9W", "9W", "9W"], [pong("4W"), pong("6W")])
+    h1 = make_hand(["1B", "2B", "3B", "2B"], [pong("2T"), pong("6B"), pong("9B")])
+    h2 = make_hand(["4T", "5T", "6T", "5T", "6T", "7T", "7T"], [pong("1B"), pong("9T")])
+    h3 = make_hand(["1W", "2W", "3W", "6W", "7W", "8W", "8W"], [pong("3W"), pong("5W")])
+
+    rest = full_wall()
+    for h in (h0, h1, h2, h3):
+        for t in h.tiles():
+            rest.remove(t)
+        for m in h.melds:
+            for t in m.tiles:
+                rest.remove(t)
+    wall = [parse_tile("8W")]
+    rest.remove(parse_tile("8W"))
+    rest.remove(parse_tile("2B"))
+    rest.remove(parse_tile("7T"))
+
+    state = GameState(
+        hands=[h0, h1, h2, h3],
+        wall=wall,
+        phase="play",
+        current_player=0,
+        rivers=[rest[i::4] for i in range(4)],
+        void_suits=[Suit.TIAO, Suit.WAN, Suit.WAN, Suit.BING],
+        won=[False, True, True, False],
+        win_order=[2, 1],
+        win_records=[
+            None,
+            WinRecord(tile=parse_tile("2B"), kind="self_draw", from_player=None),
+            WinRecord(tile=parse_tile("7T"), kind="self_draw", from_player=None),
+            None,
+        ],
+    )
+    legal = [{"kind": "kong", "tile": "9W", "kong_kind": "concealed"}] + [
+        {"kind": "discard", "tile": t} for t in ("1W", "2W", "7W", "8W", "9W")
+    ]
+    snap = build_decision_snapshot(state, 0, legal_actions=legal)
+    eg = enumerate_endgame(snap.public)
+    assert eg is not None and eg["status"] == "complete"
+    assert eg["next_draw_seat"] == 3
+    assert eg["next_draw_zimo_prob"] == pytest.approx(1.0)
+
+    kl = eg["kong_lookahead"]["concealed:9W"]
+    assert kl["denies_last_wall"] is True
+    assert kl["rob_kong_prob"] == pytest.approx(0.0)
+    assert kl["post_kong_tenpai_prob"] == pytest.approx(1.0)
+    assert kl["post_kong_safe_tenpai_prob"] == pytest.approx(1.0)
+    assert len(kl["draw_plan"]) == 6
+    assert all(item["outcome"] == "tenpai" and item["dealin_prob"] == 0.0 for item in kl["draw_plan"])
+
+    from decision_strategy import recommend
+    rec = recommend(snap, endgame=eg)
+    id_to_act = {c.action_id: c.action for c in snap.candidates["table"].candidates}
+    assert rec["source"] == "kong"
+    assert id_to_act[rec["recommended_action_ids"][0]] == {"kind": "kong", "tile": "9W", "kong_kind": "concealed"}
+    assert rec["tactics"][0]["verdict"] == "建议暗杠"
+    assert rec["tactics"][0]["endgame_override"] == "deny_zimo"
+
+
+def test_classic_9b_pong_into_jingoudiao_genbutsu_proves_6b_safe_and_beats_pass():
+    """Exact reproduction of classic Sichuan Mahjong puzzle #3:
+    Hero (seat 0): 3B*4, 4B*3, 8B*3 + concealed 6B 7B 9B 9B (tenpai on 5B/8B).
+    Right (seat 1, pure BING, only live opponent): 6B*3, 5B*4 + 7 concealed, just discarded 9B!
+    - Unseen 8 BINGs: y = [1B, 1B, 2B, 2B, 2B, 7B, 8B, 9B] (7 in Right's hand, 1 in 5-tile wall).
+    - Right's just-discarded 9B (genbutsu) eliminates the [6B, 9B] wait hand -> 6B and 9B are 0% deal-in!
+    - Ponging 9B -> discarding 6B (jin-gou-diao single wait 7B) gives Hero 100% safe-hold flexibility
+      when drawing opponent waits (1B/2B/8B), beating PASS by > +1.0 EV and cutting lose rate sharply!
+    """
+    from engine.state import PendingDiscard
+
+    def pong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.PONG, (t, t, t), exposed=True)
+
+    def kong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.KONG, (t, t, t, t), exposed=True)
+
+    def make_hand(c: list[str], m: list[Meld]) -> Hand:
+        h = Hand.from_strings(c)
+        for x in m:
+            h.add_meld(x)
+        return h
+
+    h0 = make_hand(["6B", "7B", "9B", "9B"], [kong("3B"), pong("4B"), pong("8B")])
+    h1 = make_hand(["1B", "1B", "2B", "2B", "7B", "8B", "9B"], [pong("6B"), kong("5B")])
+    # Make Across & Upper hold only WAN tiles so Seat 1 (void WAN) has 0 unseen TIAO -> exact pure BING y!
+    h2 = make_hand(["1W", "2W", "3W", "4W", "5W", "6W", "7W"], [pong("8T"), pong("9W")])
+    h3 = make_hand(["1W", "2W", "3W", "4W", "5W", "6W", "2W"], [pong("9T"), pong("8W")])
+
+    rest = full_wall()
+    for h in (h0, h1, h2, h3):
+        for t in h.tiles():
+            rest.remove(t)
+        for m in h.melds:
+            for t in m.tiles:
+                rest.remove(t)
+    rest.remove(parse_tile("7W"))
+    rest.remove(parse_tile("2W"))
+    rest.remove(parse_tile("9B"))
+
+    wall_wan = [t for t in rest if t.suit is Suit.WAN][:4]
+    wall = [parse_tile("2B")] + wall_wan
+    for t in wall:
+        rest.remove(t)
+    rivers = [rest[i::4] for i in range(4)]
+    rivers[1].append(parse_tile("9B"))
+
+    state = GameState(
+        hands=[h0, h1, h2, h3],
+        wall=wall,
+        phase="play",
+        current_player=1,
+        rivers=rivers,
+        void_suits=[Suit.WAN, Suit.WAN, Suit.BING, Suit.BING],
+        won=[False, False, True, True],
+        win_order=[2, 3],
+        win_records=[
+            None,
+            None,
+            WinRecord(tile=parse_tile("7W"), kind="self_draw", from_player=None),
+            WinRecord(tile=parse_tile("2W"), kind="self_draw", from_player=None),
+        ],
+        pending_discard=PendingDiscard(discarder=1, tile=parse_tile("9B")),
+    )
+    legal = [{"kind": "pong", "tile": "9B"}, {"kind": "pass"}]
+    events = [
+        PublicEvent(kind="self_draw", player_id=2, tile="7W", sequence=1),
+        PublicEvent(kind="self_draw", player_id=3, tile="2W", sequence=2),
+        PublicEvent(kind="discard", player_id=1, tile="9B", sequence=3, mode="tsumogiri"),
+    ]
+    snap = build_decision_snapshot(state, 0, legal_actions=legal, public_events=events)
+    eg = enumerate_endgame(snap.public)
+    assert eg is not None and eg["status"] == "complete"
+    # Genbutsu pruning proves BOTH 9B and 6B are exact 0% deal-in!
+    assert eg["weighted_dealin_prob"][parse_tile("9B").index] == pytest.approx(0.0)
+    assert eg["weighted_dealin_prob"][parse_tile("6B").index] == pytest.approx(0.0)
+    assert eg["weighted_dealin_prob"][parse_tile("7B").index] > 0.05
+
+    pl = eg["pong_lookahead"]
+    assert pl is not None
+    assert pl["best_discard"] == "6B"
+    assert pl["best_discard_dealin_prob"] == pytest.approx(0.0)
+    assert pl["pong_ev"] > pl["pass_ev"] + 0.5
+    assert pl["pong_lose_prob"] < pl["pass_lose_prob"]
+    assert pl["pong_hold_safe_prob"] > pl["pass_hold_safe_prob"] + 0.5
+
+    from decision_strategy import recommend
+    rec = recommend(snap, endgame=eg)
+    id_to_act = {c.action_id: c.action for c in snap.candidates["table"].candidates}
+    assert rec["source"] == "pong"
+    assert id_to_act[rec["recommended_action_ids"][0]] == {"kind": "pong", "tile": "9B"}
+    assert rec["tactics"][0]["verdict"] == "建议碰"
+    assert rec["tactics"][0]["best_discard"] == "6B"
+    assert rec["tactics"][0]["endgame_override"] == "endgame_pong_ev"
+
+
+def test_classic_2t_vs_5t_vs_9t_dead_wait_beats_isolated_terminal_trap():
+    """Exact reproduction of classic Sichuan Mahjong puzzle #4:
+    Hero (seat 0, void B): 1W*3 + 99W 234W 234579T.
+    All 3 tenpai discards (2T, 5T, 9T) keep dead waits (8T x4 in river, 6T x4 in Right's kong)!
+    - Legacy heuristic falls for the isolated-terminal trap (6/7/8T all seen -> assumes 9T safest).
+    - Exact endgame proves 2T (1 unseen copy, 1T dead) is far safer than 9T (2 unseen copies -> tanki/pair trap)
+      and 5T (2 unseen copies -> 34T + 55T trap).
+    - Dead-wait safety rescue switches legacy 9T -> 2T even under switch_fast_win mode!
+    """
+    def pong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.PONG, (t, t, t), exposed=True)
+
+    def kong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.KONG, (t, t, t, t), exposed=True)
+
+    def make_hand(c: list[str], m: list[Meld]) -> Hand:
+        h = Hand.from_strings(c)
+        for x in m:
+            h.add_meld(x)
+        return h
+
+    h0 = make_hand(["9W", "9W", "2W", "3W", "4W", "2T", "3T", "4T", "5T", "7T", "9T"], [pong("1W")])
+    h1 = make_hand(["2T", "3T", "3T", "4T", "4T", "5T", "9T"], [pong("1T"), kong("6T")])
+    h2 = make_hand(["4B", "5B", "6B", "5B", "6B", "7B", "8B"], [pong("9B"), pong("3B")])
+    h3 = make_hand(["5W", "6W", "7W", "5W", "6W", "7W", "1B"], [kong("8W"), pong("2B")])
+
+    rest = full_wall()
+    for h in (h0, h1, h2, h3):
+        for t in h.tiles():
+            rest.remove(t)
+        for m in h.melds:
+            for t in m.tiles:
+                rest.remove(t)
+    rest.remove(parse_tile("8B"))
+    rest.remove(parse_tile("1B"))
+
+    wall = [parse_tile("3T"), parse_tile("5T"), parse_tile("9T")]
+    for t in wall:
+        rest.remove(t)
+
+    state = GameState(
+        hands=[h0, h1, h2, h3],
+        wall=wall,
+        phase="play",
+        current_player=0,
+        rivers=[rest[i::4] for i in range(4)],
+        void_suits=[Suit.BING, Suit.WAN, Suit.WAN, Suit.TIAO],
+        won=[False, False, True, True],
+        win_order=[3, 2],
+        win_records=[
+            None,
+            None,
+            WinRecord(tile=parse_tile("8B"), kind="self_draw", from_player=None),
+            WinRecord(tile=parse_tile("1B"), kind="self_draw", from_player=None),
+        ],
+    )
+    legal = [{"kind": "discard", "tile": t} for t in sorted({"9W", "2W", "3W", "4W", "2T", "3T", "4T", "5T", "7T", "9T"})]
+    snap = build_decision_snapshot(state, 0, legal_actions=legal)
+    eg = enumerate_endgame(snap.public)
+    assert eg is not None and eg["status"] == "complete"
+    p_2t = eg["weighted_dealin_prob"][parse_tile("2T").index]
+    p_5t = eg["weighted_dealin_prob"][parse_tile("5T").index]
+    p_9t = eg["weighted_dealin_prob"][parse_tile("9T").index]
+    assert p_2t < p_9t - 0.02
+    assert p_2t < p_5t - 0.02
+
+    from decision_strategy import recommend
+    rec = recommend(snap, endgame=eg)
+    id_to_tile = {c.action_id: c.action.get("tile") for c in snap.candidates["table"].candidates}
+    assert id_to_tile[rec["legacy_action_id"]] == "9T"
+    assert id_to_tile[rec["recommended_action_ids"][0]] == "2T"
+    assert rec["arbitration"]["reason"] == "exact_endgame_dead_wait_safety"
+
+
+def test_classic_puzzle5_isolated_suit_conservation_survives_world_limit():
+    """Exact reproduction of classic Sichuan Mahjong puzzle #5 (Y: 11 22 33 44 666 88, 13 < 14):
+    - Hero (seat 0, void W): 5T*3 + 22 34 678 9999.
+    - Across & Upper (seats 2, 3) are BOTH void TIAO and still live -> 3-seat joint enumeration hits `worlds` limit!
+    - Single-suit isolation analysis STILL fires in <1ms and proves:
+      * Right (seat 1, void W, 13 concealed) is the sole opponent who can hold TIAO;
+      * Unseen TIAO == 13 == Right's concealed count (`pure_zero_wall_outs`: pure TIAO leaves 0 wall outs);
+      * If Right really holds pure TIAO, Right waits exactly ['1T', '4T', '6T', '8T'] (4-fan 龙七对 on 6T!),
+        while 2T is 0% deal-in!
+    - Also verifies `recommend()` picks discard 2T after ponging 5T, and an-kong 9T when kong is legal.
+    """
+    def pong(name: str) -> Meld:
+        t = parse_tile(name)
+        return Meld(MeldKind.PONG, (t, t, t), exposed=True)
+
+    def make_hand(c: list[str], m: list[Meld]) -> Hand:
+        h = Hand.from_strings(c)
+        for x in m:
+            h.add_meld(x)
+        return h
+
+    h0 = make_hand(["2T", "2T", "3T", "4T", "6T", "7T", "8T", "9T", "9T", "9T", "9T"], [pong("5T")])
+    h1 = make_hand(["1T", "1T", "2T", "3T", "4T", "6T", "8T", "1B", "2B", "3B", "7B", "8B", "9B"], [])
+    h2 = make_hand(["1W", "2W", "3W", "4W", "5W", "7W", "8W", "9W", "5B", "5B"], [pong("4B")])
+    h3 = make_hand(["1W", "2W", "3W", "7W"], [pong("6W"), pong("2B"), pong("8B")])
+
+    rest = full_wall()
+    for h in (h0, h1, h2, h3):
+        for t in h.tiles():
+            rest.remove(t)
+        for m in h.melds:
+            for t in m.tiles:
+                rest.remove(t)
+    river_tiao_needed = ["1T", "1T", "3T", "4T", "5T", "7T", "7T", "7T", "8T"]
+    river_forced = []
+    for code in river_tiao_needed:
+        t = parse_tile(code)
+        rest.remove(t)
+        river_forced.append(t)
+    rem_tiaos = [t for t in rest if t.suit is Suit.TIAO]
+    rem_other = [t for t in rest if t.suit is not Suit.TIAO]
+    wall = (rem_tiaos + rem_other)[:6]
+    for t in wall:
+        rest.remove(t)
+    rivers = [river_forced + rest[0::4], rest[1::4], rest[2::4], rest[3::4]]
+
+    state = GameState(
+        hands=[h0, h1, h2, h3],
+        wall=wall,
+        phase="play",
+        current_player=0,
+        rivers=rivers,
+        void_suits=[Suit.WAN, Suit.WAN, Suit.TIAO, Suit.TIAO],
+        won=[False, False, False, False],
+        win_order=[],
+    )
+    legal_discards = [{"kind": "discard", "tile": t} for t in sorted({"2T", "3T", "4T", "6T", "7T", "8T", "9T"})]
+    snap = build_decision_snapshot(state, 0, legal_actions=legal_discards)
+    eg = enumerate_endgame(snap.public)
+    assert eg is not None
+    assert eg["status"] == "limit"
+    assert "isolated_suits" in eg and len(eg["isolated_suits"]) == 1
+    iso = eg["isolated_suits"][0]
+    assert iso["seat"] == 1 and iso["suit"] == "T"
+    assert iso["unseen_suit_count"] == 13 and iso["target_hidden_count"] == 13
+    assert iso["pure_suit_status"] == "pure_zero_wall_outs"
+    assert iso["pure_suit_wall_outs"] == 0
+    assert iso["pure_suit_waits"] == ["1T", "4T", "6T", "8T"]
+    assert iso["pure_suit_max_fan"] == 4
+    assert iso["pure_suit_dealin_prob"]["6T"] == pytest.approx(1.0)
+    assert "2T" not in iso["pure_suit_dealin_prob"]
+
+    from decision_strategy import recommend
+    rec = recommend(snap, endgame=eg)
+    id_to_act = {c.action_id: c.action for c in snap.candidates["table"].candidates}
+    assert id_to_act[rec["recommended_action_ids"][0]] == {"kind": "discard", "tile": "2T"}
+
+    # When 9T concealed kong is legal, recommends an-kong 9T immediately!
+    snap_k = build_decision_snapshot(
+        state, 0, legal_actions=[{"kind": "kong", "tile": "9T", "kong_kind": "concealed"}] + legal_discards
+    )
+    rec_k = recommend(snap_k, endgame=eg)
+    id_to_act_k = {c.action_id: c.action for c in snap_k.candidates["table"].candidates}
+    assert rec_k["source"] == "kong"
+    assert id_to_act_k[rec_k["recommended_action_ids"][0]] == {"kind": "kong", "tile": "9T", "kong_kind": "concealed"}
+
+    # Even if legacy somehow ranked 6T (100% deal-in to 4-fan 清龙七对) ahead of 2T within gap,
+    # isolated_pure_suit_defense rescues Hero to 2T even though full 3-seat enumeration hit `limit`!
+    by_tile = {c.action["tile"]: c for c in snap.candidates["table"].candidates}
+    c6, c2 = by_tile["6T"], by_tile["2T"]
+    rows_trap = [
+        {"action_id": c6.action_id, "ev_score": 4.30, "ev_fan": 3.0, "shanten_after": 0},
+        {"action_id": c2.action_id, "ev_score": 4.10, "ev_fan": 3.0, "shanten_after": 0},
+    ]
+    pick, reason = select_discard(rows_trap, [c6, c2], mode="balanced", endgame=eg)
+    assert pick == c2.action_id
+    assert reason == "isolated_pure_suit_defense"
+
+
+def test_suspected_pure_suit_conditional_unready_detects_2w_pong_trap_even_when_unconditional_allows_bing():
+    """Realistic Puzzle #1 Case 1: Upper (seat 3) declared void=T (NOT void=B!), exposed 9W*3,
+    and discarded 1B..4B with 0 WAN discards while 14 BING remain unseen.
+    - Unconditional 3-seat enumeration still finds mixed-BING worlds (seat 3 not unconditionally unready).
+    - Conditional pure-suit deduction immediately detects Upper is strongly suspected pure WAN
+      (confidence >= 0.80), proves 0 pure-WAN tenpai hands (`pure_unready`), detects 2W 100% pong trap
+      into ['3W', '6W'], and rescues Hero from 2W via `pure_suit_avoid_pong_tenpai`!
+    """
+    state, legal = _build_classic_2w_vs_9w_unready_puzzle()
+    # Change seat 3's declared void from BING to TIAO so BING tiles remain legally allowed in seat 3
+    state.void_suits[3] = Suit.TIAO
+    snap = build_decision_snapshot(state, 0, legal_actions=legal)
+    eg = enumerate_endgame(snap.public)
+    assert eg is not None and eg["status"] == "complete"
+    assert eg["proven_unready_seats"] == []
+    assert "pure_suit_scenarios" in eg
+
+    sc = next(x for x in eg["pure_suit_scenarios"] if x["seat"] == 3 and x["suit"] == "W")
+    assert sc["pure_confidence"] >= 0.80
+    assert sc["pure_suit_status"] == "pure_unready"
+    idx_2w, idx_9w = parse_tile("2W").index, parse_tile("9W").index
+    assert sc["pong_into_tenpai_prob"][idx_2w] == pytest.approx(1.0)
+    assert sc["pong_into_tenpai_prob"][idx_9w] == pytest.approx(0.0)
+    trap_2w = next(t for t in sc["pong_traps"] if t["tile"] == "2W")
+    assert trap_2w["post_waits"] == ["3W", "6W"]
+
+    # Even if legacy EV ranks 2W #1, conditional pure-suit pong-trap guard rescues Hero to 9W!
+    by_tile = {c.action["tile"]: c for c in snap.candidates["table"].candidates}
+    c2, c9, c6 = by_tile["2W"], by_tile["9W"], by_tile["6W"]
+    rows = [
+        {"action_id": c2.action_id, "ev_score": 4.60, "ev_fan": 3.0, "shanten_after": 0},
+        {"action_id": c9.action_id, "ev_score": 4.30, "ev_fan": 2.0, "shanten_after": 0},
+        {"action_id": c6.action_id, "ev_score": 4.25, "ev_fan": 2.0, "shanten_after": 0},
+    ]
+    pick, reason = select_discard(rows, [c2, c9, c6], mode="defense", endgame=eg)
+    assert pick == c9.action_id
+    assert reason == "pure_suit_avoid_pong_tenpai"
+
+
+def test_midgame_pure_suit_five_signals_and_secondary_propagation():
+    """Mid-game pure-suit read & secondary inference loop (wall_count=32, far outside endgame!):
+    - Seat 1 (void T) exposed 2W*3, hand-discarded 4B, 5B, 6B, 3B (non-void middle tiles!), 0 WAN discards ->
+      strong pure WAN probability (>= 0.80), far higher than Seat 2 (void T, only discarded void T tiles).
+    - Seat 3 (void T, 13 concealed) in a board where unseen WAN < 13 -> pure WAN is physically 0.0!
+    - Secondary inference in `run_joint_inference` propagates Seat 1's pure WAN belief back into:
+      * `tile_location`: Seat 1 holds much more WAN probability mass than BING, while wall holds more BING than WAN!
+      * `opponent_wait`: Seat 1's WAN wait risk is much higher than Seat 1's BING wait risk!
+    """
+    from engine.game import Game
+
+    game = Game(seed=101)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.BING, Suit.TIAO, Suit.TIAO, Suit.TIAO]
+    # Hero holds 10 WAN + 4 TIAO, Seat 1 exposed 2W*3 + 10 concealed, rivers contain WANs so remaining WAN can be controlled
+    state.hands[0] = Hand.from_strings("1W 3W 4W 5W 6W 7W 8W 9W 1W 3W 1T 2T 3T 4T".split())
+    h1 = Hand.from_strings("1W 4W 5W 6W 7W 8W 9W 4W 5W 6W".split())
+    h1.add_meld(Meld(MeldKind.PONG, (parse_tile("2W"),) * 3, exposed=True))
+    state.hands[1] = h1
+    state.hands[2] = Hand.from_strings("1W 2W 3W 4W 5W 6W 7W 1B 2B 3B 4B 5B 6B".split())
+    state.hands[3] = Hand.from_strings("1B 2B 3B 4B 5B 6B 7B 8B 9B 1B 2B 3B 4B".split())
+    state.rivers[0] = [parse_tile(t) for t in ("1B", "2B", "9B", "8B")]
+    state.rivers[1] = [parse_tile(t) for t in ("1T", "2T", "4B", "5B", "6B", "3B")]
+    state.rivers[2] = [parse_tile(t) for t in ("1T", "2T", "3T", "4T", "5T", "6T")]
+    state.rivers[3] = [parse_tile(t) for t in ("7T", "8T", "9T", "7W", "8W")]
+    state.wall = state.wall[:32]
+    events = [
+        PublicEvent(kind="discard", player_id=1, tile="1T", sequence=1, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=1, tile="2T", sequence=2, mode="tedashi"),
+        PublicEvent(kind="pong", player_id=1, tile="2W", sequence=3),
+        PublicEvent(kind="discard", player_id=1, tile="4B", sequence=4, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=1, tile="5B", sequence=5, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=1, tile="6B", sequence=6, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=1, tile="3B", sequence=7, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=2, tile="1T", sequence=8, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=2, tile="2T", sequence=9, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=2, tile="3T", sequence=10, mode="tedashi"),
+        PublicEvent(kind="discard", player_id=2, tile="4T", sequence=11, mode="tedashi"),
+    ]
+    legal = [{"kind": "discard", "tile": t} for t in ("1W", "4W", "5W", "1T", "4T")]
+    snap = build_decision_snapshot(state, 0, legal_actions=legal, public_events=events)
+
+    types_by_seat = {item.player_id: item for item in snap.beliefs["opponent_hand_type"]}
+    # 1) Seat 1 (pong 2W + 4 tedashi BING mids + 0 WAN) has very high pure WAN prob (>0.80)
+    assert types_by_seat[1].pure_suit[0] >= 0.80
+    #    Seat 2 (only cleared void TIAO!) is NOT falsely inflated to high pure WAN like Seat 1!
+    assert types_by_seat[1].pure_suit[0] > types_by_seat[2].pure_suit[0] + 0.25
+    # 2) Secondary inference: Seat 1 ("next") has much higher tile-location probability on unseen WANs
+    #    than on unseen BINGs (7B/8B/9B), and Seat 1's wait belief concentrates heavily on WAN over BING!
+    locs = {item.tile: item for item in snap.beliefs["tile_location"]}
+    avg_next_wan = sum(locs[f"{r}W"].probabilities["next"] for r in (4, 5, 6, 7)) / 4.0
+    avg_next_bing = sum(locs[f"{r}B"].probabilities["next"] for r in (7, 8, 9)) / 3.0
+    assert avg_next_wan > avg_next_bing * 1.8
+
+    waits_by_seat = {item.player_id: item for item in snap.beliefs["opponent_wait"]}
+    s1_wan_wait = sum(waits_by_seat[1].tile_probabilities[0:9])
+    s1_bing_wait = sum(waits_by_seat[1].tile_probabilities[18:27])
+    assert s1_wan_wait > s1_bing_wait * 3.0
+
+    # 3) Pool conservation hard zero: if visible WANs leave < 13 unseen WANs, Seat 3 (13 concealed) -> 0.0 pure WAN!
+    state.rivers[0].extend([parse_tile(t) for t in ("4W", "5W", "6W", "7W", "8W", "9W", "4W", "5W", "6W")])
+    snap2 = build_decision_snapshot(state, 0, legal_actions=legal, public_events=events)
+    types2 = {item.player_id: item for item in snap2.beliefs["opponent_hand_type"]}
+    assert snap2.derived["suit_pressure"].get("W").remaining_count < 13
+    assert types2[3].pure_suit[0] == 0.0
 
 
