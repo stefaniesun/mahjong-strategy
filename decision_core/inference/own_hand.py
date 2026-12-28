@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import exp
 
 from decision_core.types import ObservationStatus, PublicGameState, PublicPlayerState
 from decision_core.inference.suit_pressure import SuitPressureTable
@@ -189,7 +190,8 @@ def infer_own_hand_type_belief(
         0.02,
         min(0.98, 0.72 - max(0, structure.shanten) * 0.12 + min(1.0, len(structure.ting_tiles) / 8.0) * 0.18),
     )
-    completion_before_wall = max(0.01, min(0.98, completion * max(0.05, 1.0 - wall / 108.0)))
+    wall_rem_factor = 0.0 if wall == 0 else min(0.98, 1.0 - exp(-wall / 24.0))
+    completion_before_wall = max(0.0, min(0.98, completion * wall_rem_factor))
     expected_fan = min(
         4.0,
         max(pure_suit, default=0.0) * 4.0

@@ -64,7 +64,7 @@ def infer_hand_type_beliefs(
             )
             for index, suit in enumerate(SUITS)
         )
-        seven_pairs = 0.0 if melds else max(0.0, min(0.85, structure.pair_probability * 0.75))
+        seven_pairs = 0.0 if melds else max(0.0, min(0.85, structure.pair_probability))
         all_triplets = max(0.0, min(0.85, structure.triplet_probability * 0.8))
         ordinary = max(0.0, min(0.95, structure.sequence_probability * 0.7 + structure.isolated_probability * 0.1))
         expected_fan = min(4.0, sum(pure_suit) * 2.0 + seven_pairs * 2.0 + all_triplets)

@@ -446,3 +446,115 @@ def test_endgame_dynamic_wall_trigger_activates_at_wall_18_with_single_live_oppo
     res = enumerate_endgame(public)
     assert res is not None and res["status"] == "complete"
 
+
+def test_exact_discard_ron_cost_matches_engine_calculate_fan():
+    """P19-A equivalence test: fast exact endgame payout must match engine.fan_calc bit-for-bit."""
+    import numpy as np
+    from decision_strategy.endgame import _exact_discard_ron_cost
+    from engine.config import RuleConfig
+    from engine.fan_calc import WinContext, calculate_fan
+
+    cases = [
+        # (concealed_13_or_less, melds_spec, extra, after_kong, haidi)
+        ("1W 2W 3W 4W 5W 6W 7W 8W 9W 2T 3T 4T 5T", [], "5T", False, False),  # ping_hu
+        ("1W 1W 1W 2W 2W 2W 3W 3W 3W 4W 4W 5W 5W", [], "5W", False, False),  # pure_suit + all_pongs
+        ("1W 1W 2W 2W 3W 3W 4W 4W 5T 5T 6T 6T 7T", [], "7T", False, False),  # seven_pairs
+        ("1W 1W 2W 2W 2W 2W 3W 3W 4W 4W 5W 5W 6W", [], "6W", True, False),   # pure_suit + seven_pairs + root + after_kong
+        ("5T", [("pong", "1T"), ("pong", "2T"), ("pong", "3T"), ("kong", "4T")], "5T", False, True),  # jin_gou_diao + pure_suit + root + haidi
+        ("1W 1W 2T 2T", [("pong", "3T"), ("kong", "9W"), ("pong", "5W")], "1W", False, False),  # all_pongs + root
+    ]
+    cfg = RuleConfig(base_score=1, max_fan=5)
+    for tiles_s, melds_spec, extra_s, after_kong, haidi in cases:
+        extra_t = parse_tile(extra_s)
+        h_win = Hand.from_strings(tiles_s.split())
+        h_win.add(extra_t)
+        meld_suit_mask = 0
+        meld_tile_counts = [0] * 27
+        for kind_s, code in melds_spec:
+            t = parse_tile(code)
+            if kind_s == "pong":
+                h_win.add_meld(Meld(MeldKind.PONG, (t,) * 3, exposed=True))
+                meld_tile_counts[t.index] += 3
+            else:
+                h_win.add_meld(Meld(MeldKind.KONG, (t,) * 4, exposed=True))
+                meld_tile_counts[t.index] += 4
+            meld_suit_mask |= 1 << (t.index // 9)
+
+        expected = float(calculate_fan(h_win, WinContext(after_kong=after_kong, haidi=haidi), cfg).score_per_payer)
+        h_pre = Hand.from_strings(tiles_s.split())
+        got = _exact_discard_ron_cost(
+            np.asarray(h_pre.counts, dtype=np.uint8),
+            extra_t.index,
+            meld_count=len(melds_spec),
+            meld_suit_mask=meld_suit_mask,
+            meld_tile_counts=tuple(meld_tile_counts),
+            context_fan=int(after_kong) + int(haidi),
+            config=cfg,
+        )
+        assert got == expected, f"Mismatch for {tiles_s} + {extra_s}: {got} != {expected}"
+
+
+def test_endgame_expected_dealin_cost_distinguishes_pure_suit_from_ping_hu():
+    """P19-A (Lao Hu p19 07:19 motif): when two discards have EQUAL 100% deal-in probability,
+    one into a pure-suit giant hand (2T -> seat 2 pure TIAO, 4 pts) and one into a mixed ping-hu
+    small hand (2W -> seat 1 mixed W+T, 1 pt), expected_dealin_cost strictly ranks 2T >> 2W."""
+    # Hero holds 2W and 2T among 14 tiles.
+    h0 = Hand.from_strings(["2W", "2T", "4W", "5W", "6W", "7W", "7W", "8W", "8W", "9W", "9W", "4T", "4T", "4T"])
+    # Seat 1 (mixed, void B): 3 melds (3W, 6W, 8T) + concealed [1W, 3W? -> use 1W, 3W unavailable if 3W ponged -> use 1W, 3W? 3W has 4th copy!]
+    # Better: Seat 1 melds = (4W? used), use (7W? used), keep clean distinct ranks:
+    # Seat 1 melds: (6W, 8T, 9T? no 9T for seat 2) -> (6B? void B -> W/T only: 6W, 8W? used -> put BING in h0!)
+    h0 = Hand.from_strings(["2W", "2T", "4B", "5B", "6B", "7B", "7B", "8B", "8B", "9B", "9B", "4T", "4T", "4T"])
+    # Seat 1 (mixed W+T, void B): 3 melds (5W, 6W, 8T) + concealed [1W, 3W, 7W, 7W] -> kanchan wait on 2W (ping_hu = 0 fan = 1 pt!)
+    h1 = Hand.from_strings(["1W", "3W", "7W", "7W"])
+    for code in ("5W", "6W", "8T"):
+        h1.add_meld(Meld(MeldKind.PONG, (parse_tile(code),) * 3, exposed=True))
+    # Seat 2 (PURE TIAO, void W): 3 TIAO melds (5T, 6T, 7T) + concealed [1T, 3T, 9T, 9T] -> kanchan wait on 2T (pure_suit = 2 fan = 4 pts!)
+    h2 = Hand.from_strings(["1T", "3T", "9T", "9T"])
+    for code in ("5T", "6T", "7T"):
+        h2.add_meld(Meld(MeldKind.PONG, (parse_tile(code),) * 3, exposed=True))
+    # Seat 3 already won
+    h3 = Hand.from_strings(["6B"])
+    for code in ("1B", "2B", "3B", "5B"):
+        h3.add_meld(Meld(MeldKind.PONG, (parse_tile(code),) * 3, exposed=True))
+
+    hands = [h0, h1, h2, h3]
+    rest = full_wall()
+    for hand in hands:
+        for t in hand.tiles():
+            rest.remove(t)
+        for m in hand.melds:
+            for t in m.tiles:
+                rest.remove(t)
+    rest.remove(parse_tile("6B"))  # seat 3's winning tile
+    # Wall has 2 BING tiles (void for seat 1, and seat 2 is void W; keep 1B/2B? already used -> 4B/7B/8B/9B remaining in rest)
+    # Use 2 WAN tiles? No, WAN is void for seat 2, so put 2 BING tiles that can't enter seat 1 (void B) and can't form a 2-tile meld for seat 2.
+    wall = [parse_tile("4B"), parse_tile("7B")]
+    for t in wall:
+        rest.remove(t)
+
+    state = GameState(
+        hands=hands,
+        wall=wall,
+        phase="play",
+        current_player=0,
+        rivers=[rest[i::4] for i in range(4)],
+        void_suits=[Suit.BING, Suit.BING, Suit.WAN, Suit.WAN],
+        won=[False, False, False, True],
+        win_order=[3],
+        win_records=[None, None, None, WinRecord(tile=parse_tile("6B"), kind="self_draw", from_player=None)],
+    )
+    public = from_engine(state, 0, legal_actions=[{"kind": "discard", "tile": "2W"}, {"kind": "discard", "tile": "2T"}]).public
+    res = enumerate_endgame(public, EnumerationLimits(use_behavioral_likelihood=False))
+    assert res is not None and res["status"] == "complete"
+
+    idx_2w, idx_2t = parse_tile("2W").index, parse_tile("2T").index
+    # Both 2W and 2T have identical 100% deal-in probability!
+    assert res["weighted_dealin_prob"][idx_2w] == pytest.approx(1.0)
+    assert res["weighted_dealin_prob"][idx_2t] == pytest.approx(1.0)
+    # Yet 2T deals into Seat 2's pure-TIAO (4 pts) while 2W deals into Seat 1's ping-hu (1 pt)!
+    assert res["expected_dealin_cost"][idx_2t] == pytest.approx(4.0)
+    assert res["expected_dealin_cost"][idx_2w] == pytest.approx(1.0)
+    assert res["expected_dealin_cost_by_seat"]["2"][idx_2t] == pytest.approx(4.0)
+    assert res["expected_dealin_cost_by_seat"]["1"][idx_2w] == pytest.approx(1.0)
+
+

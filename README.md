@@ -41,7 +41,7 @@
 | :--- | :--- | :--- |
 | `tools/` | 核心训练、评测与回放脚本 + 麻将牌图 | 仅保留活跃工具：`run_arena_tournament.py`、`arena_integrity.py`、`eval_paired.py`、`train_v7_ppo.py`、`train_v7_sl.py`、`generate_v7_sl_data.py`、`promote_v7_gen.py`、`replay.py`、`random_playout.py` 及 `mahjong_tiles/` 牌面图 |
 | `tests/` | 全套自动化回归测试 | 引擎规则、`decision_core/strategy/review`、辅助器、锦标赛与晋级门禁、看板单测 |
-| `docs/` | 规则契约、架构文档、BUG 记录与参考资料 | `rules_contract.md`、`decision_feature_contract.md`、`decision_core_migration.md`、`v7_iteration_flywheel_review.md`、`bugs/`、`reference_videos/` 等 |
+| `docs/` | 规则契约、架构文档、BUG 记录与参考资料 | `rules_contract.md`、`decision_feature_contract.md`、`decision_core_migration.md`、`v7_iteration_flywheel_review.md`、`bugs/` 等 |
 | `data/` | 固定基准牌山数据集 | 用于横向回归对比的 2,000 副参考牌山 |
 | `outputs/` | 本地运行产出（不入 Git） | 对局日志、临时战报、本地自博弈分片与标错记录 |
 

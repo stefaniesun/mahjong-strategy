@@ -491,7 +491,10 @@ def advise_pong(
             else:
                 verdict = "建议不碰"
                 summary = f"假提速:碰{label(tile.index)}不降向听({sh_no}→{sh_yes}), 净EV {delta_ev:+.2f} 不足以补偿缩手风险"
-                reasons.append(f"弃牌风险 {disc_risk:.0%} 超预算 {budget:.0%}({budget_note})")
+                if disc_risk >= budget:
+                    reasons.append(f"弃牌风险 {disc_risk:.0%} 超预算 {budget:.0%}({budget_note})")
+                else:
+                    reasons.append(f"净EV {delta_ev:+.2f} < +0.12 门槛(弃牌风险 {disc_risk:.0%} ≤ 预算 {budget:.0%}, {budget_note})")
                 reasons.append("白白亮出副露缩小手牌腾挪与避炮空间")
 
     return {

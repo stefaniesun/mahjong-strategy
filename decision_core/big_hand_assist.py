@@ -152,17 +152,31 @@ def simulate_big_hand_assist(snapshot: DecisionSnapshot) -> BigHandDecision:
         )
         return concealed + exposed
 
-    def feed_multiplier(item) -> float:
-        # A player who voids the route suit is forced to release it. This is a
-        # supply advantage for a route, separate from the safety of discarding
-        # that suit. Keep the multiplier bounded because it is an estimate.
-        return min(1.30, 1.0 + 0.08 * item.active_void_count + 0.05 * item.release_rate)
+    def supply_multiplier(item, own_total: int) -> tuple[float, float]:
+        # Competition & remaining-supply adjustment:
+        # 1) Active opponents NOT voiding this suit compete for its tiles (4-way contested
+        #    suits suffer heavy discount; 2-way / true single-way suits get a supply boost).
+        # 2) Depletion reduces completion probability instead of rewarding past releases:
+        #    compare remaining_count against the maximum possible unseen pool (36 - own_total).
+        competitors = max(0, item.active_non_void_count - 1)
+        f_comp = (1.18, 1.06, 0.90, 0.72)[min(3, competitors)]
+        cap = max(1, 36 - own_total)
+        live_ratio = min(1.0, max(0.0, item.remaining_count / cap))
+        f_live = max(0.45, min(1.0, live_ratio / 0.75))
+        need = max(0, 14 - own_total)
+        k = min(1.0, max(0.0, (need - 1) / 3.0))
+        mult = 1.0 + k * (f_comp * f_live - 1.0)
+        return max(0.45, min(1.25, mult)), live_ratio
 
     routes: list[BigHandRoute] = []
+    live_ratios: dict[str, float] = {}
     for index, suit in enumerate(("W", "T", "B")):
         item = pressure.get(suit)
+        own_total = route_suit_total(suit)
+        mult, live_ratio = supply_multiplier(item, own_total)
+        live_ratios[suit] = live_ratio
         probability = own_type.pure_suit[index]
-        completion = min(0.98, own_type.completion_probability * probability * feed_multiplier(item))
+        completion = min(0.98, own_type.completion_probability * probability * mult)
         payout = expected_payout(pure_suit_fan)
         expected_score = completion * payout
         # SuitPressure.defense_value is high when a suit is heavily voided/discarded (safe).
@@ -177,7 +191,7 @@ def simulate_big_hand_assist(snapshot: DecisionSnapshot) -> BigHandDecision:
                 speed_value=completion * (1.0 - 0.45 * horizon),
                 risk_penalty=risk * (1.0 + 0.35 * suit_danger),
                 score_value=expected_score - risk * 0.7,
-                reasons=_suit_reasons(own_hand, item, suit, route_suit_total(suit)),
+                reasons=_suit_reasons(own_hand, item, suit, own_total),
                 expected_score=expected_score,
             )
         )
@@ -223,14 +237,17 @@ def simulate_big_hand_assist(snapshot: DecisionSnapshot) -> BigHandDecision:
     best_big = max(routes[:-1], key=lambda route: route.score_value)
     fast = routes[-1]
     other_big = max((route for route in routes[:-1] if route is not best_big), key=lambda route: route.score_value, default=None)
-    route_total = route_suit_total(best_big.route[-1]) if best_big.route.startswith("pure_suit_") else 0
-    route_void_count = (
-        pressure.get(best_big.route[-1]).active_void_count
-        if best_big.route.startswith("pure_suit_") else 0
-    )
+    target_suit = best_big.route[-1] if best_big.route.startswith("pure_suit_") else None
+    route_total = route_suit_total(target_suit) if target_suit else 0
+    route_void_count = pressure.get(target_suit).active_void_count if target_suit else 0
+    route_live_ratio = live_ratios.get(target_suit, 1.0) if target_suit else 1.0
     route_has_feed = route_void_count >= 2
+    # Do not lock single_way into a 4-way contested (0 void opponents) or heavily depleted
+    # suit (<45% remaining supply) unless the hand is already nearly pure (>=12 tiles).
+    supply_ok = (route_total >= 12) or (route_void_count >= 1 and route_live_ratio >= 0.45)
     single_way = bool(
         best_big.route.startswith("pure_suit_")
+        and supply_ok
         and (route_total >= 10 or (route_total >= 9 and route_has_feed))
         and best_big.completion_probability >= (0.15 if route_total == 9 else 0.08)
         and best_big.score_value >= fast.score_value + (0.15 if route_total == 9 else 0.08)

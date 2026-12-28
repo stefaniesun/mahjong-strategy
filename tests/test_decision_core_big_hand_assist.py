@@ -174,3 +174,34 @@ def test_fast_win_compares_draws_and_risk_even_after_void_is_cleared():
     unsafe = replace(wide, defense=replace(wide.defense, multi_ron_probability=0.6))
     options = replace(table, candidates=(unsafe, narrow))
     assert _recommend_actions(options, "ordinary_fast_win", own)[0] == narrow.action_id
+
+
+def test_single_way_rejects_four_way_contested_and_heavily_depleted_suits():
+    # 10 BING tiles, but 0 opponents void BING (all 4 seats compete for BING) -> must NOT lock single_way.
+    game = Game(seed=246)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.TIAO, Suit.WAN, Suit.WAN, Suit.TIAO]
+    state.hands[0] = Hand.from_strings("1B 2B 3B 4B 5B 6B 7B 8B 8B 9B 1W 2W 5W".split())
+    state.wall = state.wall[:40]
+    snap_contested = build_decision_snapshot(state, 0, legal_actions=game.legal_actions(0))
+    assist_contested = snap_contested.derived["big_hand_assist"]
+    assert assist_contested.single_way is False
+    route_contested = next(r for r in assist_contested.routes if r.route == "pure_suit_B")
+
+    # Even with 3 opponents voiding BING, heavy opening depletion (16 BING already dumped)
+    # must lower completion_probability and refuse to lock single_way.
+    state.void_suits = [Suit.TIAO, Suit.BING, Suit.BING, Suit.BING]
+    snap_fresh = build_decision_snapshot(state, 0, legal_actions=game.legal_actions(0))
+    route_fresh = next(r for r in snap_fresh.derived["big_hand_assist"].routes if r.route == "pure_suit_B")
+    assert route_fresh.completion_probability > route_contested.completion_probability
+
+    state.rivers[1] = [parse_tile(t) for t in "1B 2B 3B 4B 5B 6B".split()]
+    state.rivers[2] = [parse_tile(t) for t in "7B 8B 9B 1B 2B 3B".split()]
+    state.rivers[3] = [parse_tile(t) for t in "4B 5B 6B 7B".split()]
+    snap_depleted = build_decision_snapshot(state, 0, legal_actions=game.legal_actions(0))
+    assist_depleted = snap_depleted.derived["big_hand_assist"]
+    route_depleted = next(r for r in assist_depleted.routes if r.route == "pure_suit_B")
+    assert route_depleted.completion_probability < route_fresh.completion_probability
+    assert assist_depleted.single_way is False

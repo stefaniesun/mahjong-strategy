@@ -110,8 +110,9 @@ def run_joint_inference(
     """
 
     limits = InferenceBudget.for_name(budget) if isinstance(budget, str) else budget
+    base_waits = tuple(waits)
     current_locations = tuple(tile_locations)
-    current_waits = tuple(waits)
+    current_waits = base_waits
     current_types = tuple(hand_types)
     current_candidates: Mapping[int, tuple[HiddenHandCandidate, ...]] = {}
     steps: list[InferenceStep] = []
@@ -135,7 +136,7 @@ def run_joint_inference(
         )
         enumeration_count += step_enumeration_count
         current_candidates = enumerated_candidates
-        updated_waits = _propagate_waits(public, updated_locations, structures, current_waits, evidence)
+        updated_waits = _propagate_waits(public, updated_locations, structures, base_waits, evidence)
         updated_types = _propagate_hand_types(public, updated_waits, current_types, updated_locations)
         location_delta = _location_delta(current_locations, updated_locations)
         wait_delta = _wait_delta(current_waits, updated_waits)
@@ -307,35 +308,65 @@ def _propagate_waits(
     waits: tuple[OpponentWaitBelief, ...],
     evidence: tuple[OpponentDiscardEvidence, ...] = (),
 ) -> tuple[OpponentWaitBelief, ...]:
+    """Propagate joint tile-location posteriors onto opponent wait beliefs.
+
+    Computes the posterior from the base wait prior and updated tile locations
+    (never squaring evidence across deeper iterations):
+    - External-copy existence ``p_ext_any = 1 - p_own^U`` suppresses waits whose
+      remaining unresolved copies are locked inside the opponent's own hand
+      (e.g., via swap-three floors).
+    - Shape support combines the opponent's joint holding probabilities on
+      adjacent run tiles (``i±1, i±2``) and pair/shanpon tiles (``i``), so
+      waits consistent with tiles the opponent is actually likely to hold gain
+      posterior mass instead of being inverted by ``wall - own_slot``.
+    """
     location_by_index = {item.tile_index: item for item in locations}
-    structures_by_player = {item.player_id: item for item in structures}
-    evidence_by_player = {item.player_id: item for item in evidence}
+    players_by_id = {player.player_id: player for player in public.players}
+    u_vec = tuple(
+        max(0, int(location_by_index[idx].unresolved_count)) if idx in location_by_index else 0
+        for idx in range(27)
+    )
     result: list[OpponentWaitBelief] = []
     for wait in waits:
-        structure = structures_by_player.get(wait.player_id)
-        item_evidence = evidence_by_player.get(wait.player_id)
-        discard_counts = item_evidence.tile_discard_counts if item_evidence is not None else ()
-        tile_scores: list[float] = []
+        player = players_by_id.get(wait.player_id)
+        meld_count = len(player.melds.value or ()) if player is not None and player.melds.value is not None else 0
         location_name = _relative_location(wait.relative_position)
+        p_own = [
+            max(0.0, min(1.0, float(location_by_index[idx].probabilities.get(location_name, 0.0))))
+            if idx in location_by_index and u_vec[idx] > 0
+            else 0.0
+            for idx in range(27)
+        ]
+        p_has = [
+            (1.0 - (1.0 - p_own[idx]) ** u_vec[idx]) if u_vec[idx] > 0 else 0.0
+            for idx in range(27)
+        ]
+        tile_scores: list[float] = []
         for index in range(27):
             old = max(0.0, wait.tile_probabilities[index])
-            location = location_by_index.get(index)
-            if location is not None and location.unresolved_count <= 0:
+            u = u_vec[index]
+            if old <= 0.0 or u <= 0:
                 tile_scores.append(0.0)
                 continue
-            wall_probability = location.probabilities.get("wall", 0.0) if location else 0.0
-            own_slot_probability = location.probabilities.get(location_name, 0.0) if location else 0.0
-            suit_weight = (
-                structure.suit_distribution[SUITS.index(Tile.from_index(index).suit)]
-                if structure is not None
-                else 1.0 / 3.0
-            )
-            # Keep genbutsu (opponent's own discarded tiles) strictly suppressed so
-            # reduced own_slot_probability can never boost a discarded tile's wait risk.
-            discarded = discard_counts[index] if index < len(discard_counts) else 0
-            discard_factor = max(0.02, 0.12 ** discarded) if discarded > 0 else 1.0
-            availability = max(0.0, 0.2 + 0.8 * wall_probability + 0.2 * suit_weight - 0.5 * own_slot_probability)
-            tile_scores.append(old * availability * discard_factor)
+            p_ext_any = 1.0 - (p_own[index] ** u)
+            if p_ext_any <= 1e-6:
+                tile_scores.append(0.0)
+                continue
+            ext_factor = 0.25 + 0.75 * p_ext_any
+
+            base = (index // 9) * 9
+            rank = index % 9
+            low_run_p = (p_has[base + rank - 2] * p_has[base + rank - 1]) if rank >= 2 else 0.0
+            kan_p = (p_has[base + rank - 1] * p_has[base + rank + 1]) if 1 <= rank <= 7 else 0.0
+            high_run_p = (p_has[base + rank + 1] * p_has[base + rank + 2]) if rank <= 6 else 0.0
+            e_ext = u * (1.0 - p_own[index])
+            pair_p = p_has[index] if e_ext > 0.1 else 0.0
+            if meld_count >= 3:
+                shape_p = 0.25 * (low_run_p + kan_p + high_run_p) + 1.35 * pair_p
+            else:
+                shape_p = (low_run_p + 0.55 * kan_p + high_run_p) + 0.50 * pair_p
+
+            tile_scores.append(old * ext_factor * (0.60 + 1.00 * shape_p))
         total_old = sum(max(0.0, value) for value in wait.tile_probabilities)
         total_new = sum(tile_scores)
         if total_new > 0.0 and total_old > 0.0:
@@ -348,7 +379,7 @@ def _propagate_waits(
             WaitPattern(
                 waits=tuple(tile_to_str(Tile.from_index(index)) for index in ranked[start : start + 2]),
                 probability=min(1.0, sum(probabilities[index] for index in ranked[start : start + 2])),
-                evidence=("joint tile conservation", "wall availability", "opponent slot constraint"),
+                evidence=("joint tile conservation", "external copy availability", "joint shape support"),
             )
             for start in range(0, min(4, len(ranked)), 2)
         )

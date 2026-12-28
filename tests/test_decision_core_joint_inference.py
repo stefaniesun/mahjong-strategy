@@ -90,3 +90,41 @@ def test_joint_location_posteriors_preserve_global_slot_totals() -> None:
         observed = sum(item.unresolved_count * item.probabilities[slot] for item in result.tile_locations)
         expected = targets[slot] * unresolved / target_total
         assert abs(observed - expected) < 0.05
+
+
+def test_propagate_waits_rewards_joint_shape_support_and_blocks_self_locked_tile() -> None:
+    """P17-A regression: joint wait propagation must NOT invert active-suit waits
+    via wall - own_slot, and must zero a wait whose only unresolved copy is locked
+    in the opponent's own hand (e.g. swap_floor)."""
+    from dataclasses import replace
+    from decision_core.inference.joint_inference import _propagate_waits
+    from decision_core.inference.wait_belief import OpponentWaitBelief
+
+    public, locations, structures, waits, _hand_types, evidence = _inputs(105)
+    target_wait = next(w for w in waits if w.relative_position == 1)
+    # Construct two equal-prior candidate waits:
+    #   idx 4 (5W): neighbors 3W/4W/6W/7W have HIGH 'next' holding prob, U=3
+    #   idx 13 (5T): neighbors have LOW 'next' holding prob, high wall prob, U=3
+    #   idx 0 (1W): U=1 and p_own == 1.0 (locked in next's hand -> cannot wait on it)
+    probs = [0.0] * 27
+    probs[0] = 0.2
+    probs[4] = 0.2
+    probs[13] = 0.2
+    custom_wait = replace(target_wait, tile_probabilities=tuple(probs))
+
+    custom_locs = []
+    for loc in locations:
+        i = loc.tile_index
+        if i == 0:
+            custom_locs.append(replace(loc, unresolved_count=1, probabilities={"wall": 0.0, "next": 1.0, "across": 0.0, "previous": 0.0}))
+        elif i in (2, 3, 4, 5, 6):  # 3W..7W strong 'next' suit
+            custom_locs.append(replace(loc, unresolved_count=3, probabilities={"wall": 0.25, "next": 0.55, "across": 0.10, "previous": 0.10}))
+        elif i in (11, 12, 13, 14, 15):  # 3T..7T weak 'next' suit (high wall)
+            custom_locs.append(replace(loc, unresolved_count=3, probabilities={"wall": 0.80, "next": 0.05, "across": 0.08, "previous": 0.07}))
+        else:
+            custom_locs.append(loc)
+
+    updated = _propagate_waits(public, tuple(custom_locs), structures, (custom_wait,), evidence)[0]
+    assert updated.tile_probabilities[0] == 0.0
+    assert updated.tile_probabilities[4] > updated.tile_probabilities[13]
+

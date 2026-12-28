@@ -121,14 +121,14 @@ def _endgame_chajiao_state(
       残局剩余摸牌机会越少, "改回活听"的机会成本越低, 罚分按剩余摸牌次数线性衰减到 0。
     返回 `(endgame_chajiao_value, dead_wait_pen_scale)`。
     """
-    if not (0 < state.wall_count <= 18):
+    if not (0 <= state.wall_count <= 18):
         return 0.0, 1.0
     exp_chajiao = sum(r.tenpai_prob * _opp_expected_deal_in_payout(r, base_score) for r in reads.values())
     refund = _kong_refund_exposure(state) / base_score
     value = config.w_endgame_chajiao * (exp_chajiao + refund)
     if value <= 0.0:
-        # 场上没有查叫/退税风险时死听没有保叫收益, 维持中盘罚分
-        return 0.0, 1.0
+        # 场上没有查叫/退税风险时: 海底最后一打仍无死听惩罚, 其余残局维持中盘罚分
+        return 0.0, (0.0 if state.wall_count == 0 else 1.0)
     draws = my_remaining_draws(state)
     return value, min(1.0, max(0.0, draws / 4.0))
 
@@ -806,6 +806,13 @@ def score_discard_candidates_v2(
     suit_void_counts = _suit_void_counts(state)
     base_counts = list(hand.counts)
 
+    # B29-A1: 海底最后一打(wall==0 / draw_was_last)精确规则校准(3,200局双批次配对: +23分, W:L=7:0, z=+2.02):
+    # 1) 海底炮 +1 番(点炮期望赔付 2x, 封顶 8x);
+    # 2) 打完此张即流局查叫(0 次后续摸牌/放炮), 听牌只看保叫价值 + 查叫收分(与听口活张宽窄无关), 未听 100% 赔查叫。
+    is_last_wall = state.wall_count == 0
+    haidi_mult = 2.0 if state.draw_was_last else 1.0
+    exp_unready_opps = sum(1.0 - r.tenpai_prob for r in reads.values()) if is_last_wall else 0.0
+
     scored: list[dict] = []
     for c in candidates:
         idx = c["index"]
@@ -819,7 +826,8 @@ def score_discard_candidates_v2(
             for e in d_row.get("per_opponent", ()):
                 dp = e.get("dealin_prob", 0.0)
                 if dp > 0.0:
-                    exp_dealin_loss += dp * _opp_expected_deal_in_payout(reads.get(e["seat"]), base_score)
+                    payout = min(8.0, _opp_expected_deal_in_payout(reads.get(e["seat"]), base_score) * haidi_mult)
+                    exp_dealin_loss += dp * payout
 
         # 情况 A: 手里还有缺门牌 -> 严格优先打缺门
         if has_void_tile:
@@ -866,7 +874,11 @@ def score_discard_candidates_v2(
             waits = c.get("waits") or ()
             mass_sum = 0.0
             wall_mass = 0.0
-            if waits and live > 0:
+            if is_last_wall:
+                max_fan = max((w.get("fan", 0) for w in waits), default=0)
+                chajiao_collect = config.w_endgame_chajiao * exp_unready_opps * float(1 << min(3, max_fan))
+                offense = endgame_chajiao_value + chajiao_collect
+            elif waits and live > 0:
                 # 综合点炮分 + 自摸期望, 并叠加"听对手缺门/边幺好胡/已知换牌缺门必打"质量系数
                 ron_w = 0.68 if active_n >= 3 else (0.62 if active_n == 2 else 0.52)
                 tsumo_w = 1.0 - ron_w
@@ -899,7 +911,7 @@ def score_discard_candidates_v2(
             # 残局未听牌 = 流局没叫, 要倒赔对手查叫(与听牌端的 +endgame_chajiao_value 对称)。
             # 按"到流局前仍听不了牌"的概率折算: 1 向听摸到任一有效进张即算有叫, 2+ 向听残局视为听不了。
             if endgame_chajiao_value > 0.0:
-                if sh <= 1:
+                if sh <= 1 and not is_last_wall:
                     p_tenpai_by_end = min(1.0, max(0.0, float(c.get("p_before_end") or 0.0)))
                 else:
                     p_tenpai_by_end = 0.0

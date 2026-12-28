@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import exp
 
 from decision_core.types import ObservationStatus, PublicGameState, PublicPlayerState
 from engine.tiles import SUITS, Tile
@@ -56,6 +57,18 @@ def infer_suit_pressure(public: PublicGameState) -> SuitPressureTable:
     own = next(player for player in public.players if player.relative_position == 0)
     active = [player for player in public.players if not bool(player.won.value)]
     pressures: list[SuitPressure] = []
+    discards_by_player = {
+        player.player_id: _player_discards(public, player)
+        for player in public.players
+    }
+    meld_suits_by_player = {
+        player.player_id: tuple(
+            meld.tiles[0][-1]
+            for meld in (player.melds.value or ())
+            if meld.tiles
+        )
+        for player in public.players
+    }
     for suit in SUITS:
         suit_code = suit.value
         own_count = _player_suit_count(own, suit_code)
@@ -71,22 +84,21 @@ def infer_suit_pressure(public: PublicGameState) -> SuitPressureTable:
         retention: list[float] = []
         player_pressure: list[float] = []
         for player in public.players:
-            river = tuple(player.river.value or ()) if player.river.value is not None else ()
-            total = len(river)
-            releases = sum(tile[-1] == suit_code for tile in river)
+            discards = discards_by_player[player.player_id]
+            total = len(discards)
+            releases = sum(tile[-1] == suit_code for tile in discards)
             release_rate = releases / total if total else 0.0
             release_rates.append(release_rate)
             retention.append(1.0 - release_rate if total else 0.5)
             void = player.void_suit.value if player.void_suit.status is not ObservationStatus.UNKNOWN else None
-            pressure = 0.5
-            if player.relative_position != 0 and not bool(player.won.value):
-                if void == suit_code:
-                    pressure *= 0.25
-                else:
-                    pressure *= 1.0 - 0.65 * release_rate
-                    if total >= 4 and releases == 0:
-                        pressure = min(1.0, pressure + 0.25)
-            player_pressure.append(max(0.0, min(1.0, pressure)))
+            pressure = _compute_player_flush_pressure(
+                player=player,
+                suit_code=suit_code,
+                void_suit=void,
+                discards=discards,
+                meld_suits=meld_suits_by_player[player.player_id],
+            )
+            player_pressure.append(pressure)
         release_rate = (sum(release_rates) - release_rates[own.player_id]) / 3.0
         retention_rate = (sum(retention) - retention[own.player_id]) / 3.0
         attack_value = max(0.0, min(1.0, (own_count / 14.0) * (remaining_count / 36.0)))
@@ -111,6 +123,74 @@ def infer_suit_pressure(public: PublicGameState) -> SuitPressureTable:
             )
         )
     return SuitPressureTable(tuple(pressures))
+
+
+def _player_discards(public: PublicGameState, player: PublicPlayerState) -> tuple[str, ...]:
+    """Return full chronological discards for a player, recovering claimed tiles from events."""
+    river = tuple(player.river.value or ()) if player.river.value is not None else ()
+    history = tuple(
+        event.tile
+        for event in public.events
+        if event.kind == "discard"
+        and event.player_id == player.player_id
+        and event.tile
+        and event.sequence is not None
+    )
+    return history if len(history) >= len(river) else river
+
+
+def _sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + exp(-max(-20.0, min(20.0, x))))
+
+
+def _compute_player_flush_pressure(
+    *,
+    player: PublicPlayerState,
+    suit_code: str,
+    void_suit: str | None,
+    discards: tuple[str, ...],
+    meld_suits: tuple[str, ...],
+) -> float:
+    """Estimate single-suit flush concentration from non-void discards and exposed melds.
+
+    Uses only leak-free public facts:
+    1. Void-suit discards are excluded from the flush denominator so clearing a void suit
+       never triggers false pure-suit pressure, while dumping the other non-void suit
+       immediately after clearing void (including deceptive dingque) is detected sharply.
+    2. Exposed melds in another suit rule out pure suit (capped low while keeping non-void
+       ordering above the void suit for downstream suit_distribution).
+    3. Exposed melds concentrated in `suit_code` add strong evidence for `suit_code`.
+    """
+    if player.relative_position == 0 or bool(player.won.value):
+        return 0.5
+    if void_suit == suit_code:
+        return 0.05
+
+    nv_s = sum(1 for tile in discards if tile[-1] == suit_code)
+    nv_other = sum(
+        1
+        for tile in discards
+        if tile[-1] != suit_code and (void_suit is None or tile[-1] != void_suit)
+    )
+    m_s = sum(1 for ms in meld_suits if ms == suit_code)
+    m_other = sum(1 for ms in meld_suits if ms != suit_code)
+
+    if m_other > 0:
+        # Pure suit in `suit_code` is structurally impossible once another suit is melded.
+        # Keep a small non-zero value above void_suit (0.05) so downstream suit_distribution
+        # still distinguishes active non-void suits from the void suit.
+        return max(0.06, min(0.18, 0.12 + 0.025 * min(2, m_s) - 0.015 * min(4, nv_s)))
+
+    # When void_suit is unknown, discards outside `suit_code` mix two suits (one likely void).
+    eff_other = float(nv_other) if void_suit is not None else 0.5 * float(nv_other)
+    other_weight = 0.72 if nv_s == 0 else 0.42
+    logit = (
+        -1.15
+        + other_weight * min(5.5, eff_other)
+        - 0.85 * min(5.0, float(nv_s))
+        + 0.95 * min(3.5, float(m_s))
+    )
+    return max(0.0, min(1.0, _sigmoid(logit)))
 
 
 def _player_suit_count(player: PublicPlayerState, suit: str) -> int:

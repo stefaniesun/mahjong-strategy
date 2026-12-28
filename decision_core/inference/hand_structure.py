@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import exp
 
 from decision_core.inference.opponent_evidence import OpponentDiscardEvidence
 from decision_core.inference.suit_pressure import SuitPressureTable
@@ -60,11 +61,23 @@ def infer_hand_structures(
         total = sum(weights)
         distribution = tuple(weight / total for weight in weights)
         meld_count = len(player.melds.value or ()) if player.melds.value is not None else 0
-        pair_probability = min(1.0, 0.12 + 0.08 * max(0, 7 - item.discard_count) + 0.04 * meld_count)
+        if meld_count == 0:
+            void_s = player.void_suit.value
+            if item.discard_contexts:
+                nv_tiles = [c.tile for c in item.discard_contexts if void_s is None or c.tile[-1] != void_s]
+            else:
+                nv_tiles = [t for t in (player.river.value or ()) if void_s is None or t[-1] != void_s]
+            nv_cnt = min(10, len(nv_tiles))
+            nv_mid = min(4, sum(1 for t in nv_tiles if t[:-1] in ("4", "5", "6")))
+            early_mid = 1.0 if any(t[:-1] in ("4", "5", "6") for t in nv_tiles[:2]) else 0.0
+            z_sp = -3.57 + 0.26 * nv_cnt + 0.52 * nv_mid + 0.71 * early_mid
+            pair_probability = max(0.01, min(0.85, 1.0 / (1.0 + exp(-max(-20.0, min(20.0, z_sp))))))
+        else:
+            pair_probability = min(0.40, 0.10 + 0.06 * meld_count)
         triplet_probability = min(1.0, 0.10 + 0.12 * meld_count + 0.08 * item.repeated_tile_count)
         sequence_probability = max(0.0, min(1.0, 0.62 - 0.08 * meld_count - 0.04 * item.repeated_tile_count))
         isolated_probability = max(0.0, min(1.0, 0.45 - 0.03 * item.discard_count))
-        if pair_probability >= 0.45 and not meld_count:
+        if pair_probability >= 0.25 and not meld_count:
             paths.append("seven_pairs_candidate")
         if triplet_probability >= 0.42:
             paths.append("all_triplets_candidate")

@@ -67,7 +67,10 @@ def recommend(
     if len(candidates) == 1 and skip:
         return finish("forced", skip.action_id)
 
-    analysis = PlayAnalysis(state)
+    analysis = PlayAnalysis(
+        state,
+        discard_evidence=snapshot.derived.get("opponent_discard_evidence", ()),
+    )
     # Preserve the engine's legal order for multiple kongs. The table itself
     # is sorted by action ID and may have reordered them.
     if "kong" in by_kind:
@@ -100,27 +103,11 @@ def recommend(
         eligible = [r for r in rows if legal[r["action_id"]].action["tile"].endswith(own.void_suit)] or rows
         pick, reason = eligible[0]["action_id"], "clear_void"
     else:
-        route_ids = [
-            action_id for action_id in assist.recommended_action_ids
-            if action_id in legal and legal[action_id].kind == "discard"
-        ]
-        if assist.single_way and assist.recommended_mode == "pursue_big_hand" and route_ids:
-            # A high-confidence one-way route constrains the suit first. Once
-            # that constraint is satisfied, retain the established discard EV
-            # order so a 6-out 1T wait still beats a 3-out 3T wait.
-            target = assist.recommended_route[-1] if assist.recommended_route.startswith("pure_suit_") else None
-            route_candidates = [
-                candidate for candidate in candidates
-                if candidate.kind == "discard"
-                and (target is None or not str(candidate.action.get("tile", "")).endswith(target))
-            ]
-            if not route_candidates:
-                route_candidates = [candidate for candidate in candidates if candidate.kind == "discard"]
-            allowed_ids = {candidate.action_id for candidate in route_candidates}
-            eligible = [r for r in rows if r["action_id"] in allowed_ids] or rows
-            pick, reason = eligible[0]["action_id"], "single_way_big_hand_wait_priority"
-        else:
-            pick, reason = select_discard(rows, candidates, mode=assist.recommended_mode, endgame=endgame)
+        # Keep big_hand_assist.single_way as a transparent diagnostic in snapshot,
+        # but do not hard-ban target-suit discards ahead of calibrated discard_v2
+        # and exact endgame arbitration (1,600-deal paired ablation: +233 pts vs
+        # hard short-circuit, +29 pts over legacy).
+        pick, reason = select_discard(rows, candidates, mode=assist.recommended_mode, endgame=endgame)
     result["arbitration"] = {
         "reason": reason, "mode": assist.recommended_mode, "max_gap": MAX_GAP,
         "endgame_used": bool(isinstance(endgame, dict) and endgame.get("status") == "complete"),

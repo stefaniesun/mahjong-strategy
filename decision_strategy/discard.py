@@ -98,7 +98,7 @@ def select_discard(
     triplet_alternative = _preserve_triplet_candidate(rows, candidates)
     if triplet_alternative is not None:
         return triplet_alternative, "preserve_triplet_kong"
-    if len(rows) < 2 or lead.get("ev_push") or mode == "pursue_big_hand":
+    if len(rows) < 2 or lead.get("ev_push"):
         return keep, "protected"
     by_id = {c.action_id: c for c in candidates}
     first = by_id[keep]

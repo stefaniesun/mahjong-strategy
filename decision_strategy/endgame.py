@@ -22,6 +22,8 @@ from decision_core.inference.opponent_evidence import (
 )
 from decision_core.types import PublicGameState
 from decision_strategy.projection import assistant_view
+from engine.config import RuleConfig, active_rule_config
+from engine.fan_calc import _is_pongs_and_pair
 
 
 @dataclass(frozen=True)
@@ -179,6 +181,51 @@ def _world_probabilities(
     return post_probs, prior_probs
 
 
+def _exact_discard_ron_cost(
+    hand_counts: np.ndarray,
+    extra: int,
+    *,
+    meld_count: int,
+    meld_suit_mask: int,
+    meld_tile_counts: tuple[int, ...],
+    context_fan: int,
+    config: RuleConfig,
+) -> float:
+    """Exact Sichuan Mahjong discard-ron payout matching `engine.fan_calc.calculate_fan`."""
+    counts = hand_counts.tolist()
+    counts[extra] += 1
+
+    # 1. Base hand pattern (mutually exclusive, same precedence as engine/fan_calc.py)
+    if meld_count == 0 and all((c & 1) == 0 for c in counts):
+        fan = 2  # seven_pairs
+    elif meld_count == 4:
+        fan = 2  # jin_gou_diao
+    elif _is_pongs_and_pair(tuple(counts)):
+        fan = 1  # all_pongs
+    else:
+        fan = 0  # ping_hu
+
+    # 2. Pure suit (all concealed + extra + meld tiles in one suit)
+    suit_mask = meld_suit_mask
+    if any(counts[0:9]):
+        suit_mask |= 1
+    if any(counts[9:18]):
+        suit_mask |= 2
+    if any(counts[18:27]):
+        suit_mask |= 4
+    if suit_mask in (1, 2, 4):
+        fan += 2
+
+    # 3. Roots (tile indices with >=4 copies across hand + extra + melds)
+    for idx in range(27):
+        if counts[idx] + meld_tile_counts[idx] >= 4:
+            fan += 1
+
+    # 4. Context fan (after_kong / haidi) + cap
+    fan = min(fan + context_fan, config.max_fan)
+    return float(config.base_score * (1 << fan))
+
+
 def _summary(
     domains: list[_Domain],
     supply: np.ndarray,
@@ -186,7 +233,10 @@ def _summary(
     *,
     discard_contexts_by_seat: dict[int, tuple[DiscardEventContext, ...]] | None = None,
     use_behavioral_likelihood: bool = True,
+    rule_config: RuleConfig | None = None,
+    context_fan: int = 0,
 ) -> dict:
+    config = rule_config or active_rule_config()
     wall = np.broadcast_to(supply, (len(indices), 27)).copy()
     for domain, ids in zip(domains, indices.T):
         wall -= domain.hands[ids]
@@ -201,7 +251,9 @@ def _summary(
     in_wall = (wall > 0) @ (1 << np.arange(27, dtype=np.int64))
     bit_positions = np.arange(27, dtype=np.int64)[None, :]
     ron_counts = np.zeros((len(indices), 27), dtype=np.int8)
-    dealin_by_seat: dict[int, list[float]] = {}
+    dealin_by_seat: dict[str, list[float]] = {}
+    expected_cost_total = np.zeros(27, dtype=np.float64)
+    expected_cost_by_seat: dict[str, list[float]] = {}
     seats = []
     for domain, ids in zip(domains, indices.T):
         distinct = np.unique(ids)
@@ -213,6 +265,37 @@ def _summary(
             hits = ((world_masks[:, None] >> bit_positions) & 1).astype(np.int8)
             ron_counts += hits
             dealin_by_seat[str(domain.player.seat)] = [round(float(v), 6) for v in (probs @ hits)]
+
+            # Exact expected deal-in cost via linearity of expectation over distinct hands:
+            # E[cost_s(t)] = sum_{h in distinct} P(H_s = h) * payout(h, melds_s, t).
+            hand_probs = np.bincount(ids, weights=probs, minlength=len(domain.hands))
+            meld_count = len(domain.player.melds)
+            meld_suit_mask = 0
+            meld_tile_counts_list = [0] * 27
+            for meld in domain.player.melds:
+                m_idx = tidx(meld.tile)
+                meld_suit_mask |= 1 << (m_idx // 9)
+                meld_tile_counts_list[m_idx] += meld.size
+            meld_tile_counts = tuple(meld_tile_counts_list)
+            seat_cost = np.zeros(27, dtype=np.float64)
+            for hid in distinct:
+                p_h = float(hand_probs[hid])
+                if p_h <= 0.0:
+                    continue
+                h_counts = domain.hands[hid]
+                for extra in _indices(int(masks[hid])):
+                    seat_cost[extra] += p_h * _exact_discard_ron_cost(
+                        h_counts,
+                        extra,
+                        meld_count=meld_count,
+                        meld_suit_mask=meld_suit_mask,
+                        meld_tile_counts=meld_tile_counts,
+                        context_fan=context_fan,
+                        config=config,
+                    )
+            expected_cost_total += seat_cost
+            expected_cost_by_seat[str(domain.player.seat)] = [round(float(v), 6) for v in seat_cost]
+
             groups = Counter(int(m) for m in masks[distinct])
             seat["wait_groups"] = len(groups)
             seat["no_wall_outs"] = int(np.count_nonzero((world_masks & in_wall) == 0))
@@ -226,6 +309,7 @@ def _summary(
     expected_wall_copies = [round(float(v), 6) for v in (probs @ wall.astype(np.float64))]
     weighted_dealin_prob = [round(float(v), 6) for v in (probs @ (ron_counts >= 1).astype(np.float64))]
     weighted_multi_ron_prob = [round(float(v), 6) for v in (probs @ (ron_counts >= 2).astype(np.float64))]
+    expected_dealin_cost = [round(float(v), 6) for v in expected_cost_total]
 
     result = {
         "status": "complete", "worlds": len(indices), "seats": seats,
@@ -237,6 +321,8 @@ def _summary(
         "weighted_dealin_prob": weighted_dealin_prob,
         "weighted_multi_ron_prob": weighted_multi_ron_prob,
         "dealin_by_seat": dealin_by_seat,
+        "expected_dealin_cost": expected_dealin_cost,
+        "expected_dealin_cost_by_seat": expected_cost_by_seat,
     }
     if len(indices) <= 12:
         result["allocations"] = [
@@ -291,10 +377,13 @@ def enumerate_endgame(public: PublicGameState, limits: EnumerationLimits = Enume
         return {"status": "no_match"}
     ev_rows = analyze_opponent_discard_evidence(public) if limits.use_behavioral_likelihood else ()
     contexts_by_seat = {row.player_id: row.discard_contexts for row in ev_rows if row.discard_contexts}
+    context_fan = int(state.draw_after_kong) + int(state.draw_was_last)
     return _summary(
         domains,
         supply,
         indices,
         discard_contexts_by_seat=contexts_by_seat,
         use_behavioral_likelihood=limits.use_behavioral_likelihood,
+        rule_config=state.rule_config,
+        context_fan=context_fan,
     )

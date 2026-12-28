@@ -252,7 +252,7 @@ def test_close_discard_tie_preserves_live_concealed_triplet_for_future_kong():
     assert reason == "preserve_triplet_kong"
 
 
-def test_policy_single_way_route_keeps_target_suit_when_off_suit_discards_exist():
+def test_policy_single_way_route_keeps_target_suit_via_calibrated_ev():
     game = Game(seed=243)
     state = game.reset()
     state.phase = "play"
@@ -269,7 +269,7 @@ def test_policy_single_way_route_keeps_target_suit_when_off_suit_discards_exist(
     table = snap.candidates["table"]
     first_tile = table.by_action_id(advice["recommended_action_ids"][0]).action["tile"]
     assert first_tile.endswith("W")
-    assert advice["arbitration"]["reason"] == "single_way_big_hand_wait_priority"
+    assert advice["arbitration"]["reason"] != "single_way_big_hand_wait_priority"
 
 
 def test_policy_single_way_uses_legacy_wait_ev_within_target_suit(monkeypatch):
@@ -288,11 +288,153 @@ def test_policy_single_way_uses_legacy_wait_ev_within_target_suit(monkeypatch):
     monkeypatch.setattr(
         "decision_strategy.policy.PlayAnalysis.discards",
         lambda self: [
-            {"index": parse_tile("1T").index, "ev_score": 4.15},
-            {"index": parse_tile("4T").index, "ev_score": 3.79},
-            {"index": parse_tile("3T").index, "ev_score": 3.76},
+            {"index": parse_tile("1T").index, "ev_score": 4.15, "ev_fan": 0.0, "shanten_after": 0},
+            {"index": parse_tile("4T").index, "ev_score": 3.79, "ev_fan": 0.0, "shanten_after": 0},
+            {"index": parse_tile("3T").index, "ev_score": 3.76, "ev_fan": 0.0, "shanten_after": 0},
         ],
     )
     advice = recommend(snap)
     assert advice["recommended_action_ids"][0] == parse_tile("1T").index
-    assert advice["arbitration"]["reason"] == "single_way_big_hand_wait_priority"
+    assert advice["arbitration"]["reason"] == "ev_gap"
+
+
+def test_policy_does_not_short_circuit_tenpai_into_single_way_flush():
+    game = Game(seed=246)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.TIAO, Suit.BING, Suit.BING, Suit.BING]
+    # 10 BING + 4 WAN: discarding 9B keeps immediate 0-shanten two-sided tenpai (waits 3W/6W),
+    # while cutting any WAN breaks tenpai into 1-shanten at shallow wall=18.
+    state.hands[0] = Hand.from_strings(
+        "1B 2B 3B 4B 5B 6B 7B 8B 9B 9B 1W 1W 4W 5W".split()
+    )
+    state.wall = state.wall[:18]
+    snap = snapshot(game)
+    assert snap.derived["big_hand_assist"].single_way is True
+    advice = recommend(snap)
+    table = snap.candidates["table"]
+    first_tile = table.by_action_id(advice["recommended_action_ids"][0]).action["tile"]
+    assert first_tile == "9B"
+    assert advice["disagreement"] is False
+
+
+def test_play_analysis_applies_discard_neighbor_evidence_to_defense_risk():
+    """Stage B regression: PlayAnalysis wires P17-B1/P16-A early-isolated vs late-tedashi
+    neighbor factors into defense deal-in risk without disturbing own-genbutsu."""
+    from decision_strategy.tactics import PlayAnalysis
+
+    game = Game(seed=251)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.WAN, Suit.WAN, Suit.WAN, Suit.WAN]
+    # Hero holds 3T (neighbor of seat 1's early 2T), 4B (neighbor of seat 1's late tedashi 5B),
+    # and 2T (seat 1's own genbutsu).
+    state.hands[0] = Hand.from_strings("2T 3T 4B 6B 7B 8B 9B 1T 5T 6T 7T 8T 9T 9T".split())
+    state.rivers[1] = [parse_tile(c) for c in ("2T", "9T", "1B", "9B", "5B")]
+    state.event_log = [
+        {"seq": 0, "type": "discard", "player": 1, "tile": "2T", "mode": "tedashi"},
+        {"seq": 1, "type": "discard", "player": 1, "tile": "9T", "mode": "tedashi"},
+        {"seq": 2, "type": "discard", "player": 1, "tile": "1B", "mode": "tedashi"},
+        {"seq": 3, "type": "discard", "player": 1, "tile": "9B", "mode": "tedashi"},
+        {"seq": 4, "type": "discard", "player": 1, "tile": "5B", "mode": "tedashi"},
+    ]
+    snap = snapshot(game)
+    view = assistant_view(snap.public)
+    base = PlayAnalysis(view)
+    enhanced = PlayAnalysis(view, discard_evidence=snap.derived["opponent_discard_evidence"])
+
+    idx_3t, idx_4b, idx_2t = (parse_tile(c).index for c in ("3T", "4B", "2T"))
+    # Neighbor of early isolated 2T (3T) becomes safer; neighbor of late tedashi 5B (4B) becomes riskier;
+    # seat 1's own genbutsu (2T) stays identical.
+    assert enhanced.risks[idx_3t] < base.risks[idx_3t]
+    assert enhanced.risks[idx_4b] > base.risks[idx_4b]
+    base_s1_2t = next(e["dealin_prob"] for r in base.danger if r["tile"] == "2条" for e in r["per_opponent"] if e["seat"] == 1)
+    enh_s1_2t = next(e["dealin_prob"] for r in enhanced.danger if r["tile"] == "2条" for e in r["per_opponent"] if e["seat"] == 1)
+    assert enh_s1_2t == pytest.approx(base_s1_2t)
+
+
+def test_play_analysis_applies_swap_floor_adj_neighbors_without_double_counting_floor():
+    """D32-B regression: PlayAnalysis boosts unmodeled ADJ1/ADJ2 neighbors of kept swap tiles
+    (without double-counting FLOOR/SHAPE2 already boosted by opponent_read or disturbing far tiles)."""
+    from assistant.danger import analyze_danger
+    from decision_strategy.tactics import PlayAnalysis
+
+    game = Game(seed=257)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.swap_direction = 1  # actor 0 -> recipient (0 - 1) % 4 = 3
+    state.swap_choices = [
+        (parse_tile("1T"), parse_tile("4T"), parse_tile("4T")),
+        (parse_tile("1W"), parse_tile("2W"), parse_tile("3W")),
+        (parse_tile("1B"), parse_tile("2B"), parse_tile("3B")),
+        (parse_tile("7W"), parse_tile("8W"), parse_tile("9W")),
+    ]
+    state.void_suits = [Suit.WAN, Suit.WAN, Suit.WAN, Suit.WAN]
+    # Hero holds 4T (FLOOR), 5T (ADJ1 of 4T), 6T (ADJ2 of 4T), 8T (FAR), and 9T (FAR).
+    state.hands[0] = Hand.from_strings("4T 5T 6T 8T 9T 2B 3B 4B 5B 6B 7B 8B 9B 9B".split())
+    state.rivers[3] = [parse_tile(c) for c in ("1W", "2W", "3W", "2B", "8B")]
+    snap = snapshot(game)
+    view = assistant_view(snap.public)
+    analysis = PlayAnalysis(view)
+    raw_danger, _ = analyze_danger(view, analysis.counts, analysis.winners, analysis.floors, opponent_reads=analysis.reads)
+
+    def seat3_prob(danger_rows, tile_label):
+        return next(e["dealin_prob"] for r in danger_rows if r["tile"] == tile_label for e in r["per_opponent"] if e["seat"] == 3)
+
+    # FLOOR (4T) and FAR (8T) remain untouched (no double-counting, no artificial FAR discount)
+    assert seat3_prob(analysis.danger, "4条") == pytest.approx(seat3_prob(raw_danger, "4条"), abs=1e-4)
+    assert seat3_prob(analysis.danger, "8条") == pytest.approx(seat3_prob(raw_danger, "8条"), abs=1e-4)
+    # ADJ1 (5T) and ADJ2 (6T) get their calibrated boosts (~1.32x and ~1.30x)
+    assert seat3_prob(analysis.danger, "5条") > seat3_prob(raw_danger, "5条") * 1.25
+    assert seat3_prob(analysis.danger, "6条") > seat3_prob(raw_danger, "6条") * 1.25
+
+
+def test_haidi_last_wall_discard_preserves_dead_tenpai_and_doubles_dealin_loss():
+    """B29-A1 regression: at wall_count == 0 (last discard before chajiao),
+    1) _endgame_chajiao_state stays active (not off-by-one 0 < wall) with 0 dead-wait penalty;
+    2) keeping a dead tenpai (sh==0, live==0) via safe tile beats throwing a dangerous tile
+       for a fake wide wait (no future draws exist at wall==0), and draw_was_last doubles deal-in loss."""
+    from decision_strategy.tactics import PlayAnalysis
+
+    game = Game(seed=263)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.wall = []  # wall_count == 0 (haidi last discard!)
+    state.current_draw_last_wall = True
+    state.void_suits = [Suit.WAN, Suit.WAN, Suit.WAN, Suit.WAN]
+    # Hero holds 123T 456T 789T 22B 5B 8B -> discarding 5B waits 8B (all 4 8B dead -> dead wait!),
+    # discarding 8B waits 5B (live wait, but 8B is dangerous to seat 1/2/3 while 5B is genbutsu!).
+    # Make all 3 other copies of 8B visible? Better: 4 copies of 9B visible, hero holds 22B 5B 7B 8B?
+    # Simplest: hero holds 123T 456T 789T 22B 5B 7B 8B -> 14 tiles? Count: 9+2+3=14!
+    # Discarding 5B -> 22B + 78B waits 6B/9B; put all 4 6B & 9B in rivers -> DEAD wait!
+    # Discarding 8B -> 22B + 57B waits 6B (dead); instead hero holds 123T 456T 789T 22B 5B 8B + 5B?
+    # Even cleaner: 123T 456T 789T 45B 88B 5B (14 tiles):
+    # - Discard 5B (genbutsu for all opps!) -> 45B + 88B waits 3B/6B (put all 4 3B & 6B in rivers -> dead wait sh=0, live=0!)
+    # - Discard 4B (live dangerous tile!) -> 55B + 88B waits 5B/8B (live wait sh=0, live>0!)
+    state.hands[0] = Hand.from_strings("1T 2T 3T 4T 5T 6T 7T 8T 9T 4B 5B 5B 8B 8B".split())
+    state.rivers[1] = [parse_tile(c) for c in ("1W", "3B", "3B", "6B", "6B", "5B")]
+    state.rivers[2] = [parse_tile(c) for c in ("2W", "3B", "3B", "6B", "6B", "5B")]
+    state.rivers[3] = [parse_tile(c) for c in ("3W", "1T", "9T", "5B")]
+    snap = snapshot(game)
+    view = assistant_view(snap.public)
+    analysis = PlayAnalysis(view)
+    opts = {o["tile"]: o for o in analysis.discards()}
+
+    # At wall==0, 5B (genbutsu -> dead wait 3B/6B) MUST strictly beat 4B (dangerous -> live wait 5B/8B)
+    assert opts["5筒"]["shanten_after"] == 0
+    assert opts["5筒"]["live"] == 0
+    assert opts["4筒"]["shanten_after"] == 0
+    assert opts["4筒"]["live"] > 0
+    assert opts["5筒"]["ev_score"] > opts["4筒"]["ev_score"]
+    # And draw_was_last=True produces strictly higher exp_dealin_loss on 4B than draw_was_last=False
+    state.current_draw_last_wall = False
+    snap_no_haidi = snapshot(game)
+    opts_no_haidi = {o["tile"]: o for o in PlayAnalysis(assistant_view(snap_no_haidi.public)).discards()}
+    assert opts["4筒"]["ev_exp_dealin_loss"] > opts_no_haidi["4筒"]["ev_exp_dealin_loss"] * 1.5
+
+
+
