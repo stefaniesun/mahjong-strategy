@@ -17,7 +17,11 @@ from assistant.counting import TileCounts, compute_counts, p_draw_any, wall_back
 from assistant.discard_v2 import (
     DEFAULT_DISCARD_V2_CONFIG,
     DiscardV2Config,
+    _flush_potential_bonus,
+    _flush_situation,
     _opp_expected_deal_in_payout,
+    _pong_speedup_outs,
+    _suit_void_counts,
     evaluate_hand_ev_state,
 )
 from assistant.opponent_read import OpponentRead
@@ -363,7 +367,51 @@ def advise_pong(
             tempo_adj = -0.35
     else:
         tempo_adj = -0.65
-    delta_ev = pong_ev - pass_ev + tempo_adj
+    waits_after: list[dict] = []
+    if sh_yes == 0:
+        from assistant.danger import estimate_wall_expected
+        from assistant.own_hand import wait_table
+
+        after_disc_hand = copy_hand(after)
+        after_disc_hand.remove(Tile.from_index(disc_idx))
+        w_exp, win_exp, opp_exp = estimate_wall_expected(state, t_counts, winners or [], floors)
+        waits_after = wait_table(after_disc_hand, void, t_counts, state, eff_unseen, w_exp, win_exp, opp_exp)
+
+    # 同口径校准(4800副强桌双批配对消融验证: Batch1 +71, OOS Batch2 +56, 合计 +127 分, +7胡, -5炮):
+    # 当碰牌直接达成 0 向听清一色活口听牌时, pass_ev(>=1向听)在 evaluate_hand_ev_state 中额外计入了
+    # 线性"清一色潜力红利"与"未来碰牌提速分", 而 0 向听分支仅用 log1p 压缩计算听牌期望导致倒挂;
+    # 抵消这两项已由本次碰牌兑现的重复红利, 使 1向听清一色 与 0向听清一色 回到同一尺度。
+    flush_tenpai_align = 0.0
+    is_post_flush_tenpai = (
+        sh_no >= 1
+        and sh_yes == 0
+        and live_yes >= 2
+        and not breaks_seven_pairs
+        and not breaks_flush
+        and any("pure_suit" in (w.get("patterns") or ()) for w in waits_after if w.get("remaining", 0) > 0)
+    )
+    if is_post_flush_tenpai:
+        base_counts = list(hand.counts)
+        flush_sit, _ = _flush_situation(
+            state, dom_suit, suit_totals[dom_suit], t_counts.unseen, reads, discard_config
+        )
+        pass_flush_pot = _flush_potential_bonus(
+            base_counts, hand.melds, void_idx, sh_no, state, discard_config, situation=flush_sit
+        )
+        svc = _suit_void_counts(state)
+        p_outs = _pong_speedup_outs(
+            base_counts,
+            melds,
+            void_idx,
+            sh_no,
+            eff_unseen,
+            suit_void_counts=svc,
+            w_void_suit_pong=discard_config.w_void_suit_pong,
+        )
+        pass_pong_term = discard_config.w_pong_speedup * math.log1p(p_outs) if p_outs > 0 else 0.0
+        flush_tenpai_align = pass_flush_pot + pass_pong_term
+
+    delta_ev = pong_ev - pass_ev + tempo_adj + flush_tenpai_align
 
     # 单行道(清一色)解除七对硬守:
     # 守门清七对最多 3 番(七对 2 + 清一色 2, 封顶), 碰后清一色 2 番、再碰成刻即 3 番, 番数只差一档;
@@ -384,28 +432,23 @@ def advise_pong(
         f"碰后打{label(disc_idx)}:向听 {sh_yes}, 有效进张 {live_yes} 张 (EV {pong_ev:+.2f}, 净差 {delta_ev:+.2f})"
         + (f" | 弃牌点炮风险约 {disc_risk:.0%}" if disc_risk > 0 else " | 弃牌安全"),
     ]
+    if flush_tenpai_align > 0.05:
+        reasons.append(
+            f"碰后已直接达成清一色听牌, 扣回不碰侧重复计入的清一色潜力与未来碰牌红利({flush_tenpai_align:+.2f})"
+        )
     if sh_no == 0 and sh_yes == 0:
         reasons.append(f"墙内实张:{wall_no:.1f} → {wall_yes:.1f} 张(牌面剩余不等于能摸到)")
-    waits_after: list[dict] = []
-    if sh_yes == 0:
-        from assistant.danger import estimate_wall_expected
-        from assistant.own_hand import wait_table
-
-        after_disc_hand = copy_hand(after)
-        after_disc_hand.remove(Tile.from_index(disc_idx))
-        w_exp, win_exp, opp_exp = estimate_wall_expected(state, t_counts, winners or [], floors)
-        waits_after = wait_table(after_disc_hand, void, t_counts, state, eff_unseen, w_exp, win_exp, opp_exp)
-        if waits_after:
-            tot_rem = sum(w["remaining"] for w in waits_after)
-            tot_wall = sum(w.get("wall_expected", 0.0) for w in waits_after)
-            tot_win = sum(w.get("winner_expected", 0.0) for w in waits_after)
-            w_txt = "、".join(
-                f"{w['tile']}(剩{w['remaining']}·墙≈{w.get('wall_expected', 0.0):.1f})" for w in waits_after[:4]
-            )
-            hollow_note = ""
-            if tot_rem > 0 and tot_wall < 0.45 and tot_win >= 0.7:
-                hollow_note = f" — 注意:已胡估扣 {tot_win:.1f} 张, 牌墙仅剩约 {tot_wall:.2f} 张(疑空听,以保叫为主)"
-            reasons.append(f"碰后听口:{w_txt}{hollow_note}")
+    if sh_yes == 0 and waits_after:
+        tot_rem = sum(w["remaining"] for w in waits_after)
+        tot_wall = sum(w.get("wall_expected", 0.0) for w in waits_after)
+        tot_win = sum(w.get("winner_expected", 0.0) for w in waits_after)
+        w_txt = "、".join(
+            f"{w['tile']}(剩{w['remaining']}·墙≈{w.get('wall_expected', 0.0):.1f})" for w in waits_after[:4]
+        )
+        hollow_note = ""
+        if tot_rem > 0 and tot_wall < 0.45 and tot_win >= 0.7:
+            hollow_note = f" — 注意:已胡估扣 {tot_win:.1f} 张, 牌墙仅剩约 {tot_wall:.2f} 张(疑空听,以保叫为主)"
+        reasons.append(f"碰后听口:{w_txt}{hollow_note}")
 
     if breaks_seven_pairs and not flush_route_release:
         verdict = "建议不碰"
