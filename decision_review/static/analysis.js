@@ -333,6 +333,25 @@ function unreadyBanner() {
       parts.push(`<div class="rhythm-banner"><div><span class="badge-rhythm">节奏突变</span> <b>${names[s.seat]}</b></div><p>${names[s.seat]}在连续 <b>${rh.prevTsumo}</b> 巡摸切后突然手切 <b>${list(rh.tailTedashiTiles)}</b>（疑进听或换听，同手过胡锁已重置）。</p></div>`);
     }
   }
+  if (view.phase==="play" && !view.finished && view.wall>0 && view.wall<=16 && e?.status!=="complete") {
+    const wallCandidates=(ctx.tile_location || [])
+      .filter(r=>r.unresolved_count>0 && (
+        r.probabilities.wall>=0.50 ||
+        ((r.evidence || []).includes("dead_isolated_wall_prior") && r.probabilities.wall>=0.40)
+      ))
+      .sort((a,b)=>b.probabilities.wall-a.probabilities.wall)
+      .slice(0,5);
+    if (wallCandidates.length) {
+      const chips=wallCandidates.map(r=>{
+        const dead=(r.evidence || []).includes("dead_isolated_wall_prior");
+        const tip=dead
+          ? `${tileName(r.tile)} 仅余 1 张且邻张已绝，无法成对成顺（牌墙概率 ${pct(r.probabilities.wall,1)}）`
+          : `${tileName(r.tile)} 余 ${r.unresolved_count} 张，牌墙概率 ${pct(r.probabilities.wall,1)}`;
+        return `<span class="opp-chip ${dead?"dead-iso":"known"}" title="${esc(tip)}">${tileName(r.tile)} ${pct(r.probabilities.wall,0)}${dead?" · 死孤":""}</span>`;
+      }).join("");
+      parts.push(`<div class="iso-banner wall-hint"><div><span class="badge-iso">牌墙高概率牌</span> <b>余墙 ${view.wall} 张</b></div><div class="opp-chip-row">${chips}</div></div>`);
+    }
+  }
   return parts.join("");
 }
 function opponentRhythm(seatId) {
@@ -622,7 +641,9 @@ function wallPanel() {
   return title("牌张去向","共 27 种")+hint(known+"每张未见牌落在牌墙或另外三家的概率。风险列是牌墙加权后的听张风险，弃牌对比单独计算各家合并点炮风险。")+
     grid(["牌","未见","牌墙","下家","对家","上家","风险"],ctx.tile_location.map(r=>{
       const p=r.probabilities;
-      return [tile(r.tile),r.unresolved_count,...[p.wall,p.next,p.across,p.previous].map(x=>r.unresolved_count?pct(x,0):"—"),pct(e.risk_by_tile_named[r.tile])];
+      const dead=r.unresolved_count>0 && (r.evidence || []).includes("dead_isolated_wall_prior");
+      const wallCell=r.unresolved_count?(pct(p.wall,0)+(dead?'<em class="dead-tag" title="余1张且邻张已绝，无法成对成顺">死孤</em>':"")):"—";
+      return [tile(r.tile),r.unresolved_count,wallCell,...[p.next,p.across,p.previous].map(x=>r.unresolved_count?pct(x,0):"—"),pct(e.risk_by_tile_named[r.tile])];
     }),"wallGrid")+pressure();
 }
 function tracePanel() {

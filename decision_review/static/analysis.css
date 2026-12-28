@@ -53,7 +53,9 @@ aside footer { border-top:1px solid var(--line); background:#fbfcfa; padding:13p
 .opp-chip-label { color:#5d746a; font-size:11px; margin-right:2px }
 .opp-chip,.adj-chip { display:inline-block; padding:1px 6px; border-radius:5px; font-size:11px; font-weight:600; line-height:1.5 }
 .opp-chip.known { background:#eef5fc; border:1px solid #c6d7eb; color:#214e7d }
+.opp-chip.dead-iso { background:#fff4dc; border:1px solid #e9c983; color:#8b4d0e }
 .opp-chip.safe { background:#e9f7f0; border:1px solid #b8dfcd; color:#146553 }
+.dead-tag { display:inline-block; font-style:normal; margin-left:3px; padding:0 4px; border-radius:4px; background:#fff3d6; border:1px solid #e9c983; color:#8b4d0e; font-size:10px; font-weight:600; vertical-align:middle }
 .adj-chip.up { background:#fdf1ec; border:1px solid #ecc2b3; color:#9d2d18 }
 .adj-chip.down { background:#e9f7f0; border:1px solid #b8dfcd; color:#146553 }
 .safe-pill { display:inline-flex; align-items:center; gap:4px; padding:1px 6px; border-radius:999px; background:var(--safe-bg); border:1px solid var(--safe-bd); color:var(--safe-fg); font-size:11px; font-weight:700; line-height:1.5; vertical-align:middle; font-variant-numeric:tabular-nums }

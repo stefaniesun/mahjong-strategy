@@ -3,6 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import exp
 
+from decision_core.inference.tile_location import (
+    RELATIVE_TO_SLOT,
+    _visible_counts,
+    compute_swap_floors_by_slot,
+)
 from decision_core.types import ObservationStatus, PublicGameState, PublicPlayerState
 from engine.tiles import SUITS, Tile
 
@@ -172,10 +177,13 @@ def infer_suit_pressure(public: PublicGameState) -> SuitPressureTable:
         )
         for player in public.players
     }
-    for suit in SUITS:
+    swap_floors = compute_swap_floors_by_slot(public)
+    vis_counts = _visible_counts(public)
+    for suit_idx, suit in enumerate(SUITS):
         suit_code = suit.value
+        s_base = suit_idx * 9
         own_count = _player_suit_count(own, suit_code)
-        visible_count = _visible_suit_count(public, suit_code)
+        visible_count = sum(vis_counts[s_base : s_base + 9])
         remaining_count = max(0, 36 - visible_count)
         active_void_count = sum(
             player.void_suit.value == suit_code
@@ -198,11 +206,18 @@ def infer_suit_pressure(public: PublicGameState) -> SuitPressureTable:
             release_rate = releases / total if total else 0.0
             release_rates.append(release_rate)
             retention.append(1.0 - release_rate if total else 0.5)
+            player_slot = RELATIVE_TO_SLOT.get(player.relative_position)
+            other_swap_suit = sum(
+                sum(vec[s_base : s_base + 9])
+                for sl, vec in swap_floors.items()
+                if sl != player_slot
+            )
+            player_available = max(0, remaining_count - other_swap_suit)
             pressure = _midgame_flush_pressure(
                 public,
                 player,
                 suit_code,
-                remaining_count=remaining_count,
+                remaining_count=player_available,
                 active_void_count=active_void_count,
                 table_suit_releases=table_suit_releases,
                 table_total_releases=table_total_releases,

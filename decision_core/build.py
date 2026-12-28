@@ -79,12 +79,15 @@ def build_decision_snapshot(
         endgame=endgame,
     )
     importance = assess_decision_importance(public, candidates, strategy)
+    base_locations = locations
+    base_waits = waits
+    base_hand_types = hand_types
     joint = run_joint_inference(
         public,
-        tile_locations=locations,
+        tile_locations=base_locations,
         structures=structures,
-        waits=waits,
-        hand_types=hand_types,
+        waits=base_waits,
+        hand_types=base_hand_types,
         evidence=evidence,
         budget=importance.inference_budget,
     )
@@ -122,10 +125,10 @@ def build_decision_snapshot(
     if endgame.deep_analysis_required and joint.trace.budget != "deep":
         joint = run_joint_inference(
             public,
-            tile_locations=locations,
+            tile_locations=base_locations,
             structures=structures,
-            waits=waits,
-            hand_types=hand_types,
+            waits=base_waits,
+            hand_types=base_hand_types,
             evidence=evidence,
             budget="deep",
         )

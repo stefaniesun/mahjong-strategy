@@ -128,3 +128,59 @@ def test_propagate_waits_rewards_joint_shape_support_and_blocks_self_locked_tile
     assert updated.tile_probabilities[0] == 0.0
     assert updated.tile_probabilities[4] > updated.tile_probabilities[13]
 
+
+def test_dead_isolated_tile_receives_wall_prior_and_preserves_slot_totals() -> None:
+    """Dead-isolated tile (1 free copy, 0 free sequence partners) must get a higher wall
+    posterior than live tiles in the same suit while preserving global slot totals."""
+    from engine.hand import Hand
+    from engine.meld import Meld, MeldKind
+    from engine.tiles import Suit, parse_tile
+
+    game = Game(seed=211)
+    state = game.reset()
+    state.phase = "play"
+    state.void_suits = [Suit.TIAO, Suit.BING, Suit.TIAO, Suit.TIAO]
+    state.hands[0] = Hand.from_strings("5W 5W 5W 7W 9W 1B 2B 3B 4B 6B 2B".split())
+    state.hands[0].add_meld(Meld(MeldKind.KONG, (parse_tile("1W"),) * 4, exposed=True))
+    # Exhaust all 4 copies of 8B (3 in Seat 3 pong + 1 in Seat 1 river) and 3 copies of 9B -> 9B is dead-isolated.
+    state.hands[3].add_meld(Meld(MeldKind.PONG, (parse_tile("8B"),) * 3, exposed=True))
+    state.rivers[1] = [parse_tile("8B"), parse_tile("9B"), parse_tile("6B"), parse_tile("6B")]
+    state.rivers[2] = [parse_tile("9B"), parse_tile("9B"), parse_tile("3W"), parse_tile("3W")]
+    state.rivers[3] = [parse_tile("4W"), parse_tile("8W"), parse_tile("3W"), parse_tile("4W"), parse_tile("7W")]
+    state.wall = state.wall[:6]
+
+    public = from_engine(state, perspective_player=0).public
+    evidence = analyze_opponent_discard_evidence(public)
+    pressure = infer_suit_pressure(public)
+    structures = infer_hand_structures(public, pressure, evidence)
+    locations = infer_tile_location_beliefs(public)
+    waits = infer_wait_beliefs(public, structures, evidence, locations)
+    hand_types = infer_hand_type_beliefs(public, structures, waits, pressure)
+    result = run_joint_inference(
+        public,
+        tile_locations=locations,
+        structures=structures,
+        waits=waits,
+        hand_types=hand_types,
+        evidence=evidence,
+        budget="deep",
+    )
+
+    by_tile = {loc.tile: loc for loc in result.tile_locations}
+    assert "dead_isolated_wall_prior" in by_tile["9B"].evidence
+    assert by_tile["9B"].probabilities["wall"] > 0.40
+    assert by_tile["9B"].probabilities["wall"] > by_tile["7B"].probabilities["wall"] * 2.0
+    unresolved = sum(item.unresolved_count for item in result.tile_locations)
+    targets = {
+        "wall": public.wall_count.value,
+        "next": next(item for item in public.players if item.relative_position == 1).concealed_count.value,
+        "across": next(item for item in public.players if item.relative_position == 2).concealed_count.value,
+        "previous": next(item for item in public.players if item.relative_position == 3).concealed_count.value,
+    }
+    target_total = sum(targets.values())
+    for slot in LOCATION_ORDER:
+        observed = sum(item.unresolved_count * item.probabilities[slot] for item in result.tile_locations)
+        expected = targets[slot] * unresolved / target_total
+        assert abs(observed - expected) < 0.15
+
+

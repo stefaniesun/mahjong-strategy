@@ -61,3 +61,68 @@ def test_seven_pairs_belief_rises_for_zero_meld_middle_discards() -> None:
     assert "seven_pairs_candidate" not in struct_by[1].structure_paths
     assert by_id[3].seven_pairs == 0.0
 
+
+def test_pure_suit_pool_feasibility_and_swap_floor_conservation() -> None:
+    """Real-time pure-suit belief must respect other seats' swap floors and penalize
+    tight/broken pools that cannot form valid pure-suit melds/tenpai."""
+    from decision_core.inference.hand_type_belief import (
+        _can_complete_pure_win,
+        _min_pure_suit_shanten,
+        _pure_suit_pool_feasibility,
+    )
+    from engine.hand import Hand
+    from engine.meld import Meld, MeldKind
+    from engine.tiles import Suit, parse_tile
+
+    # Direct combinatorial check on Hand 3 Step 210 Seat 3 avail=[2,1,0,3,0,1,2,0,1], concealed=10:
+    # 0 slack, 3 dead-isolated tiles (2B, 6B, 9B), 0 pure tenpai hands, 0 live winning completions.
+    broken_avail = (2, 1, 0, 3, 0, 1, 2, 0, 1)
+    assert _min_pure_suit_shanten(broken_avail, 10) >= 1
+    assert not _can_complete_pure_win(broken_avail, 10)
+    assert _pure_suit_pool_feasibility(broken_avail, 10) < 0.05
+    # Shortage by even 1 tile -> strictly 0.0
+    assert _pure_suit_pool_feasibility((1, 1, 0, 3, 0, 1, 2, 0, 1), 10) == 0.0
+    # Rich connected pool -> unpenalized (1.0)
+    rich_avail = (2, 3, 3, 2, 3, 3, 2, 2, 2)
+    assert _min_pure_suit_shanten(rich_avail, 10) == 0
+    assert _can_complete_pure_win(rich_avail, 10)
+    assert _pure_suit_pool_feasibility(rich_avail, 10) == 1.0
+
+    # End-to-end swap-floor conservation: Seat 2 holds 2 swap-locked Bing tiles (3B, 8B) from Seat 0,
+    # leaving only 9 Bing tiles for Seat 3's 10 concealed slots -> Seat 3 pure_suit[B] MUST be 0.0!
+    game = Game(seed=213)
+    state = game.reset()
+    state.phase = "play"
+    state.swap_direction = 2  # Seat 0 gave to Seat 2
+    state.swap_choices = [
+        [parse_tile("3B"), parse_tile("5B"), parse_tile("8B")],
+        [parse_tile("1W"), parse_tile("2W"), parse_tile("3W")],
+        [parse_tile("1B"), parse_tile("2B"), parse_tile("6B")],
+        [parse_tile("1T"), parse_tile("2T"), parse_tile("3T")],
+    ]
+    state.void_suits = [Suit.TIAO, Suit.BING, Suit.TIAO, Suit.TIAO]
+    state.hands[0] = Hand.from_strings("5W 5W 5W 7W 9W 1B 2B 3B 4B 6B 2B".split())
+    state.hands[0].add_meld(Meld(MeldKind.KONG, (parse_tile("1W"),) * 4, exposed=True))
+    state.hands[2] = Hand.from_strings("3B 8B 4W 4W 6W 6W 7W 8W 9W 2W".split())
+    state.hands[2].add_meld(Meld(MeldKind.KONG, (parse_tile("5B"),) * 4, exposed=True))
+    state.hands[3] = Hand.from_strings("1B 2B 4B 4B 6W 7W 8W 9W 2W 3W".split())
+    state.hands[3].add_meld(Meld(MeldKind.PONG, (parse_tile("8B"),) * 3, exposed=True))
+    # Put enough Bing tiles into rivers so total visible Bing = 25 (remaining = 11),
+    # minus Seat 2's 2 swap-locked Bing tiles (3B, 8B) -> only 9 available for Seat 3 (< 10 concealed!).
+    state.rivers[0] = [parse_tile("2B"), parse_tile("3B"), parse_tile("7B")]
+    state.rivers[1] = [parse_tile("6B"), parse_tile("3B"), parse_tile("6B"), parse_tile("7B"), parse_tile("9B"), parse_tile("1B")]
+    state.rivers[2] = [parse_tile("9B"), parse_tile("9B"), parse_tile("1B")]
+    state.rivers[3] = [parse_tile("4W"), parse_tile("8W"), parse_tile("3W"), parse_tile("4W"), parse_tile("7W")]
+
+    public = from_engine(state, perspective_player=0).public
+    evidence = analyze_opponent_discard_evidence(public)
+    pressure = infer_suit_pressure(public)
+    structures = infer_hand_structures(public, pressure, evidence)
+    waits = infer_wait_beliefs(public, structures, evidence, infer_tile_location_beliefs(public))
+    by_id = {h.player_id: h for h in infer_hand_type_beliefs(public, structures, waits, pressure)}
+
+    assert pressure.get("B").remaining_count == 11
+    assert pressure.get("B").flush_pressure_by_player[3] == 0.0
+    assert by_id[3].pure_suit[2] == 0.0
+
+

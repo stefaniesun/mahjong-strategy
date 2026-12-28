@@ -138,18 +138,28 @@ function pureSuitStatus(seatId) {
     ...((e?.isolated_suits || []).filter(x => x.seat === seatId && x.pure_suit_status === "impossible_insufficient_tiles").map(x => x.suit)),
     ...((e?.pure_suit_scenarios || []).filter(x => x.seat === seatId && x.pure_suit_status === "impossible_insufficient_tiles").map(x => x.suit)),
   ]);
+  const unreadyPureSuits = new Set([
+    ...((e?.isolated_suits || []).filter(x => x.seat === seatId && x.pure_suit_status === "pure_unready").map(x => x.suit)),
+    ...((e?.pure_suit_scenarios || []).filter(x => x.seat === seatId && x.pure_suit_status === "pure_unready").map(x => x.suit)),
+  ]);
   const ranked = b.pure_suit.map((p, i) => ({
     suit: codes[i],
     suitName: suits[codes[i]],
     prob: impossibleSuits.has(codes[i]) ? 0 : Math.max(0, Math.min(1, Number(p) || 0)),
     impossible: impossibleSuits.has(codes[i]),
+    pureUnready: unreadyPureSuits.has(codes[i]),
   })).sort((a, b) => b.prob - a.prob);
   const top = ranked[0];
   const second = ranked[1]?.prob ?? 0;
   const gap = top.prob - second;
   let level = "normal";
   let label = "常规";
-  if (top.prob >= PURE_SUIT_DANGER && (gap >= 0.15 || top.prob >= 0.70)) {
+  if (top.pureUnready) {
+    if (top.prob >= 0.30) {
+      level = "watch";
+      label = `疑似${top.suitName}清(无叫)`;
+    }
+  } else if (top.prob >= PURE_SUIT_DANGER && (gap >= 0.15 || top.prob >= 0.70)) {
     level = "danger";
     label = `高危${top.suitName}清`;
   } else if (top.prob >= PURE_SUIT_WATCH && gap >= 0.12) {

@@ -5,6 +5,11 @@ from math import exp
 
 from decision_core.inference.opponent_evidence import OpponentDiscardEvidence
 from decision_core.inference.suit_pressure import SuitPressureTable
+from decision_core.inference.tile_location import (
+    RELATIVE_TO_SLOT,
+    _visible_counts,
+    compute_swap_floors_by_slot,
+)
 from decision_core.types import PublicGameState
 from engine.tiles import SUITS
 
@@ -42,13 +47,19 @@ def infer_hand_structures(
     suit_pressure: SuitPressureTable,
     evidence: tuple[OpponentDiscardEvidence, ...],
 ) -> tuple[HandStructureBelief, ...]:
+    from decision_core.inference.hand_type_belief import _pure_suit_pool_feasibility
+
     by_player = {item.player_id: item for item in evidence}
+    vis_counts = _visible_counts(public)
+    swap_floors = compute_swap_floors_by_slot(public)
     result: list[HandStructureBelief] = []
     for player in public.players:
         if player.relative_position == 0 or bool(player.won.value):
             continue
         item = by_player[player.player_id]
         fixed_suits = {t[-1] for meld in player.melds.value or () for t in meld.tiles}
+        concealed = int(player.concealed_count.value or 0) if player.concealed_count.value is not None else 0
+        player_slot = RELATIVE_TO_SLOT.get(player.relative_position)
         weights: list[float] = []
         paths: list[str] = []
         for index, suit in enumerate(SUITS):
@@ -57,7 +68,18 @@ def infer_hand_structures(
             weight = pressure * (0.15 if void else 1.0)
             weights.append(max(0.01, weight))
             if pressure >= 0.62 and not void and not fixed_suits - {suit.value}:
-                paths.append(f"pure_suit_{suit.value}")
+                s_base = index * 9
+                avail = tuple(
+                    max(
+                        0,
+                        4
+                        - vis_counts[s_base + r]
+                        - sum(vec[s_base + r] for sl, vec in swap_floors.items() if sl != player_slot),
+                    )
+                    for r in range(9)
+                )
+                if pressure * _pure_suit_pool_feasibility(avail, concealed) >= 0.45:
+                    paths.append(f"pure_suit_{suit.value}")
         total = sum(weights)
         distribution = tuple(weight / total for weight in weights)
         meld_count = len(player.melds.value or ()) if player.melds.value is not None else 0

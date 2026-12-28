@@ -163,6 +163,9 @@ def run_joint_inference(
         if max(location_delta, wait_delta) < 1e-4:
             break
 
+    if steps:
+        current_locations = _apply_dead_isolated_wall_prior(public, current_locations)
+
     confidence = _trace_confidence(current_locations, current_waits, current_types, steps)
     trace = InferenceTrace(
         method="joint_conservation.v1",
@@ -486,11 +489,116 @@ def _propagate_hand_types(
     return tuple(result)
 
 
+def _is_dead_isolated_tile(free_counts: tuple[int, ...] | list[int], idx: int) -> bool:
+    """True when `idx` has exactly 1 free unseen copy and cannot form any sequence in `free_counts`.
+
+    Such a tile cannot form a pair, triplet, or sequence for any opponent without
+    already-consumed tiles, so strong-table empirical wall probability is ~85% (vs ~58% prior).
+    """
+    if free_counts[idx] != 1:
+        return False
+    base = (idx // 9) * 9
+    r = idx % 9
+    if r >= 2 and free_counts[base + r - 2] > 0 and free_counts[base + r - 1] > 0:
+        return False
+    if 1 <= r <= 7 and free_counts[base + r - 1] > 0 and free_counts[base + r + 1] > 0:
+        return False
+    if r <= 6 and free_counts[base + r + 1] > 0 and free_counts[base + r + 2] > 0:
+        return False
+    return True
+
+
+def _apply_dead_isolated_wall_prior(
+    public: PublicGameState,
+    locations: tuple[TileLocationBelief, ...],
+) -> tuple[TileLocationBelief, ...]:
+    """Single-pass Oracle-calibrated wall prior for dead-isolated tiles (m=0.18, terminal x0.65).
+
+    Applied once per tile (guarded by evidence tag) to prevent multi-iteration overconfidence
+    when `build_decision_snapshot` upgrades from `standard` to `deep` budget, while preserving
+    swap-three floors and global slot conservation.
+    """
+    wall_n = _wall_count(public)
+    if wall_n <= 0 or len(locations) < 27:
+        return locations
+    swap_floors = compute_swap_floors_by_slot(public)
+    free_counts = [0] * 27
+    for loc in locations:
+        fixed_sum = sum(min(loc.unresolved_count, vec[loc.tile_index]) for vec in swap_floors.values())
+        free_counts[loc.tile_index] = max(0, loc.unresolved_count - fixed_sum)
+
+    targets = _slot_targets(public)
+    total_target = sum(targets.values())
+    if total_target <= 0.0:
+        return locations
+    base_wall_share = targets["wall"] / total_target
+
+    updated = list(locations)
+    pinned: set[int] = set()
+    changed = False
+    for i, loc in enumerate(locations):
+        if loc.unresolved_count <= 0:
+            continue
+        fixed_sum = sum(min(loc.unresolved_count, vec[loc.tile_index]) for vec in swap_floors.values())
+        if fixed_sum > 0:
+            continue
+        if not _is_dead_isolated_tile(free_counts, loc.tile_index):
+            continue
+        if "dead_isolated_wall_prior" in loc.evidence:
+            pinned.add(loc.tile_index)
+            continue
+        pw = max(0.0, min(1.0, float(loc.probabilities.get("wall", 0.0))))
+        is_terminal = (loc.tile_index % 9) in (0, 8)
+        mm = 0.18 * (0.65 if is_terminal else 1.0)
+        w = max(pw, base_wall_share)
+        opp_raw = {
+            slot: max(0.0, float(loc.probabilities.get(slot, 0.0))) * mm
+            for slot in ("next", "across", "previous")
+        }
+        opp_sum = sum(opp_raw.values())
+        denom = w + opp_sum
+        if denom <= 1e-12:
+            continue
+        probs = {
+            "wall": w / denom,
+            "next": opp_raw["next"] / denom,
+            "across": opp_raw["across"] / denom,
+            "previous": opp_raw["previous"] / denom,
+        }
+        updated[i] = replace(
+            loc,
+            probabilities=probs,
+            evidence=tuple(dict.fromkeys(loc.evidence + ("dead_isolated_wall_prior",))),
+        )
+        pinned.add(loc.tile_index)
+        changed = True
+
+    if not changed:
+        return locations
+
+    unresolved_total = sum(item.unresolved_count for item in updated)
+    scaled_targets = {k: v * unresolved_total / total_target for k, v in targets.items()}
+    pinned_wall_mass = sum(
+        item.unresolved_count * item.probabilities.get("wall", 0.0)
+        for item in updated
+        if item.tile_index in pinned
+    )
+    if pinned_wall_mass <= scaled_targets["wall"] * 0.90:
+        return _project_slot_totals(
+            public,
+            tuple(updated),
+            swap_floors=swap_floors,
+            pinned_indices=pinned,
+        )
+    return _project_slot_totals(public, tuple(updated), swap_floors=swap_floors)
+
+
 def _project_slot_totals(
     public: PublicGameState,
     locations: tuple[TileLocationBelief, ...],
     *,
     swap_floors: Mapping[str, tuple[int, ...]] | None = None,
+    pinned_indices: set[int] | None = None,
 ) -> tuple[TileLocationBelief, ...]:
     target = _slot_targets(public)
     unresolved_total = sum(item.unresolved_count for item in locations)
@@ -499,14 +607,33 @@ def _project_slot_totals(
         return locations
     target = {key: value * unresolved_total / target_total for key, value in target.items()}
     floors = swap_floors or {}
-    projected = list(locations)
-    for _ in range(2):
-        current = {
-            slot: sum(item.unresolved_count * item.probabilities.get(slot, 0.0) for item in projected)
+    pinned = pinned_indices or set()
+    if pinned:
+        pinned_mass = {
+            slot: sum(
+                item.unresolved_count * item.probabilities.get(slot, 0.0)
+                for item in locations
+                if item.tile_index in pinned
+            )
             for slot in LOCATION_ORDER
         }
+        rem_target = {slot: max(0.0, target[slot] - pinned_mass[slot]) for slot in LOCATION_ORDER}
+    else:
+        rem_target = target
+    projected = list(locations)
+    for _ in range(12):
+        current = {
+            slot: sum(
+                item.unresolved_count * item.probabilities.get(slot, 0.0)
+                for item in projected
+                if item.tile_index not in pinned
+            )
+            for slot in LOCATION_ORDER
+        }
+        if max(abs(current[slot] - rem_target[slot]) for slot in LOCATION_ORDER) < 1e-3:
+            break
         for index, item in enumerate(projected):
-            if item.unresolved_count <= 0:
+            if item.unresolved_count <= 0 or item.tile_index in pinned:
                 continue
             fixed = {
                 slot: min(item.unresolved_count, vec[item.tile_index])
@@ -516,7 +643,7 @@ def _project_slot_totals(
             fixed_sum = min(item.unresolved_count, sum(fixed.values()))
             free_unres = max(0, item.unresolved_count - fixed_sum)
             scaled = {
-                slot: item.probabilities.get(slot, 0.0) * (target[slot] / current[slot] if current[slot] > 1e-9 else 1.0)
+                slot: item.probabilities.get(slot, 0.0) * (rem_target[slot] / current[slot] if current[slot] > 1e-9 else 1.0)
                 for slot in LOCATION_ORDER
             }
             norm = _normalize(scaled)
