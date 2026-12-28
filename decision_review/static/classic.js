@@ -444,6 +444,7 @@ function tenpaiDockHtml(previewCode = null) {
 
   let waits = null;
   let headHtml = '';
+  let discardCode = null;
   if (info.mode === 'wait' && info.shanten === 0 && info.waits && info.waits.length) {
     waits = info.waits;
     const total = waits.reduce((s, w) => s + (Number(w.remaining) || 0), 0);
@@ -467,6 +468,7 @@ function tenpaiDockHtml(previewCode = null) {
     if (!chosen && !previewCode && !selected.length && topPick()?.kind !== 'self_win') chosen = tp.best;
     if (chosen && chosen.waits && chosen.waits.length) {
       waits = chosen.waits;
+      discardCode = fromLabel(chosen.tile);
       headHtml = `打 ${miniL(chosen.tile)} 听`;
     }
   }
@@ -508,7 +510,9 @@ function tenpaiDockHtml(previewCode = null) {
   const allOutOfWall = !deadAll && waits.every(w => (w.wall_expected === undefined ? 1 : Number(w.wall_expected)) < 0.05);
   const guardNote = allOutOfWall && Number(view.wall) <= 18 ? ' · 守叫免赔' : '';
   const headSub = (deadAll ? '全部已绝' : (nWait > 1 ? `活口 ${totalLive} 张` : `独听 ${totalLive} 张`)) + guardNote;
-  return `<div class="tenpai-dock ${deadAll ? 'dead' : ''}"><div class="td-head"><div class="td-title">${headHtml}</div><div class="td-sum">${headSub}</div></div><div class="td-list">${itemsHtml}</div></div>`;
+  const sInfo = discardCode && typeof safetyByTileMap === 'function' ? safetyByTileMap()[discardCode] : null;
+  const safeTag = sInfo ? `<div class="td-safe" style="--safe-bg:${sInfo.colors.solid}">安全 ${sInfo.score}</div>` : '';
+  return `<div class="tenpai-dock ${deadAll ? 'dead' : ''}"><div class="td-head"><div class="td-title">${headHtml}</div><div class="td-sum">${headSub}</div>${safeTag}</div><div class="td-list">${itemsHtml}</div></div>`;
 }
 
 // 这张听口到底有没有戏: 明确给结论, 而不是丢一堆数字让人自己算
