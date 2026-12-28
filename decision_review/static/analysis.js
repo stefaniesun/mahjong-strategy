@@ -312,7 +312,74 @@ function unreadyBanner() {
       parts.push(`<div class="iso-banner"><div><span class="badge-iso">清一色条件推演 · 疑似${sName}清</span> <b>${opp}（置信 ${pct(sc.pure_confidence,0)}）</b></div><p>${opp}${basis}：若为${sName}清一色，可能听 <b>${waits}</b>（最高 ${sc.pure_suit_max_fan} 番）。</p></div>`);
     }
   }
+  for (const s of view.seats.slice(1)) {
+    if (s.won || unready.includes(s.seat)) continue;
+    const rh=opponentRhythm(s.seat);
+    if (rh?.suddenTedashi && rh.prevTsumo>=4) {
+      parts.push(`<div class="rhythm-banner"><div><span class="badge-rhythm">节奏突变</span> <b>${names[s.seat]}</b></div><p>${names[s.seat]}在连续 <b>${rh.prevTsumo}</b> 巡摸切后突然手切 <b>${list(rh.tailTedashiTiles)}</b>（疑进听或换听，同手过胡锁已重置）。</p></div>`);
+    }
+  }
   return parts.join("");
+}
+function opponentRhythm(seatId) {
+  const evs=(snapshot?.public?.events || []).filter(ev=>ev.kind==="discard" && ev.player_id===seatId && ev.tile && ev.mode);
+  if (!evs.length) return null;
+  const recent=evs.slice(-6);
+  let i=evs.length-1;
+  const tailTedashiTiles=[];
+  while (i>=0 && evs[i].mode==="tedashi") { tailTedashiTiles.unshift(evs[i].tile); i--; }
+  let prevTsumo=0;
+  if (tailTedashiTiles.length) {
+    while (i>=0 && evs[i].mode==="tsumogiri") { prevTsumo++; i--; }
+  }
+  let tailTsumo=0;
+  if (!tailTedashiTiles.length) {
+    let j=evs.length-1;
+    while (j>=0 && evs[j].mode==="tsumogiri") { tailTsumo++; j--; }
+  }
+  return {
+    recent,
+    tailTedashiTiles,
+    prevTsumo,
+    tailTsumo,
+    suddenTedashi: tailTedashiTiles.length>0 && prevTsumo>=3
+  };
+}
+function enumInsightsHtml(e, tenpaiLive) {
+  if (!e || e.status!=="complete") return "";
+  const chips=[];
+  const activePick=chosenCandidate() || topPick();
+  const waitCodes=activePick?.action.kind==="discard" && activePick.hand_shape.keeps_ting
+    ? (activePick.extensions.useful_tiles || [])
+    : (ctx.own_hand_structure?.ting_tiles || []);
+  if (view.wall>0 && waitCodes.length && Array.isArray(e.expected_wall_copies)) {
+    const sumWall=waitCodes.reduce((acc,code)=>{
+      const idx=tileIdx(code);
+      return acc+(idx>=0?(e.expected_wall_copies[idx]||0):0);
+    },0);
+    if (sumWall<=0.001) {
+      chips.push(`<span class="enum-chip warn">听口 ${list(waitCodes)} 牌墙 0% · 纯保叫</span>`);
+    } else {
+      chips.push(`<span class="enum-chip ok">听口牌墙期望 ${fixed(sumWall,2)} 张</span>`);
+    }
+  }
+  if (view.wall>0 && e.next_draw_seat!=null && e.next_draw_zimo_prob<=0.05) {
+    const nextSeatRow=tenpaiLive.find(s=>s.seat===e.next_draw_seat);
+    const noWallRatio=nextSeatRow && e.worlds>0 ? nextSeatRow.no_wall_outs/e.worlds : 0;
+    if (noWallRatio>=0.70) {
+      chips.push(`<span class="enum-chip ok">${names[e.next_draw_seat]}下巡自摸 ${pct(e.next_draw_zimo_prob,1)}（${pct(noWallRatio,0)} 牌墙无胡张）</span>`);
+    }
+  }
+  if (view.wall>0 && Array.isArray(e.weighted_wall_prob)) {
+    const highWall=e.weighted_wall_prob.map((p,i)=>[ctx.tile_location[i]?.tile,p])
+      .filter(([c,p])=>c && p>=0.70)
+      .sort((a,b)=>b[1]-a[1])
+      .slice(0,4);
+    if (highWall.length) {
+      chips.push(`<span class="enum-chip info">高概率牌墙：${highWall.map(([c,p])=>`${tileName(c)} ${pct(p,0)}`).join(" · ")}</span>`);
+    }
+  }
+  return chips.length ? `<span class="enum-insights">${chips.join("")}</span>` : "";
 }
 function enumerationPanel(explain=false) {
   const e=ctx.endgame_enumeration;
@@ -360,10 +427,14 @@ function enumerationPanel(explain=false) {
   const allocations=e.allocations?.map((a,i)=>`<div class="allocation"><b>组合 ${i+1}</b>
     ${a.hands.map((h,j)=>`<div>${names[e.seats[j].seat]}　${list(h)||"无"}</div>`).join("")}
     <div>牌墙　${list(a.wall)||"已空"}</div></div>`).join("");
+  const highWallNote=view.wall && Array.isArray(e.weighted_wall_prob)
+    ? e.weighted_wall_prob.map((p,i)=>[ctx.tile_location[i]?.tile,p]).filter(([c,p])=>c && p>=0.70).sort((a,b)=>b[1]-a[1]).slice(0,6)
+    : [];
+  const insights=enumInsightsHtml(e,tenpaiLive);
   return `<details class="enumeration" ${explain?"open":""}>
     <summary><span>尾局枚举 <strong>${countText(e.worlds)}</strong> 种</span>
       <span>${view.wall?"牌墙 "+countText(e.walls)+" 种":"牌墙已空"}</span>
-      <span class="enum-stats"><span>${assumption}</span>${stats}</span></summary>
+      <span class="enum-stats"><span>${assumption}</span>${stats}</span>${insights}</summary>
     <div class="enum-body">
       ${grid(["座位","状态","独立手牌","联合后"],e.seats.map(s=>[
         names[s.seat],
@@ -372,7 +443,7 @@ function enumerationPanel(explain=false) {
         countText(s.compatible)
       ]))}
       ${hint("按三家暗手的搭配计数，同牌不分副本，牌墙不计顺序。组合数不代表实战概率。")}
-      ${view.wall?hint("牌墙张数　"+range+(e.certain_wall.length?"<br>必在牌墙　"+list(e.certain_wall):"")):""}
+      ${view.wall?hint("牌墙张数　"+range+(e.certain_wall.length?"<br>必在牌墙　"+list(e.certain_wall):"")+(highWallNote.length?"<br>高概率在墙　"+highWallNote.map(([c,p])=>`${tileName(c)} ${pct(p,0)}`).join("　"):"")):""}
       ${groups}
       ${allocations?`<details><summary>全部 ${e.worlds} 种搭配</summary>${hint("只列未亮出的暗手，不含副露和已亮胡牌张。")}${allocations}</details>`:""}
     </div></details>`;
@@ -433,6 +504,15 @@ function opponentsPanel() {
     const passedChips=passedTiles.length
       ? `<div class="opp-chip-row" title="最近一次手切或鸣牌后放过未胡的牌（含1/9端张过水筋推断）"><span class="opp-chip-label">同手已过水</span>${passedTiles.map(t=>`<span class="opp-chip safe">${tileName(t)}</span>`).join("")}</div>`
       : "";
+    const rh=opponentRhythm(id);
+    const rhythmAlert=rh?.suddenTedashi
+      ? `<div class="rhythm-banner compact"><p>⚡ 连续 <b>${rh.prevTsumo}</b> 巡摸切后突然手切 <b>${list(rh.tailTedashiTiles)}</b>（疑进听/换听，过胡锁已重置）。</p></div>`
+      : rh && rh.tailTsumo>=3
+      ? `<div class="opp-chip-row"><span class="opp-chip-label">切牌节奏</span><span class="opp-chip safe">近 ${rh.tailTsumo} 巡连续摸切（手牌定型）</span></div>`
+      : "";
+    const recentStrip=rh?.recent?.length
+      ? `<div class="opp-chip-row"><span class="opp-chip-label">近期牌河</span>${rh.recent.map(ev=>`<span class="rhythm-chip ${ev.mode==="tedashi"?"tedashi":"tsumo"}">${ev.mode==="tedashi"?"手":"摸"} ${tileName(ev.tile)}</span>`).join("")}</div>`
+      : "";
     const isoNote=seatIso.map(iso=>{
       const sName=suits[iso.suit];
       if (iso.pure_suit_status==="impossible_insufficient_tiles")
@@ -457,7 +537,7 @@ function opponentsPanel() {
           seatTraps.length ? `<div class="pong-warn">⚠ 防喂碰进听：打出 ${seatTraps.map(t=>`${tileName(t.tile)}（${pct(t.prob,0)}${t.post_waits?.length?" → 听 "+t.post_waits.map(tileName).join("、"):""}）`).join("、")} 会让该家碰牌直接进听。</div>` : ""
         }</div>`
       : "";
-    return head+knownVoidNote+unreadyNote+isoNote+knownChips+passedChips+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌",confirmedUnready?"0% · 未听":pct(w.tenpai_probability)],["换听",confirmedUnready?"0%":pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
+    return head+knownVoidNote+unreadyNote+rhythmAlert+isoNote+knownChips+passedChips+recentStrip+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌",confirmedUnready?"0% · 未听":pct(w.tenpai_probability)],["换听",confirmedUnready?"0%":pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
       grid(["花色","弃出","暗手占比","清一色倾向"],Object.values(suits).map((name,i)=>[name,ev.suit_counts[i],pct(st.suit_distribution[i]),pct(b.pure_suit[i])]))+
       hint(`手切 ${ev.tedashi_count} 次 · 摸切 ${ev.tsumogiri_count} 次 · 重复打出 ${ev.repeated_tile_count} 次`)+
       (retained.length && ev.discard_count>=4?hint(`前 ${Math.min(6,ev.discard_count)} 次出牌没有打过${retained.join("、")}。`):"")+

@@ -66,6 +66,18 @@ aside footer { border-top:1px solid var(--line); background:#fbfcfa; padding:13p
 .safe-meter-head strong { font-size:13px; font-variant-numeric:tabular-nums }
 .safe-track { position:relative; height:8px; border-radius:999px; background:linear-gradient(90deg,#d93025 0%,#ea580c 26%,#eab308 50%,#65a30d 76%,#16a34a 100%); box-shadow:inset 0 1px 2px rgba(0,0,0,.18) }
 .safe-knob { position:absolute; top:50%; width:14px; height:14px; border-radius:50%; transform:translate(-50%,-50%); border:2px solid #fff; box-shadow:0 1px 4px rgba(0,0,0,.38) }
+.rhythm-banner { margin-top:8px; padding:9px 12px; border-radius:10px; border:1px solid #eccf99; background:#fff9ec; color:#7c4710; font-size:12px; line-height:1.65 }
+.rhythm-banner.compact { margin:6px 0 6px; padding:7px 10px }
+.rhythm-banner p { margin:3px 0 0; color:#865018 }
+.badge-rhythm { display:inline-block; background:#c26a12; color:#fff; font-size:11px; font-weight:700; padding:1px 6px; border-radius:5px; vertical-align:middle; margin-right:4px }
+.enum-insights { grid-area:3/1/4/4; display:flex; flex-wrap:wrap; gap:4px 5px; margin-top:6px }
+.enum-chip { display:inline-block; padding:1px 6px; border-radius:5px; font-size:11px; font-weight:600; line-height:1.55 }
+.enum-chip.warn { background:#fff3d6; border:1px solid #ebd091; color:#8d4b0f }
+.enum-chip.ok { background:#e4f5ec; border:1px solid #b5dcc8; color:#135d4b }
+.enum-chip.info { background:#e8f2fc; border:1px solid #c1d6ec; color:#1e4a79 }
+.rhythm-chip { display:inline-block; padding:1px 5px; border-radius:4px; font-size:11px; font-weight:600; line-height:1.45 }
+.rhythm-chip.tedashi { background:#fff3dc; border:1px solid #e9cb8d; color:#8f4c12 }
+.rhythm-chip.tsumo { background:#f1f4f2; border:1px solid #d9e1dc; color:#5d7067 }
 #analysis h3 { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:15px; padding-top:20px; margin:0 0 10px }
 #analysis h3:first-child { padding-top:0 }
 h3 small { font-weight:400 }

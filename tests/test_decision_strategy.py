@@ -461,12 +461,14 @@ def test_review_ui_static_assets_reflect_upgraded_engine():
     assert "haidiBanner" in analysis_js
     assert "握换出缺门" in analysis_js
     assert "safetyMeter" in analysis_js and "safetyPill" in analysis_js
+    assert "opponentRhythm" in analysis_js and "enumInsightsHtml" in analysis_js
     assert "safetyForCandidate" in table_js and "safetyColors" in table_js
     assert "hand-safe" in classic_js and ".hand-safe" in table_css
     assert "risk_adjustments" in strategy_js
     assert "战术基线分" in strategy_js
     assert ".haidi-banner" in analysis_css and ".exact-cost" in analysis_css and ".adj-chip" in analysis_css
     assert ".safe-pill" in analysis_css and ".safe-track" in analysis_css
+    assert ".enum-insights" in analysis_css and ".rhythm-banner" in analysis_css
 
 
 def test_two_shanten_lookahead_preserves_independent_pair_over_narrow_collapse():
