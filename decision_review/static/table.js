@@ -25,6 +25,70 @@ const list = codes => codes.map(tileName).join(" ");
 const signed = n => (n>0?"+":"")+n;
 const tile = code => tileHtml(code, "mini");
 const tiles = codes => codes.map(c=>tile(c)).join("");
+const tileIdxOf = code => code ? ["W","T","B"].indexOf(code[1])*9 + (+code[0]-1) : -1;
+function safetyHue(score) {
+  const s = Math.max(0, Math.min(100, Number(score) || 0));
+  return s <= 50 ? Math.round((s / 50) * 42) : Math.round(42 + ((s - 50) / 50) * 98);
+}
+function safetyColors(score) {
+  const h = safetyHue(score);
+  const s = Math.max(0, Math.min(100, Number(score) || 0));
+  const solidL = s >= 35 && s <= 65 ? 36 : 38;
+  return {
+    hue: h,
+    solid: `hsl(${h}, 78%, ${solidL}%)`,
+    softBg: `hsla(${h}, 82%, 46%, 0.14)`,
+    softBorder: `hsla(${h}, 74%, 38%, 0.42)`,
+    text: `hsl(${h}, 78%, 28%)`,
+  };
+}
+function safetyLabel(score) {
+  if (score >= 90) return "极安全";
+  if (score >= 75) return "较安全";
+  if (score >= 55) return "留意";
+  if (score >= 35) return "偏危";
+  if (score >= 15) return "高危";
+  return "极危";
+}
+function safetyForCandidate(c) {
+  if (!c || c.action.kind !== "discard") return null;
+  const code = c.action.tile;
+  const idx = tileIdxOf(code);
+  const e = ctx?.endgame_enumeration;
+  let prob = c.defense?.multi_ron_probability ?? 0;
+  let source = "综合风险";
+  const stratRow = ctx?.strategy?.discards?.find(r => r.action_id === c.action_id);
+  const v2Prob = stratRow?.dealin_prob;
+  if (e?.status === "complete" && idx >= 0 && Array.isArray(e.weighted_dealin_prob)) {
+    prob = e.weighted_dealin_prob[idx] ?? 0;
+    const pongTrap = Array.isArray(e.pong_into_tenpai_prob) ? (e.pong_into_tenpai_prob[idx] ?? 0) : 0;
+    if (pongTrap >= 0.35) prob = Math.max(prob, pongTrap * 0.35);
+    source = "尾局精确";
+  } else {
+    const activeOpps = (view?.seats || []).slice(1).filter(s => !s.won);
+    const unreadySet = new Set(e?.proven_unready_seats || []);
+    const allKnownSafe = activeOpps.length > 0 && activeOpps.every(s =>
+      unreadySet.has(s.seat) || (s.void && (s.known_tiles || []).some(t => t.endsWith(s.void)))
+    );
+    if (allKnownSafe) {
+      prob = 0;
+      source = "全员未听";
+    } else if (typeof v2Prob === "number") {
+      prob = Math.max(prob, v2Prob);
+    }
+  }
+  prob = Math.max(0, Math.min(1, Number(prob) || 0));
+  const score = prob <= 0.002 ? 100 : Math.max(0, Math.min(100, Math.round(100 * Math.pow(1 - prob, 3.6))));
+  return { score, prob, label: safetyLabel(score), source, colors: safetyColors(score) };
+}
+function safetyByTileMap() {
+  const map = {};
+  if (!Array.isArray(candidates)) return map;
+  for (const c of candidates) {
+    if (c.action.kind === "discard") map[c.action.tile] = safetyForCandidate(c);
+  }
+  return map;
+}
 function label(a) {
   if (!a) return "—";
   if (a.kind==="swap_three") return "换出 "+list(a.tiles);

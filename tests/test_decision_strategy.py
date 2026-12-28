@@ -450,16 +450,23 @@ def test_review_ui_static_assets_reflect_upgraded_engine():
     static_dir = Path(__file__).resolve().parents[1] / "decision_review" / "static"
     analysis_js = (static_dir / "analysis.js").read_text(encoding="utf-8")
     strategy_js = (static_dir / "strategy.js").read_text(encoding="utf-8")
+    table_js = (static_dir / "table.js").read_text(encoding="utf-8")
+    classic_js = (static_dir / "classic.js").read_text(encoding="utf-8")
     analysis_css = (static_dir / "analysis.css").read_text(encoding="utf-8")
+    table_css = (static_dir / "table.css").read_text(encoding="utf-8")
     assert "尚未用它约束持牌概率" not in analysis_js
     assert "概率尚未校准" not in analysis_js
     assert "expected_dealin_cost" in analysis_js
     assert "passed_since_tedashi" in analysis_js
     assert "haidiBanner" in analysis_js
     assert "握换出缺门" in analysis_js
+    assert "safetyMeter" in analysis_js and "safetyPill" in analysis_js
+    assert "safetyForCandidate" in table_js and "safetyColors" in table_js
+    assert "hand-safe" in classic_js and ".hand-safe" in table_css
     assert "risk_adjustments" in strategy_js
     assert "战术基线分" in strategy_js
     assert ".haidi-banner" in analysis_css and ".exact-cost" in analysis_css and ".adj-chip" in analysis_css
+    assert ".safe-pill" in analysis_css and ".safe-track" in analysis_css
 
 
 def test_two_shanten_lookahead_preserves_independent_pair_over_narrow_collapse():

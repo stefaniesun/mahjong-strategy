@@ -31,6 +31,20 @@ function renderAnalysis() {
   updateChoice();
   $("analysis").scrollTop=0;
 }
+function safetyPill(c, withPrefix=false) {
+  const s = safetyForCandidate(c);
+  if (!s) return "";
+  const tip = `安全度 ${s.score}/100（${s.label} · ${s.source}点炮风险 ${pct(s.prob, 1)}）`;
+  return `<span class="safe-pill" style="--safe-bg:${s.colors.softBg};--safe-bd:${s.colors.softBorder};--safe-fg:${s.colors.text};--safe-dot:${s.colors.solid}" title="${esc(tip)}"><i></i>${withPrefix?"安全 ":""}${s.score}</span>`;
+}
+function safetyMeter(c) {
+  const s = safetyForCandidate(c);
+  if (!s) return "";
+  return `<div class="safe-meter">
+    <div class="safe-meter-head"><span>安全度 <small>0 极危 → 100 极安全</small></span><strong style="color:${s.colors.text}">${s.score} / 100 · ${s.label}</strong></div>
+    <div class="safe-track"><span class="safe-knob" style="left:${s.score}%;background:${s.colors.solid}"></span></div>
+  </div>`;
+}
 function choiceDetail() {
   const c=chosenCandidate()||topPick();
   if (!c || c.action.kind!=="discard") return "";
@@ -63,7 +77,7 @@ function choiceDetail() {
     ? `<div class="pong-warn">⚠ 喂碰进听：打出 ${tileName(c.action.tile)} 有 ${trap.map(t=>`${names[t.seat]} ${pct(t.prob,0)}${t.post_waits?.length?"（碰后听 "+t.post_waits.map(tileName).join("、")+"）":""}`).join("；")} 概率让未听牌对手碰牌直接进听。</div>`
     : "";
   return `<div class="detail"><b>${label(c.action)} 后</b>　${shanten(c.hand_shape.post_shanten)} · 进张 ${c.hand_shape.useful_live_count} 张
-    <p>${useful?.length?list(useful):"暂无有效进张"}</p><small>点炮估计　${risks||"—"}</small>${exactCostNote}${trapNote}${scoreDetail(c)}</div>`;
+    ${safetyMeter(c)}<p>${useful?.length?list(useful):"暂无有效进张"}</p><small>点炮估计　${risks||"—"}</small>${exactCostNote}${trapNote}${scoreDetail(c)}</div>`;
 }
 function compareSelection() {
   const alt=chosenCandidate() || byId(view.actual_action?.action_id);
@@ -150,9 +164,9 @@ function actionTable() {
     return pct(p,1)+(cost>0.005?`<span class="cost-tag">${fixed(cost,1)}分</span>`:"");
   };
   const row=c=>[actionPreview(c),shanten(c.hand_shape.post_shanten),c.hand_shape.useful_live_count+" 张",
-    ...(fast?[pct(c.future.wall_draw_probability)]:[]),dealinCell(c),
+    ...(fast?[pct(c.future.wall_draw_probability)]:[]),safetyPill(c),dealinCell(c),
     ...(scored?[fixed(scoreOf(c.action_id).ev_score)]:[])];
-  const head=["打出","牌型","进张",...(fast?["摸进率"]:[]),hasExact?"精确点炮":"点炮",...(scored?["战术分"]:[])];
+  const head=["打出","牌型","进张",...(fast?["摸进率"]:[]),"安全度",hasExact?"精确点炮":"点炮",...(scored?["战术分"]:[])];
   return title("弃牌对比",replay?"出牌前估算":"点牌面查看进张")+
     (first.length?grid(head,first.map(row),"scores"):"")+`<div id="choiceDetail">${choiceDetail()}</div>`+
     (others.length?`<details><summary>${ranked.length?"其余":"全部"} ${others.length} 种弃牌 · ${scored?"按战术分顺序":"按牌序"}</summary>${grid(head,others.map(row),"scores")}</details>`:"");
@@ -200,7 +214,8 @@ function adviceHero() {
     const note=ext.terminal?"胡牌后离场":ext.pass_hu_lock?"过胡将受限":ext.requires_replacement_draw?"杠后补摸一张":c.action.kind==="pong"?"亮出一组，随后出牌":"放弃本次响应";
     return `<div class="line"><b>${label(c.action)}</b>${note}</div>`;
   }).join("");
-  return `<div class="hero"><b>${heading}</b><div class="line"><strong>${body}</strong>${previewBtn}</div><p>${reason}</p>
+  const heroSafe=a?.kind==="discard"?safetyPill(topPick(),true):"";
+  return `<div class="hero"><b>${heading}</b><div class="line"><strong>${body}</strong>${heroSafe}${previewBtn}</div><p>${reason}</p>
     ${consequences?`<div class="extra">${consequences}</div>`:""}${routeLink}</div>
     <div id="comparison">${compareSelection()}</div>
     ${reviewChecks().slice(0,1).map(([tag,text])=>tag==="missing_feature"?"":`<button class="check" data-check="0">${text}${icon("flag")}</button>`).join("")}`;

@@ -562,6 +562,7 @@ function myHandHtml() {
   const canDiscard = d && d.discard.length > 0;
   const canSwap = d && d.swap;
   const tpMap = canDiscard ? tenpaiDiscardMap().map : {};
+  const safeMap = canDiscard && typeof safetyByTileMap === 'function' ? safetyByTileMap() : {};
   const me = v.seats[0];
   let shownApart = me.won && me.win && me.win.how === '自摸' ? me.win.tile : null;
   const inHand = sortedHand().filter(({ c }) => {
@@ -569,6 +570,14 @@ function myHandHtml() {
     shownApart = null;
     return false;
   });
+  const tileWithSafety = (code, k, attrs) => {
+    const s = canDiscard ? safeMap[code] : null;
+    const tip = s ? ` title="${esc(`${tileName(code)} · 安全度 ${s.score}/100（${s.label} · ${s.source}约 ${(s.prob*100).toFixed(1)}%）`)}"` : '';
+    const raw = tileHtml(code, k, attrs + tip);
+    if (!s) return raw;
+    const badge = `<span class="hand-safe" style="--safe-bg:${s.colors.solid}">${s.score}</span>`;
+    return raw.replace(/<\/span>$/, badge + '</span>');
+  };
   const items = inHand.map(({ c, i }) => {
     let k = 'hand';
     if (canDiscard && d.discard.includes(c)) k += ' can';
@@ -577,7 +586,7 @@ function myHandHtml() {
     if (vs && c.slice(-1) === vs && v.phase !== 'swap_three') k += ' void-suit';
     if (canDiscard && tpMap[c]) k += ' tenpai-can';
 
-    return tileHtml(c, k, `data-i="${i}" data-c="${c}"`);
+    return tileWithSafety(c, k, `data-i="${i}" data-c="${c}"`);
   });
   if (v.drawn) {
     let k = 'hand';
@@ -585,7 +594,7 @@ function myHandHtml() {
     if (selected.includes('drawn')) k += ' sel';
     if (vs && v.drawn.slice(-1) === vs) k += ' void-suit';
     if (canDiscard && tpMap[v.drawn]) k += ' tenpai-can';
-    items.push('<span class="drawn-gap"></span>' + tileHtml(v.drawn, k, `data-i="drawn" data-c="${v.drawn}"`));
+    items.push('<span class="drawn-gap"></span>' + tileWithSafety(v.drawn, k, `data-i="drawn" data-c="${v.drawn}"`));
   }
   return items.join('');
 }
