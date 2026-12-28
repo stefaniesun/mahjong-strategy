@@ -26,13 +26,15 @@ const signed = n => (n>0?"+":"")+n;
 const tile = code => tileHtml(code, "mini");
 const tiles = codes => codes.map(c=>tile(c)).join("");
 const tileIdxOf = code => code ? ["W","T","B"].indexOf(code[1])*9 + (+code[0]-1) : -1;
-function safetyHue(score) {
-  const s = Math.max(0, Math.min(100, Number(score) || 0));
+const PURE_SUIT_WATCH = 0.45;
+const PURE_SUIT_DANGER = 0.65;
+function riskHue(riskScore) {
+  const s = 100 - Math.max(0, Math.min(100, Number(riskScore) || 0));
   return s <= 50 ? Math.round((s / 50) * 42) : Math.round(42 + ((s - 50) / 50) * 98);
 }
-function safetyColors(score) {
-  const h = safetyHue(score);
-  const s = Math.max(0, Math.min(100, Number(score) || 0));
+function riskColors(riskScore) {
+  const h = riskHue(riskScore);
+  const s = Math.max(0, Math.min(100, Number(riskScore) || 0));
   const solidL = s >= 35 && s <= 65 ? 36 : 38;
   return {
     hue: h,
@@ -42,12 +44,12 @@ function safetyColors(score) {
     text: `hsl(${h}, 78%, 28%)`,
   };
 }
-function safetyLabel(score) {
-  if (score >= 90) return "极安全";
-  if (score >= 75) return "较安全";
-  if (score >= 55) return "留意";
-  if (score >= 35) return "偏危";
-  if (score >= 15) return "高危";
+function riskLabel(riskScore) {
+  if (riskScore <= 10) return "极安全";
+  if (riskScore <= 25) return "较安全";
+  if (riskScore <= 45) return "留意";
+  if (riskScore <= 65) return "偏危";
+  if (riskScore <= 85) return "高危";
   return "极危";
 }
 function safetyForCandidate(c) {
@@ -78,8 +80,8 @@ function safetyForCandidate(c) {
     }
   }
   prob = Math.max(0, Math.min(1, Number(prob) || 0));
-  const score = prob <= 0.002 ? 100 : Math.max(0, Math.min(100, Math.round(100 * Math.pow(1 - prob, 3.6))));
-  return { score, prob, label: safetyLabel(score), source, colors: safetyColors(score) };
+  const score = prob <= 0.002 ? 0 : Math.max(0, Math.min(100, Math.round(100 * (1 - Math.pow(1 - prob, 3.6)))));
+  return { score, prob, label: riskLabel(score), source, colors: riskColors(score) };
 }
 function safetyByTileMap() {
   const map = {};
@@ -88,6 +90,47 @@ function safetyByTileMap() {
     if (c.action.kind === "discard") map[c.action.tile] = safetyForCandidate(c);
   }
   return map;
+}
+function pureSuitStatus(seatId) {
+  const s = view?.seats?.[seatId];
+  if (!s) return null;
+  if (s.won) return { seat: seatId, name: names[seatId], won: true, suit: null, suitName: "", prob: 0, gap: 0, level: "won", label: "已胡", impossible: false };
+  const b = ctx?.opponent_hand_type?.find(r => r.player_id === seatId);
+  if (!b || !Array.isArray(b.pure_suit)) {
+    return { seat: seatId, name: names[seatId], won: false, suit: null, suitName: "", prob: 0, gap: 0, level: "normal", label: "常规", impossible: false };
+  }
+  const codes = ["W", "T", "B"];
+  const e = ctx?.endgame_enumeration;
+  const impossibleSuits = new Set([
+    ...((e?.isolated_suits || []).filter(x => x.seat === seatId && x.pure_suit_status === "impossible_insufficient_tiles").map(x => x.suit)),
+    ...((e?.pure_suit_scenarios || []).filter(x => x.seat === seatId && x.pure_suit_status === "impossible_insufficient_tiles").map(x => x.suit)),
+  ]);
+  const ranked = b.pure_suit.map((p, i) => ({
+    suit: codes[i],
+    suitName: suits[codes[i]],
+    prob: impossibleSuits.has(codes[i]) ? 0 : Math.max(0, Math.min(1, Number(p) || 0)),
+    impossible: impossibleSuits.has(codes[i]),
+  })).sort((a, b) => b.prob - a.prob);
+  const top = ranked[0];
+  const second = ranked[1]?.prob ?? 0;
+  const gap = top.prob - second;
+  let level = "normal";
+  let label = "常规";
+  if (top.prob >= PURE_SUIT_DANGER && (gap >= 0.15 || top.prob >= 0.70)) {
+    level = "danger";
+    label = `高危${top.suitName}清`;
+  } else if (top.prob >= PURE_SUIT_WATCH && gap >= 0.12) {
+    level = "watch";
+    label = `疑似${top.suitName}清`;
+  } else if (impossibleSuits.size > 0 && top.prob < 0.20) {
+    level = "safe";
+    label = "已证非清";
+  }
+  return {
+    seat: seatId, name: names[seatId], won: false,
+    suit: top.suit, suitName: top.suitName, prob: top.prob, secondProb: second, gap,
+    level, label, impossible: impossibleSuits.size > 0,
+  };
 }
 function label(a) {
   if (!a) return "—";

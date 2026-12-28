@@ -30,9 +30,14 @@ function plate(seat, posCls) {
   const voidChip = suit ? `<span class="void-chip ${suit}">缺${SUIT_CN[suit]}</span>` : '<span class="void-chip none">未定缺</span>';
   const won = seat.won && seat.win;
   const wonTag = won ? `<div class="won-tag">${esc(seat.win.how)} · 第${seat.win.order}家</div>` : '';
+  const flush = seat.is_ai && !seat.won && v.phase === 'play' && typeof pureSuitStatus === 'function' ? pureSuitStatus(seat.seat) : null;
+  const flushChip = flush && (flush.level === 'danger' || flush.level === 'watch')
+    ? `<span class="flush-chip ${flush.level}" title="${esc(`${flush.name}${flush.label}概率 ${(flush.prob*100).toFixed(0)}%（警戒≥45% · 高危≥65%）`)}">${flush.level === 'danger' ? '⚠ ' : ''}${flush.suitName}清 ${Math.round(flush.prob*100)}%</span>`
+    : '';
+  const flushCls = flush && flush.level === 'danger' ? 'flush-danger' : (flush && flush.level === 'watch' ? 'flush-watch' : '');
   const thisHand = (!scoreHidden() && seat.score !== 0 && seat.score !== seat.total) ? `<small>本局 ${signed(seat.score)}</small>` : '';
-  return `<div class="plate ${posCls} ${active} ${won ? 'won' : ''} ${suit ? 'void-' + suit : ''}">${wonTag}<div class="avatar">${avatar}</div>
-<div class="info"><div class="who">${esc(seat.name)} ${dealer}</div>${voidChip}</div>
+  return `<div class="plate ${posCls} ${active} ${won ? 'won' : ''} ${suit ? 'void-' + suit : ''} ${flushCls}">${wonTag}<div class="avatar">${avatar}</div>
+<div class="info"><div class="who">${esc(seat.name)} ${dealer}</div><div class="plate-chips">${voidChip}${flushChip}</div></div>
 <div class="score-box" title="${scoreHidden() ? '打牌期间不公布分数 · 结算后公布' : '累计得分'}">${scoreCell(seat.total, '打牌期间不公布分数 · 结算后公布')}${thisHand}</div></div>`;
 }
 function meldsHtml(seat, dir) {
@@ -511,7 +516,7 @@ function tenpaiDockHtml(previewCode = null) {
   const guardNote = allOutOfWall && Number(view.wall) <= 18 ? ' · 守叫免赔' : '';
   const headSub = (deadAll ? '全部已绝' : (nWait > 1 ? `活口 ${totalLive} 张` : `独听 ${totalLive} 张`)) + guardNote;
   const sInfo = discardCode && typeof safetyByTileMap === 'function' ? safetyByTileMap()[discardCode] : null;
-  const safeTag = sInfo ? `<div class="td-safe" style="--safe-bg:${sInfo.colors.solid}">安全 ${sInfo.score}</div>` : '';
+  const safeTag = sInfo ? `<div class="td-safe" style="--safe-bg:${sInfo.colors.solid}">风险 ${sInfo.score}</div>` : '';
   return `<div class="tenpai-dock ${deadAll ? 'dead' : ''}"><div class="td-head"><div class="td-title">${headHtml}</div><div class="td-sum">${headSub}</div>${safeTag}</div><div class="td-list">${itemsHtml}</div></div>`;
 }
 
@@ -576,7 +581,7 @@ function myHandHtml() {
   });
   const tileWithSafety = (code, k, attrs) => {
     const s = canDiscard ? safeMap[code] : null;
-    const tip = s ? ` title="${esc(`${tileName(code)} · 安全度 ${s.score}/100（${s.label} · ${s.source}约 ${(s.prob*100).toFixed(1)}%）`)}"` : '';
+    const tip = s ? ` title="${esc(`${tileName(code)} · 风险度 ${s.score}/100（${s.label} · ${s.source}点炮约 ${(s.prob*100).toFixed(1)}%）`)}"` : '';
     const raw = tileHtml(code, k, attrs + tip);
     if (!s) return raw;
     const badge = `<span class="hand-safe" style="--safe-bg:${s.colors.solid}">${s.score}</span>`;

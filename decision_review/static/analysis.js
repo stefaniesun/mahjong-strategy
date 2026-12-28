@@ -34,14 +34,14 @@ function renderAnalysis() {
 function safetyPill(c, withPrefix=false) {
   const s = safetyForCandidate(c);
   if (!s) return "";
-  const tip = `安全度 ${s.score}/100（${s.label} · ${s.source}点炮风险 ${pct(s.prob, 1)}）`;
-  return `<span class="safe-pill" style="--safe-bg:${s.colors.softBg};--safe-bd:${s.colors.softBorder};--safe-fg:${s.colors.text};--safe-dot:${s.colors.solid}" title="${esc(tip)}"><i></i>${withPrefix?"安全 ":""}${s.score}</span>`;
+  const tip = `风险度 ${s.score}/100（0 最安全 · 100 最危险 · ${s.label} · ${s.source}点炮 ${pct(s.prob, 1)}）`;
+  return `<span class="safe-pill" style="--safe-bg:${s.colors.softBg};--safe-bd:${s.colors.softBorder};--safe-fg:${s.colors.text};--safe-dot:${s.colors.solid}" title="${esc(tip)}"><i></i>${withPrefix?"风险 ":""}${s.score}</span>`;
 }
 function safetyMeter(c) {
   const s = safetyForCandidate(c);
   if (!s) return "";
   return `<div class="safe-meter">
-    <div class="safe-meter-head"><span>安全度 <small>0 极危 → 100 极安全</small></span><strong style="color:${s.colors.text}">${s.score} / 100 · ${s.label}</strong></div>
+    <div class="safe-meter-head"><span>点炮风险 <small>0 极安全 → 100 极危</small></span><strong style="color:${s.colors.text}">${s.score} / 100 · ${s.label}</strong></div>
     <div class="safe-track"><span class="safe-knob" style="left:${s.score}%;background:${s.colors.solid}"></span></div>
   </div>`;
 }
@@ -166,7 +166,7 @@ function actionTable() {
   const row=c=>[actionPreview(c),shanten(c.hand_shape.post_shanten),c.hand_shape.useful_live_count+" 张",
     ...(fast?[pct(c.future.wall_draw_probability)]:[]),safetyPill(c),dealinCell(c),
     ...(scored?[fixed(scoreOf(c.action_id).ev_score)]:[])];
-  const head=["打出","牌型","进张",...(fast?["摸进率"]:[]),"安全度",hasExact?"精确点炮":"点炮",...(scored?["战术分"]:[])];
+  const head=["打出","牌型","进张",...(fast?["摸进率"]:[]),"风险度",hasExact?"精确点炮":"点炮",...(scored?["战术分"]:[])];
   return title("弃牌对比",replay?"出牌前估算":"点牌面查看进张")+
     (first.length?grid(head,first.map(row),"scores"):"")+`<div id="choiceDetail">${choiceDetail()}</div>`+
     (others.length?`<details><summary>${ranked.length?"其余":"全部"} ${others.length} 种弃牌 · ${scored?"按战术分顺序":"按牌序"}</summary>${grid(head,others.map(row),"scores")}</details>`:"");
@@ -448,11 +448,34 @@ function enumerationPanel(explain=false) {
       ${allocations?`<details><summary>全部 ${e.worlds} 种搭配</summary>${hint("只列未亮出的暗手，不含副露和已亮胡牌张。")}${allocations}</details>`:""}
     </div></details>`;
 }
+function pureSuitMonitorPanel() {
+  if (view.phase!=="play" || view.finished) return "";
+  const items=[1,2,3].map(pureSuitStatus).filter(Boolean);
+  if (!items.length) return "";
+  const alerts=items.filter(x=>x.level==="danger" || x.level==="watch");
+  const alertLine=alerts.length
+    ? `<div class="flush-alert-bar ${alerts.some(x=>x.level==="danger")?"danger":"watch"}">${alerts.map(x=>
+        `<span><b>${x.level==="danger"?"⚠ ":""}${x.name}</b> ${x.label} <b>${pct(x.prob,0)}</b></span>`
+      ).join("　")}</div>`
+    : "";
+  const cells=items.map(x=>{
+    if (x.won) return `<div class="flush-cell won"><span>${x.name}</span><strong>已胡</strong><div class="flush-bar"><i style="width:0%"></i></div><small>已离场</small></div>`;
+    const pPct=Math.round(x.prob*100);
+    const suitTxt=x.suitName?`${x.suitName}清 ${pPct}%`:`${pPct}%`;
+    return `<div class="flush-cell ${x.level}" title="${esc(`${x.name} 最高清一色率 ${suitTxt}（警戒≥45% · 高危≥65%）`)}">
+      <span>${x.name}</span><strong>${suitTxt}</strong>
+      <div class="flush-bar"><i style="width:${pPct}%"></i></div>
+      <small>${x.label}</small></div>`;
+  }).join("");
+  return `<div class="flush-monitor ${alerts.some(x=>x.level==="danger")?"has-danger":alerts.length?"has-watch":""}">
+    <div class="flush-monitor-head"><b>各家清一色监控</b><small>≥45% 警戒 · ≥65% 高危</small></div>
+    ${alertLine}<div class="flush-grid">${cells}</div></div>`;
+}
 function advicePanel() {
   if (view.automatic) {
     const note=view.seats[0].won?"你已胡牌，可以继续看牌或快进到结束。":"轮到你操作时，这里会显示本步建议。";
     return `<div class="hero"><b>${names[view.current]||"牌桌"} · ${phases[view.phase]}</b><p>${note}</p></div>`+
-      remainingPanel()+(view.phase==="play"?pressure()+routePanel():"");
+      pureSuitMonitorPanel()+remainingPanel()+(view.phase==="play"?pressure()+routePanel():"");
   }
   if (view.finished) return `<div class="hero"><b>本局结算</b><div class="line"><strong>${signed(view.seats[0].score)} 分</strong></div>选择牌局记录中的任一步，可回看当时的手牌和建议。</div>`+
     title("四家得分")+grid(["玩家","胡牌情况","本局","累计"],view.seats.map(s=>[names[s.seat],s.won?s.win.how+" "+tileName(s.win.tile):"未胡",signed(s.score),signed(view.totals[s.seat])]));
@@ -460,7 +483,7 @@ function advicePanel() {
   const shape=title("我的牌型",h.tile_count+" 张暗牌")+metrics([["当前牌型",shanten(h.shanten)],["对子",h.pair_count+" 组"],["刻子",h.triplet_count+" 组"],["万 / 条 / 筒",h.suit_counts.join(" / ")]])+
     (h.ting_tiles.length?hint("听牌　"+list(h.ting_tiles)):"");
   const strategy=title("攻守判断",modes[s.recommended_mode])+metrics([["胡牌估计",pct(s.own_win_probability)],["进攻值",fixed(s.own_attack_value)],["对手威胁",fixed(s.opponent_threat_score)],["局面风险",pct(s.deal_in_risk)]]);
-  return adviceHero()+haidiBanner()+unreadyBanner()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
+  return adviceHero()+haidiBanner()+pureSuitMonitorPanel()+unreadyBanner()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
     (ctx.opening.length?strategy:"");
 }
 function pressure() {
@@ -482,9 +505,12 @@ function opponentsPanel() {
     const knownVoidTiles=knownVoidTilesFor(id);
     const holdsKnownVoid=!s.won && knownVoidTiles.length>0;
     const confirmedUnready=isProvenUnready || holdsKnownVoid;
+    const flushSt=pureSuitStatus(id);
     const badges=[
       isProvenUnready?'<span class="badge-unready">明确未听牌</span>':"",
-      holdsKnownVoid?'<span class="badge-unready">握换出缺门 · 0%听</span>':""
+      holdsKnownVoid?'<span class="badge-unready">握换出缺门 · 0%听</span>':"",
+      flushSt?.level==="danger"?`<span class="badge-danger">⚠ ${flushSt.label} ${pct(flushSt.prob,0)}</span>`:
+      flushSt?.level==="watch"?`<span class="badge-rhythm">${flushSt.label} ${pct(flushSt.prob,0)}</span>`:""
     ].filter(Boolean).join(" ");
     const head=title(names[id]+(s.void?" · 缺"+suits[s.void]:"")+(badges?" "+badges:""),s.won?"已胡":"暗牌 "+s.hidden+" 张");
     if (s.won || !w) return head+hint("已退出本局后续决策。");
@@ -537,7 +563,10 @@ function opponentsPanel() {
           seatTraps.length ? `<div class="pong-warn">⚠ 防喂碰进听：打出 ${seatTraps.map(t=>`${tileName(t.tile)}（${pct(t.prob,0)}${t.post_waits?.length?" → 听 "+t.post_waits.map(tileName).join("、"):""}）`).join("、")} 会让该家碰牌直接进听。</div>` : ""
         }</div>`
       : "";
-    return head+knownVoidNote+unreadyNote+rhythmAlert+isoNote+knownChips+passedChips+recentStrip+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌",confirmedUnready?"0% · 未听":pct(w.tenpai_probability)],["换听",confirmedUnready?"0%":pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
+    const flushMeterHtml=flushSt && !flushSt.won
+      ? `<div class="opp-flush-row ${flushSt.level}"><span>清一色指标${flushSt.suitName?`（${flushSt.suitName}）`:""}</span><b>${pct(flushSt.prob,0)} · ${flushSt.label}</b><div class="flush-bar"><i style="width:${Math.round(flushSt.prob*100)}%"></i></div></div>`
+      : "";
+    return head+knownVoidNote+unreadyNote+rhythmAlert+isoNote+flushMeterHtml+knownChips+passedChips+recentStrip+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌",confirmedUnready?"0% · 未听":pct(w.tenpai_probability)],["换听",confirmedUnready?"0%":pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
       grid(["花色","弃出","暗手占比","清一色倾向"],Object.values(suits).map((name,i)=>[name,ev.suit_counts[i],pct(st.suit_distribution[i]),pct(b.pure_suit[i])]))+
       hint(`手切 ${ev.tedashi_count} 次 · 摸切 ${ev.tsumogiri_count} 次 · 重复打出 ${ev.repeated_tile_count} 次`)+
       (retained.length && ev.discard_count>=4?hint(`前 ${Math.min(6,ev.discard_count)} 次出牌没有打过${retained.join("、")}。`):"")+

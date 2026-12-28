@@ -64,7 +64,7 @@ aside footer { border-top:1px solid var(--line); background:#fbfcfa; padding:13p
 .safe-meter-head { display:flex; align-items:baseline; justify-content:space-between; gap:8px; font-size:12px; color:#526d61; margin-bottom:6px }
 .safe-meter-head small { font-size:11px; color:#7c9188; margin-left:4px }
 .safe-meter-head strong { font-size:13px; font-variant-numeric:tabular-nums }
-.safe-track { position:relative; height:8px; border-radius:999px; background:linear-gradient(90deg,#d93025 0%,#ea580c 26%,#eab308 50%,#65a30d 76%,#16a34a 100%); box-shadow:inset 0 1px 2px rgba(0,0,0,.18) }
+.safe-track { position:relative; height:8px; border-radius:999px; background:linear-gradient(90deg,#16a34a 0%,#65a30d 24%,#eab308 50%,#ea580c 74%,#d93025 100%); box-shadow:inset 0 1px 2px rgba(0,0,0,.18) }
 .safe-knob { position:absolute; top:50%; width:14px; height:14px; border-radius:50%; transform:translate(-50%,-50%); border:2px solid #fff; box-shadow:0 1px 4px rgba(0,0,0,.38) }
 .rhythm-banner { margin-top:8px; padding:9px 12px; border-radius:10px; border:1px solid #eccf99; background:#fff9ec; color:#7c4710; font-size:12px; line-height:1.65 }
 .rhythm-banner.compact { margin:6px 0 6px; padding:7px 10px }
@@ -78,6 +78,32 @@ aside footer { border-top:1px solid var(--line); background:#fbfcfa; padding:13p
 .rhythm-chip { display:inline-block; padding:1px 5px; border-radius:4px; font-size:11px; font-weight:600; line-height:1.45 }
 .rhythm-chip.tedashi { background:#fff3dc; border:1px solid #e9cb8d; color:#8f4c12 }
 .rhythm-chip.tsumo { background:#f1f4f2; border:1px solid #d9e1dc; color:#5d7067 }
+.flush-monitor { margin-top:8px; padding:9px 11px; border-radius:10px; border:1px solid #d7e2dc; background:#f8fbf9 }
+.flush-monitor.has-watch { border-color:#eccf99; background:#fffaf0 }
+.flush-monitor.has-danger { border-color:#ebb8a8; background:#fef4f1 }
+.flush-monitor-head { display:flex; align-items:baseline; justify-content:space-between; gap:6px; font-size:12px; color:#2b473e; margin-bottom:6px }
+.flush-monitor-head small { font-size:11px; color:#748880 }
+.flush-alert-bar { padding:4px 8px; border-radius:6px; font-size:12px; margin-bottom:7px; line-height:1.5 }
+.flush-alert-bar.watch { background:#fff0cf; color:#8a4d0e; border:1px solid #ecd095 }
+.flush-alert-bar.danger { background:#fde3dc; color:#9a2415; border:1px solid #edb4a4 }
+.flush-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px }
+.flush-cell { padding:6px 7px; border-radius:7px; background:#fff; border:1px solid #e2ebe6; text-align:center; font-size:11px }
+.flush-cell span { display:block; color:#687c74 }
+.flush-cell strong { display:block; font-size:13px; margin:2px 0 4px; color:#223e35; font-variant-numeric:tabular-nums }
+.flush-cell small { display:block; margin-top:3px; font-size:10px; font-weight:600; color:#6d8078 }
+.flush-cell.watch { border-color:#ecc984; background:#fffbf2 }
+.flush-cell.watch strong,.flush-cell.watch small { color:#9c530e }
+.flush-cell.danger { border-color:#e9a797; background:#fff4f2 }
+.flush-cell.danger strong,.flush-cell.danger small { color:#b22717 }
+.flush-cell.won { opacity:.58 }
+.flush-bar { height:5px; border-radius:999px; background:#e7eeea; overflow:hidden }
+.flush-bar i { display:block; height:100%; border-radius:999px; background:#2e8b69 }
+.flush-cell.watch .flush-bar i,.opp-flush-row.watch .flush-bar i { background:#d97706 }
+.flush-cell.danger .flush-bar i,.opp-flush-row.danger .flush-bar i { background:#dc2626 }
+.opp-flush-row { display:grid; grid-template-columns:1fr auto; align-items:center; gap:4px 8px; margin:6px 0; padding:6px 9px; border-radius:7px; background:#f5f8f6; border:1px solid #dfe8e3; font-size:12px }
+.opp-flush-row .flush-bar { grid-column:1 / -1 }
+.opp-flush-row.watch { background:#fff9ec; border-color:#eccf99; color:#8b4d10 }
+.opp-flush-row.danger { background:#fdf1ec; border-color:#ebb8a8; color:#9a2415 }
 #analysis h3 { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:15px; padding-top:20px; margin:0 0 10px }
 #analysis h3:first-child { padding-top:0 }
 h3 small { font-weight:400 }
