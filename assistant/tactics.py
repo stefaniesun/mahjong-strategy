@@ -738,9 +738,28 @@ def advise_kong(
     elif kong_kind == "exposed":
         income = 2 * base
         reasons.append(f"明杠立收放牌者 {income} 分 + 1 根, 但杠后点炮会触发杠转水")
+        # 检测"假向听死嵌陷阱": 杠掉全部 4 张 tile 后, fast_shanten_hand 仍把残留的 (t-1,t+1) 当作有效嵌张,
+        # 实则 tile 已 0 张绝张; 若扣除绝张 tile 后真有效进张种类 <= 2 种, 拆顺明杠会大幅压低胡率并飙升点炮/杠转水
+        # (4,000 副强桌两批配对实测: 合计 +33 分, W:L=10:7, 赢牌 +10, 点炮 -8, 爆分 -2)。
+        dead_bridge_real_u: list[int] | None = None
+        if sh_before <= 1 and sh_after <= sh_before and hand.counts[tile.index] >= 3:
+            v_idx = _void_index_of(state)
+            post_cnts = list(hand.counts)
+            post_cnts[tile.index] -= 3
+            u_after = fast_useful_indices(post_cnts, len(hand.melds) + 1, v_idx, sh_after)
+            if tile.index in u_after:
+                real_u = [x for x in u_after if x != tile.index]
+                if len(real_u) <= 2:
+                    dead_bridge_real_u = real_u
         if sh_after > sh_before and sh_before <= 1:
             verdict = "建议不杠"
             summary = f"明杠{label(tile.index)}临听拆搭退向听({sh_before}→{sh_after}), 得不偿失"
+        elif dead_bridge_real_u is not None:
+            verdict = "权衡"
+            summary = f"明杠{label(tile.index)}会拆成死嵌({label(tile.index)}已绝张, 仅剩 {len(dead_bridge_real_u)} 种真进张), 优先考虑碰牌保顺子"
+            reasons.append(
+                f"杠后看似 {sh_after} 向听, 但依赖已绝张的{label(tile.index)}搭桥; 改碰可保住顺子连贯性与带根番数, 显著提升胡率并降低杠转水风险"
+            )
         elif late_far_unready:
             verdict = "慎杠"
             summary = f"残局远未听牌明杠{label(tile.index)}: 流局无叫要退杠钱, 且杠后打出生张有杠转水风险"

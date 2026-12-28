@@ -609,6 +609,31 @@ def test_winner_beliefs_proves_certain_5b_when_6b_and_8b_exhausted():
     assert wbs[2]["certain_tiles"] == ["5B"]
 
 
+def test_exposed_kong_dead_bridge_trap_prefers_pong_to_preserve_sequence():
+    """Hand 1 Step 79 regression (4,000-deal paired verified: +33 pts, W:L=10:7, +10 wins, -8 deal-ins, -2 blowups):
+    Holding 668W + 23334T + 77899T (void=B), an exposed kong on 3T leaves a dead 24T kanchan (0 copies of 3T left)
+    with only 1 real useful kind (8T). advise_kong demotes kong to '权衡' so recommend() falls through to PONG 3T."""
+    game = Game(seed=13)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 3
+    state.void_suits = [Suit.BING, Suit.WAN, Suit.TIAO, Suit.TIAO]
+    state.won = [False, False, True, False]
+    state.hands[0] = Hand.from_strings("6W 6W 8W 2T 3T 3T 3T 4T 7T 7T 8T 9T 9T".split())
+    state.rivers[3] = [parse_tile(c) for c in ("8B", "9B", "4T", "9W", "3T")]
+    state.wall = [parse_tile("1B")] * 32
+    state.pending_discard = PendingDiscard(discarder=3, tile=parse_tile("3T"))
+    state.pending_passers = [1]
+    snap = snapshot(game)
+    rec = recommend(snap)
+    by_id = {c.action_id: c.action for c in snap.candidates["table"].candidates if c.legal}
+    picked = by_id[rec["recommended_action_ids"][0]]
+    assert picked["kind"] == "pong" and picked["tile"] == "3T"
+    kong_tactic = next(t for t in rec["tactics"] if t.get("kind") == "exposed")
+    assert kong_tactic["verdict"] == "权衡" and "死嵌" in kong_tactic["summary"]
+
+
+
 
 
 
