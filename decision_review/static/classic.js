@@ -62,14 +62,17 @@ function winTileHtml(seat, dir) {
 }
 function backsHtml(seat, dir) {
   const known = seat.known_tiles || [];
+  const inferred = seat.inferred_tiles || [];
 
   const n = seat.hidden;
   const win = winTileHtml(seat, dir);
-  const knownHtml = known.map(code => tileHtml(code, 'known-tile')).join('');
-  if (dir === 'top') return `<div class="backs-row">${'<span class="tile back"></span>'.repeat(n)}${knownHtml}${win}</div>`;
+  const knownHtml = known.map(code => tileHtml(code, 'known-tile', `title="${esc(`换牌已知：${seat.name}手中仍持 ${tileName(code)}`)}"`)).join('');
+  const infHtml = inferred.map(code => tileHtml(code, 'inferred-tile', `title="${esc(`公开牌池反推：已胡${seat.name}暗手必持 ${tileName(code)}`)}"`)).join('');
+  if (dir === 'top') return `<div class="backs-row">${'<span class="tile back"></span>'.repeat(n)}${knownHtml}${infHtml}${win}</div>`;
   const rot = dir === 'left' ? '90deg' : '-90deg';
-  const sideKnown = known.map(code => tileHtml(code, 'side known-tile', `style="--rot:${rot}"`)).join('');
-  return `<div class="backs-col">${'<span class="tile back side"></span>'.repeat(n)}${sideKnown}${win}</div>`;
+  const sideKnown = known.map(code => tileHtml(code, 'side known-tile', `style="--rot:${rot}" title="${esc(`换牌已知：${seat.name}手中仍持 ${tileName(code)}`)}"`)).join('');
+  const sideInf = inferred.map(code => tileHtml(code, 'side inferred-tile', `style="--rot:${rot}" title="${esc(`公开牌池反推：已胡${seat.name}暗手必持 ${tileName(code)}`)}"`)).join('');
+  return `<div class="backs-col">${'<span class="tile back side"></span>'.repeat(n)}${sideKnown}${sideInf}${win}</div>`;
 }
 function riverHtml(seat, dir) {
   const pend = view.pending && view.pending.seat === seat.seat;

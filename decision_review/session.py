@@ -219,11 +219,25 @@ def _winner_beliefs(snapshot: DecisionSnapshot) -> list[dict]:
                 share = exp_suits[s_idx] / tot_exp
                 est = 0.35 * (share ** 1.5) + 0.65 * flush_sig
             pure.append(round(max(0.0, min(0.98, est)), 4))
+        certain_tiles: list[str] = []
+        high_tiles: list[dict] = []
+        for ti in range(27):
+            c_cnt = int(wi.certain[ti]) if ti < len(wi.certain) else 0
+            code = f"{ti % 9 + 1}{suit_codes[ti // 9]}"
+            if c_cnt > 0:
+                certain_tiles.extend([code] * c_cnt)
+            else:
+                prob = float(wi.hold_prob[ti]) if wi.hold_prob is not None else min(1.0, float(wi.expected[ti]))
+                if prob >= 0.70:
+                    high_tiles.append({"tile": code, "prob": round(prob, 2)})
+        high_tiles.sort(key=lambda item: (-item["prob"], item["tile"]))
         out.append({
             "player_id": wi.seat,
             "win_tile": wi.tile,
             "pure_suit": pure,
             "expected_suit_counts": exp_suits,
+            "certain_tiles": certain_tiles,
+            "high_tiles": high_tiles[:6],
             "status": wi.status,
             "exact_candidates": int(wi.candidates.shape[0]) if wi.complete else None,
         })
@@ -336,12 +350,28 @@ class DecisionReviewSession:
             if item["kind"] == "kong" and item["text"].endswith("暗杠") and item["tile"]:
                 item["text"] += " " + label(item["tile"])
             view["events"].append(item)
+        opening = compare_openings(snapshot)
+        enumeration = enumerate_endgame(snapshot.public)
+        winner_beliefs = _winner_beliefs(snapshot)
+        wb_by_seat = {row["player_id"]: row for row in winner_beliefs}
         for player in snapshot.public.players:
             seat = player.player_id
+            known_list = list(base["seats"][seat]["known_tiles"] or ())
+            inferred_list: list[str] = []
+            if not self.state.finished and seat != HUMAN and seat in wb_by_seat:
+                rem_known: dict[str, int] = {}
+                for code in known_list:
+                    rem_known[code] = rem_known.get(code, 0) + 1
+                for code in wb_by_seat[seat].get("certain_tiles") or ():
+                    if rem_known.get(code, 0) > 0:
+                        rem_known[code] -= 1
+                    else:
+                        inferred_list.append(code)
             seat_entry = {
                 "seat": seat, "score": player.score.value, "void": player.void_suit.value,
                 "won": player.won.value, "win": base["seats"][seat]["win"],
-                "known_tiles": base["seats"][seat]["known_tiles"],
+                "known_tiles": known_list,
+                "inferred_tiles": inferred_list,
                 "hidden": player.concealed_count.value, "river": list(player.river.value),
                 "melds": [m.to_dict() for m in player.melds.value],
             }
@@ -349,9 +379,6 @@ class DecisionReviewSession:
                 seat_entry["revealed_hand"] = base["seats"][seat]["hand"] or []
                 seat_entry["settlement_pattern"] = _settlement_pattern(self.state, seat, session.game.config)
             view["seats"].append(seat_entry)
-        opening = compare_openings(snapshot)
-        enumeration = enumerate_endgame(snapshot.public)
-        winner_beliefs = _winner_beliefs(snapshot)
         strategy = recommend(snapshot, openings=opening, endgame=enumeration)
         position = Position(view, snapshot.to_dict(), opening, strategy, session._ground_truth_snapshot(),
                             enumeration=enumeration, winner_beliefs=winner_beliefs)

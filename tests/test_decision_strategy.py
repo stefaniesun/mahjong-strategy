@@ -580,6 +580,36 @@ def test_winner_beliefs_continues_pure_suit_inference_for_won_opponents():
     assert wbs[2]["pure_suit"] == [0.0, 0.0, 0.0]
 
 
+def test_winner_beliefs_proves_certain_5b_when_6b_and_8b_exhausted():
+    """Hand 2 regression: Seat 2 won on 6B with 3 melds (8B/1T/1B); hero holds 6B pong (4th 6B is win tile)
+    and 8B is exhausted -> only 456B or 567B can form the winning meld, proving 100% certain 5B."""
+    from decision_review.session import _winner_beliefs
+    from engine.state import WinRecord
+
+    game = Game(seed=12)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.WAN, Suit.WAN, Suit.WAN, Suit.TIAO]
+    state.won = [False, False, True, False]
+    state.hands[0] = Hand.from_strings("2T 3T 4T 5T 5T 7T 8T 9T".split())
+    state.hands[0].add_meld(Meld(MeldKind.PONG, (parse_tile("6B"),) * 3, exposed=True, from_player=3))
+    state.hands[0].add_meld(Meld(MeldKind.PONG, (parse_tile("4B"),) * 3, exposed=True, from_player=3))
+    state.hands[2] = Hand.from_strings("4B 5B 9T 9T".split())
+    state.hands[2].add_meld(Meld(MeldKind.PONG, (parse_tile("8B"),) * 3, exposed=True, from_player=3))
+    state.hands[2].add_meld(Meld(MeldKind.PONG, (parse_tile("1T"),) * 3, exposed=True, from_player=1))
+    state.hands[2].add_meld(Meld(MeldKind.PONG, (parse_tile("1B"),) * 3, exposed=True, from_player=1))
+    state.rivers[1] = [parse_tile("6B")]
+    state.rivers[3] = [parse_tile("8B")]
+    state.win_records[2] = WinRecord(tile=parse_tile("6B"), kind="discard", from_player=1)
+    state.win_order = [2]
+
+    snap = snapshot(game)
+    wbs = {row["player_id"]: row for row in _winner_beliefs(snap)}
+    assert wbs[2]["certain_tiles"] == ["5B"]
+
+
+
 
 
 

@@ -285,7 +285,7 @@ function apply(data, animate) {
   if (view.finished) tab="advice";
   view.seats=view.seats.map((seat,i)=>({
     ...seat,name:names[i],is_ai:i!==0,total:view.totals[i],
-    hidden:Math.max(0,seat.hidden-(seat.known_tiles?.length||0)-(seat.win?.how==="自摸"&&seat.win.tile?1:0)),
+    hidden:Math.max(0,seat.hidden-(seat.known_tiles?.length||0)-(seat.inferred_tiles?.length||0)-(seat.win?.how==="自摸"&&seat.win.tile?1:0)),
     melds:seat.melds.map(m=>({...m,tile:m.tiles[0],concealed:!m.exposed}))
   }));
   view.seats[0].hand=hand;

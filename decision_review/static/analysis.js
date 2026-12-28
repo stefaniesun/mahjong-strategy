@@ -235,6 +235,8 @@ function remainingPanel() {
   // exchanged copies are still held, and the fourth tile of a pending kong.
   const recipient=view.swap_info && view.seats[view.swap_info.given_to];
   const known=recipient?.known_tiles ?? [];
+  const inferredBySeat=view.seats.slice(1).filter(s=>s.inferred_tiles?.length);
+  const allInferred=inferredBySeat.flatMap(s=>s.inferred_tiles);
   const added=view.pending?.rob?view.pending.tile:null;
   const own=[...view.hand,view.drawn];
   const rivers=view.seats.flatMap(s=>s.river);
@@ -242,7 +244,9 @@ function remainingPanel() {
   const cells=ctx.tile_location.map(r=>{
     const count=tiles=>tiles.filter(code=>code===r.tile).length;
     const unseen=r.tile===added?0:r.unresolved_count;
-    const held=Math.min(unseen,count(known));
+    const heldSwap=Math.min(unseen,count(known));
+    const heldInf=Math.min(unseen-heldSwap,count(allInferred));
+    const held=heldSwap+heldInf;
     const left=unseen-held;
     const tip=[tileName(r.tile)+" · 余 "+left+" 张"];
     const hand=count(own),river=count(rivers),meld=count(melds);
@@ -251,7 +255,11 @@ function remainingPanel() {
     if (river) tip.push("牌河 "+river);
     if (meld) tip.push("碰杠 "+meld);
     if (shown>0) tip.push((r.tile===added?"补杠 ":"胡牌 ")+shown);
-    if (held) tip.push("换出后仍在"+recipient.name+"手中 "+held+" 张");
+    if (heldSwap) tip.push("换出后仍在"+recipient.name+"手中 "+heldSwap+" 张");
+    for (const s of inferredBySeat) {
+      const n=count(s.inferred_tiles);
+      if (n) tip.push("反推已胡"+s.name+"必持 "+n+" 张");
+    }
     const state=left===0?"zero":left===1?"last":"";
     return `<div class="rem-cell ${state}" data-remaining="${r.tile}" title="${esc(tip.join(" · "))}">
       ${tile(r.tile)}<b>${left===0?(held?"锁绝":"绝"):left}</b></div>`;
@@ -266,8 +274,14 @@ function haidiBanner() {
 }
 function unreadyBanner() {
   const e=ctx.endgame_enumeration;
-  if (!e) return "";
   const parts=[];
+  for (const wb of (ctx.winner_beliefs || [])) {
+    if (wb.certain_tiles?.length) {
+      const opp=names[wb.player_id];
+      parts.push(`<div class="iso-banner"><div><span class="badge-iso">已胡必持反推</span> <b>${opp}</b></div><p>根据公开牌池与胡牌张（${tileName(wb.win_tile)}）反推：${opp}暗手<b>100% 必持 ${list(wb.certain_tiles)}</b>（已在牌桌与已知余牌扣除）。</p></div>`);
+    }
+  }
+  if (!e) return parts.join("");
   const unready=e.proven_unready_seats || [];
   if (unready.length) {
     const who=unready.map(s=>names[s]).join("、");
@@ -524,14 +538,21 @@ function opponentsPanel() {
     ].filter(Boolean).join(" ");
     const head=title(names[id]+(s.void?" · 缺"+suits[s.void]:"")+(badges?" "+badges:""),s.won?"已胡":"暗牌 "+s.hidden+" 张");
     if (s.won) {
+      const wb=(ctx.winner_beliefs || []).find(r=>r.player_id===id);
       const winDesc=s.win?`已${s.win.how} ${tileName(s.win.tile)}（第 ${s.win.order} 家离场），暗手锁牌不参与后续摸打。`:"已离场。";
       const flushMeter=flushSt
         ? `<div class="opp-flush-row ${flushSt.level}"><span>已胡清一色推演${flushSt.suitName?`（${flushSt.suitName}）`:""}${flushSt.exact?` · ${countText(flushSt.exactCandidates)}种组合`:""}</span><b>${pct(flushSt.prob,0)} · ${flushSt.label}</b><div class="flush-bar"><i style="width:${Math.round(flushSt.prob*100)}%"></i></div></div>`
         : "";
+      const certainRow=wb?.certain_tiles?.length
+        ? `<div class="opp-chip-row"><span class="opp-chip-label">反推必持</span>${wb.certain_tiles.map(t=>`<span class="opp-chip known">${tileName(t)}</span>`).join("")}</div>`
+        : "";
+      const highRow=wb?.high_tiles?.length
+        ? `<div class="opp-chip-row"><span class="opp-chip-label">高概率持牌</span>${wb.high_tiles.map(x=>`<span class="opp-chip safe">${tileName(x.tile)} ${pct(x.prob,0)}</span>`).join("")}</div>`
+        : "";
       const lockRow=flushSt?.expectedSuits
         ? metrics([["扣万(估)",fixed(flushSt.expectedSuits[0],1)+" 张"],["扣条(估)",fixed(flushSt.expectedSuits[1],1)+" 张"],["扣筒(估)",fixed(flushSt.expectedSuits[2],1)+" 张"],["清一色率",pct(flushSt.prob,0)]])
         : "";
-      return head+flushMeter+lockRow+hint(winDesc);
+      return head+flushMeter+certainRow+highRow+lockRow+hint(winDesc);
     }
     if (!w) return head+hint("已退出本局后续决策。");
     const top=w.tile_probabilities.map((v,i)=>[ctx.tile_location[i].tile,v]).sort((a,b)=>b[1]-a[1]).slice(0,4);

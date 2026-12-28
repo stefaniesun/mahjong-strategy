@@ -1,5 +1,5 @@
-@import url("classic.css?v=20261228g");
-@import url("analysis.css?v=20261228g");
+@import url("classic.css?v=20261228h");
+@import url("analysis.css?v=20261228h");
 
 :root {
   --green:#116553; --ink:#1b332f; --line:#e1e7e4; --mint:#eaf5f0; --rust:#bc542c;
@@ -81,6 +81,8 @@ dialog fieldset label { display:flex; align-items:center }
 .flush-chip.danger { background:#c62828; box-shadow:0 0 8px rgba(239,68,68,.55) }
 .plate.flush-watch { border-color:rgba(245,158,11,.75) !important }
 .plate.flush-danger { border-color:rgba(239,68,68,.92) !important; box-shadow:0 0 12px rgba(239,68,68,.42) !important }
+.tile.inferred-tile { position:relative; outline:2px solid #38bdf8; outline-offset:2px; box-shadow:0 3px 0 var(--tile-back),0 4px 0 var(--tile-back-lo),0 0 10px rgba(56,189,248,.6) }
+.tile.inferred-tile::after { content:"必持"; position:absolute; left:50%; bottom:-15px; transform:translateX(-50%); padding:0 4px; border-radius:4px; background:#0284c7; color:#fff; font:700 9px/14px "Microsoft YaHei UI",system-ui,sans-serif; white-space:nowrap; box-shadow:0 1px 3px rgba(0,0,0,.4) }
 .result-buttons { position:fixed; right:calc(var(--aside-w) + 32px); bottom:30px; z-index:40 }
 .private-hand { font-size:12px; color:#aba9a2 }
 .res-pat { margin-left:7px; padding:1px 7px; border-radius:999px; background:rgba(232,196,106,.16); border:1px solid rgba(232,196,106,.38); color:#f5d98a; font-size:11px; font-weight:600; white-space:nowrap }
