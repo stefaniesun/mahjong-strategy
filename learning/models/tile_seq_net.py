@@ -39,6 +39,15 @@ class TileSeqOutput(NamedTuple):
     value: torch.Tensor
 
 
+class TileSeqAuxOutput(NamedTuple):
+    policy_logits: torch.Tensor
+    value: torch.Tensor
+    dealin_logits: torch.Tensor | None
+    tile_loc_logits: torch.Tensor | None
+    opp_tenpai_logits: torch.Tensor | None
+    opp_pure_logits: torch.Tensor | None
+
+
 @dataclass(frozen=True)
 class TileSeqNetConfig:
     tile_dim: int = V7_TILE_DIM
@@ -54,6 +63,7 @@ class TileSeqNetConfig:
     num_heads: int = 8
     seq_heads: int = 4
     dropout: float = 0.05
+    enable_aux_heads: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -167,6 +177,18 @@ class TileSeqNet(nn.Module):
         self.swap_head = nn.Linear(c.d_model * 2, 495)   # indices 142..636
         self.value_head = nn.Linear(c.d_model * 2, 1)
 
+        # 6. Optional Oracle auxiliary belief/risk heads (zero impact when disabled)
+        if c.enable_aux_heads:
+            self.aux_dealin_head = nn.Linear(c.d_model, 1)          # [B, 27] P(discard t deals in)
+            self.aux_tile_loc_head = nn.Linear(c.d_model, 4)        # [B, 27, 4] (wall, next, across, prev)
+            self.aux_opp_tenpai_head = nn.Linear(c.d_model * 2, 3)  # [B, 3] P(opp rel 1..3 is tenpai)
+            self.aux_opp_pure_head = nn.Linear(c.d_model * 2, 9)    # [B, 3, 3] P(opp rel 1..3 pure W/T/B)
+        else:
+            self.aux_dealin_head = None
+            self.aux_tile_loc_head = None
+            self.aux_opp_tenpai_head = None
+            self.aux_opp_pure_head = None
+
     def _encode_sequence(self, seq_tiles: torch.Tensor, seq_meta: torch.Tensor) -> torch.Tensor:
         # seq_tiles: [B, L] int64, 27 = PAD; seq_meta: [B, L, 7] float32
         pad_mask = seq_tiles == V7_PAD_TILE  # [B, L], True where padded
@@ -189,14 +211,13 @@ class TileSeqNet(nn.Module):
         pooled = (s * weights).sum(dim=1)
         return pooled * has_any.unsqueeze(-1).to(pooled.dtype)
 
-    def forward(
+    def _encode_backbone(
         self,
         tile_obs: torch.Tensor,
         global_obs: torch.Tensor,
         seq_tiles: torch.Tensor,
         seq_meta: torch.Tensor,
-        legal_mask: torch.Tensor | None = None,
-    ) -> TileSeqOutput:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         bsz = tile_obs.shape[0]
         seq_ctx = self._encode_sequence(seq_tiles, seq_meta)
         ctx = self.ctx_proj(torch.cat([global_obs, seq_ctx], dim=-1))  # [B, d_model]
@@ -217,6 +238,16 @@ class TileSeqNet(nn.Module):
             h = blk(h)
         h = self.tile_norm(h)
 
+        pooled = torch.cat([h.mean(dim=1), h.max(dim=1).values, ctx], dim=-1)
+        g = self.pool_proj(pooled)
+        return h, g
+
+    def _policy_and_value(
+        self,
+        h: torch.Tensor,
+        g: torch.Tensor,
+        legal_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # Tile-aligned logits
         discard_logits = self.discard_head(h).squeeze(-1)         # [B, 27] -> 0..26
         pong_logits = self.pong_head(h).squeeze(-1)               # [B, 27] -> 27..53
@@ -224,9 +255,6 @@ class TileSeqNet(nn.Module):
         kong_con_logits = self.kong_concealed_head(h).squeeze(-1) # [B, 27] -> 85..111
         kong_add_logits = self.kong_added_head(h).squeeze(-1)     # [B, 27] -> 112..138
 
-        # Pooled global & value heads
-        pooled = torch.cat([h.mean(dim=1), h.max(dim=1).values, ctx], dim=-1)
-        g = self.pool_proj(pooled)
         special_logits = self.special_head(g)                     # [B, 4]  -> 54..57
         void_logits = self.void_head(g)                           # [B, 3]  -> 139..141
         swap_logits = self.swap_head(g)                           # [B, 495]-> 142..636
@@ -248,4 +276,61 @@ class TileSeqNet(nn.Module):
             policy_logits = policy_logits.masked_fill(~legal_mask, -1e9)
 
         value = self.value_head(g).squeeze(-1)
+        return policy_logits, value
+
+    def forward(
+        self,
+        tile_obs: torch.Tensor,
+        global_obs: torch.Tensor,
+        seq_tiles: torch.Tensor,
+        seq_meta: torch.Tensor,
+        legal_mask: torch.Tensor | None = None,
+    ) -> TileSeqOutput:
+        h, g = self._encode_backbone(tile_obs, global_obs, seq_tiles, seq_meta)
+        policy_logits, value = self._policy_and_value(h, g, legal_mask=legal_mask)
         return TileSeqOutput(policy_logits=policy_logits, value=value)
+
+    def forward_with_aux(
+        self,
+        tile_obs: torch.Tensor,
+        global_obs: torch.Tensor,
+        seq_tiles: torch.Tensor,
+        seq_meta: torch.Tensor,
+        legal_mask: torch.Tensor | None = None,
+    ) -> TileSeqAuxOutput:
+        h, g = self._encode_backbone(tile_obs, global_obs, seq_tiles, seq_meta)
+        policy_logits, value = self._policy_and_value(h, g, legal_mask=legal_mask)
+        if self.aux_dealin_head is None:
+            return TileSeqAuxOutput(policy_logits, value, None, None, None, None)
+        bsz = h.shape[0]
+        dealin_logits = self.aux_dealin_head(h).squeeze(-1)                    # [B, 27]
+        tile_loc_logits = self.aux_tile_loc_head(h)                            # [B, 27, 4]
+        opp_tenpai_logits = self.aux_opp_tenpai_head(g)                        # [B, 3]
+        opp_pure_logits = self.aux_opp_pure_head(g).view(bsz, 3, 3)            # [B, 3, 3]
+        return TileSeqAuxOutput(
+            policy_logits=policy_logits,
+            value=value,
+            dealin_logits=dealin_logits,
+            tile_loc_logits=tile_loc_logits,
+            opp_tenpai_logits=opp_tenpai_logits,
+            opp_pure_logits=opp_pure_logits,
+        )
+
+    @torch.no_grad()
+    def predict_beliefs(
+        self,
+        tile_obs: torch.Tensor,
+        global_obs: torch.Tensor,
+        seq_tiles: torch.Tensor,
+        seq_meta: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Return calibrated auxiliary belief probabilities (requires `enable_aux_heads=True`)."""
+        out = self.forward_with_aux(tile_obs, global_obs, seq_tiles, seq_meta)
+        if out.dealin_logits is None:
+            raise RuntimeError("TileSeqNet was constructed with enable_aux_heads=False")
+        return {
+            "dealin_prob": torch.sigmoid(out.dealin_logits),
+            "tile_loc_prob": torch.softmax(out.tile_loc_logits, dim=-1),
+            "opp_tenpai_prob": torch.sigmoid(out.opp_tenpai_logits),
+            "opp_pure_prob": torch.sigmoid(out.opp_pure_logits),
+        }

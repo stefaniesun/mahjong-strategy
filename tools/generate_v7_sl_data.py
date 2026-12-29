@@ -29,10 +29,14 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from assistant.own_hand import fast_shanten_hand, fast_useful_indices
 from assistant.recorder import PublicRecorder
+from decision_core.build import build_decision_snapshot
+from decision_core.types import PublicEvent
+from decision_strategy import recommend as ds_recommend
 from engine.config import active_rule_config
 from engine.game import Game
-from engine.tiles import full_wall
+from engine.tiles import SUITS, full_wall
 from learning.models.tile_seq_net import (
     V7_ACTION_SIZE,
     V7_GLOBAL_DIM,
@@ -41,9 +45,10 @@ from learning.models.tile_seq_net import (
     V7_SEQ_META_DIM,
     V7_TILE_DIM,
 )
-from play.session import next_actor
+from play.session import action_to_dict, next_actor
 from policies.decision_boundary import choose_policy_action
 from policies.tile_seq_policy import engine_action_to_index
+from state.action_space import action_to_index
 
 _WORKER_TEACHERS: dict[str, object] = {}
 _WORKER_CFG = None
@@ -70,6 +75,113 @@ def _release_caches() -> None:
         pass
 
 
+def _public_events(events: list[dict], kong_income: dict | None = None) -> list[PublicEvent]:
+    out: list[PublicEvent] = []
+    for seq, event in enumerate(events):
+        kind = event["type"]
+        mode = ("tsumogiri" if event["tsumogiri"] else "tedashi") if kind == "discard" else None
+        out.append(
+            PublicEvent(
+                kind={"self_win": "self_draw", "rob_kong_win": "rob_kong"}.get(kind, kind),
+                player_id=event["seat"],
+                sequence=seq,
+                mode=mode,
+                from_player=event.get("from"),
+                tile=event.get("tile"),
+                kong_kind=event.get("kong_kind"),
+                kong_income=(kong_income or {}).get((event["seat"], event.get("tile"))) if kind == "kong" else None,
+            )
+        )
+    return out
+
+
+class _TeacherV1Policy:
+    """Phase-1 verified Teacher v1 (`decision_core` + `decision_strategy.recommend`)."""
+
+    def choose_from_game(self, state, recorder, actor: int, legal_actions):
+        if len(legal_actions) == 1:
+            return legal_actions[0]
+        by_id = {}
+        uniq = []
+        for a in legal_actions:
+            aid = action_to_index(action_to_dict(a))
+            if aid not in by_id:
+                by_id[aid] = a
+                uniq.append(a)
+        snap = build_decision_snapshot(
+            state,
+            actor,
+            legal_actions=uniq,
+            public_events=_public_events(recorder.events, recorder.kong_income),
+        )
+        strat = ds_recommend(snap)
+        return by_id[strat["recommended_action_ids"][0]]
+
+
+def extract_oracle_labels(
+    state,
+    actor: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract 100% exact engine ground-truth labels strictly for SL auxiliary heads.
+
+    Never fed into model inputs. Returns:
+    - `oracle_dealin`     [27]    uint8 (0/1: discarding tile t deals in to >=1 active opponent)
+    - `oracle_tile_loc`   [27, 4] uint8 (true unseen counts in wall / next / across / previous)
+    - `oracle_opp_tenpai` [3]     uint8 (0/1: relative opponent 1..3 is currently tenpai)
+    - `oracle_opp_pure`   [3, 3]  uint8 (0/1: relative opponent 1..3 is pure W/T/B)
+    - `oracle_opp_active` [3]     uint8 (0/1: relative opponent 1..3 is active / non-won in play)
+    """
+    dealin = np.zeros((V7_NUM_TILES,), dtype=np.uint8)
+    tile_loc = np.zeros((V7_NUM_TILES, 4), dtype=np.uint8)
+    opp_tenpai = np.zeros((3,), dtype=np.uint8)
+    opp_pure = np.zeros((3, 3), dtype=np.uint8)
+    opp_active = np.zeros((3,), dtype=np.uint8)
+
+    if state.phase != "play":
+        return dealin, tile_loc, opp_tenpai, opp_pure, opp_active
+
+    for wt in state.wall:
+        tile_loc[wt.index, 0] += 1
+
+    for rel_idx, offset in enumerate((1, 2, 3)):
+        opp = (actor + offset) % 4
+        h = state.hands[opp]
+        for ti in range(V7_NUM_TILES):
+            c = h.counts[ti]
+            if c > 0:
+                tile_loc[ti, offset] = c
+        if state.won[opp]:
+            continue
+        opp_active[rel_idx] = 1
+
+        # Exact pure-suit ground truth (all concealed + melds belong to a single suit)
+        suits_present: set[int] = set()
+        for s_idx in range(3):
+            base = s_idx * 9
+            if any(h.counts[base + r] > 0 for r in range(9)):
+                suits_present.add(s_idx)
+        for m in h.melds:
+            if m.tiles:
+                suits_present.add(SUITS.index(m.tiles[0].suit))
+        if len(suits_present) == 1:
+            only_s = next(iter(suits_present))
+            opp_pure[rel_idx, only_s] = 1
+
+        # Exact tenpai & wait tiles (requires 0 void-suit tiles in hand)
+        void_suit = state.void_suits[opp]
+        void_idx = SUITS.index(void_suit) if void_suit is not None else None
+        has_void = void_idx is not None and any(h.counts[void_idx * 9 + r] > 0 for r in range(9))
+        if not has_void and sum(h.counts) % 3 == 1:
+            if fast_shanten_hand(h.counts, len(h.melds), void_idx) == 0:
+                waits = fast_useful_indices(h.counts, len(h.melds), void_idx, 0)
+                if waits:
+                    opp_tenpai[rel_idx] = 1
+                    for wi in waits:
+                        dealin[wi] = 1
+
+    return dealin, tile_loc, opp_tenpai, opp_pure, opp_active
+
+
 def _init_worker(teacher_names: list[str]) -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
@@ -83,7 +195,9 @@ def _init_worker(teacher_names: list[str]) -> None:
     from policies.rule_policy_plus import PlusConfig, RulePlusPolicy
 
     for name in teacher_names:
-        if name == "s3_rule":
+        if name == "teacher_v1":
+            _WORKER_TEACHERS[name] = _TeacherV1Policy()
+        elif name == "s3_rule":
             _WORKER_TEACHERS[name] = RulePolicy()
         elif name == "s3_plus":
             _WORKER_TEACHERS[name] = RulePlusPolicy(PlusConfig.parse("all"))
@@ -110,7 +224,7 @@ def _phase_id(rs_game) -> int:
 
 
 def _generate_shard(args: tuple) -> dict:
-    shard_idx, seed_start, num_games, teacher_names, keep_forced, out_dir_str = args
+    shard_idx, seed_start, num_games, teacher_names, keep_forced, with_oracle, out_dir_str = args
     import mahjong_rust
 
     out_dir = Path(out_dir_str)
@@ -129,14 +243,26 @@ def _generate_shard(args: tuple) -> dict:
     act_list: list[int] = []
     score_list: list[float] = []
     phase_list: list[int] = []
+    oracle_dealin_list: list[np.ndarray] = []
+    oracle_loc_list: list[np.ndarray] = []
+    oracle_tenpai_list: list[np.ndarray] = []
+    oracle_pure_list: list[np.ndarray] = []
+    oracle_active_list: list[np.ndarray] = []
 
-    rs_game = mahjong_rust.RustGame(
-        base_score=cfg.base_score,
-        max_fan=cfg.max_fan,
-        self_draw_mode=cfg.self_draw_mode,
-        ming_gang_each=cfg.ming_gang_each,
-        buji_gang_each=cfg.buji_gang_each,
-    )
+    try:
+        rs_game = mahjong_rust.RustGame(
+            base_score=cfg.base_score,
+            max_fan=cfg.max_fan,
+            self_draw_mode=cfg.self_draw_mode,
+            ming_gang_each=cfg.ming_gang_each,
+            buji_gang_each=cfg.buji_gang_each,
+        )
+    except TypeError:
+        rs_game = mahjong_rust.RustGame(
+            base_score=cfg.base_score,
+            max_fan=cfg.max_fan,
+            self_draw_mode=cfg.self_draw_mode,
+        )
 
     total_steps = 0
     for g in range(num_games):
@@ -197,29 +323,42 @@ def _generate_shard(args: tuple) -> dict:
                 else:
                     ph = 3  # play_response / rob_kong
                 phase_list.append(ph)
+                if with_oracle:
+                    o_deal, o_loc, o_tp, o_pure, o_act = extract_oracle_labels(py_game.state, actor)
+                    oracle_dealin_list.append(o_deal)
+                    oracle_loc_list.append(o_loc)
+                    oracle_tenpai_list.append(o_tp)
+                    oracle_pure_list.append(o_pure)
+                    oracle_active_list.append(o_act)
 
             rec.step(actor, act)
             rs_game.step_index(actor, act_idx)
             steps += 1
             total_steps += 1
 
-        final_scores = rs_game.scores
+        final_scores = py_game.state.scores
         for a in game_actors:
             score_list.append(float(final_scores[a]))
         assert len(score_list) == len(act_list) and len(score_list) - game_sample_start == len(game_actors)
 
     n = len(act_list)
-    np.savez_compressed(
-        tmp_path,
-        tile_obs=np.stack(tile_list, axis=0) if n else np.zeros((0, V7_NUM_TILES, V7_TILE_DIM), dtype=np.float16),
-        global_obs=np.stack(glob_list, axis=0) if n else np.zeros((0, V7_GLOBAL_DIM), dtype=np.float16),
-        seq_tiles=np.stack(seq_t_list, axis=0) if n else np.zeros((0, V7_SEQ_LEN), dtype=np.uint8),
-        seq_meta=np.stack(seq_m_list, axis=0) if n else np.zeros((0, V7_SEQ_LEN, V7_SEQ_META_DIM), dtype=np.float16),
-        legal_mask=np.stack(mask_list, axis=0) if n else np.zeros((0, V7_ACTION_SIZE), dtype=np.bool_),
-        action_idx=np.asarray(act_list, dtype=np.int16),
-        final_score=np.asarray(score_list, dtype=np.float32),
-        phase_id=np.asarray(phase_list, dtype=np.uint8),
-    )
+    arrays: dict[str, np.ndarray] = {
+        "tile_obs": np.stack(tile_list, axis=0) if n else np.zeros((0, V7_NUM_TILES, V7_TILE_DIM), dtype=np.float16),
+        "global_obs": np.stack(glob_list, axis=0) if n else np.zeros((0, V7_GLOBAL_DIM), dtype=np.float16),
+        "seq_tiles": np.stack(seq_t_list, axis=0) if n else np.zeros((0, V7_SEQ_LEN), dtype=np.uint8),
+        "seq_meta": np.stack(seq_m_list, axis=0) if n else np.zeros((0, V7_SEQ_LEN, V7_SEQ_META_DIM), dtype=np.float16),
+        "legal_mask": np.stack(mask_list, axis=0) if n else np.zeros((0, V7_ACTION_SIZE), dtype=np.bool_),
+        "action_idx": np.asarray(act_list, dtype=np.int16),
+        "final_score": np.asarray(score_list, dtype=np.float32),
+        "phase_id": np.asarray(phase_list, dtype=np.uint8),
+    }
+    if with_oracle:
+        arrays["oracle_dealin"] = np.stack(oracle_dealin_list, axis=0) if n else np.zeros((0, V7_NUM_TILES), dtype=np.uint8)
+        arrays["oracle_tile_loc"] = np.stack(oracle_loc_list, axis=0) if n else np.zeros((0, V7_NUM_TILES, 4), dtype=np.uint8)
+        arrays["oracle_opp_tenpai"] = np.stack(oracle_tenpai_list, axis=0) if n else np.zeros((0, 3), dtype=np.uint8)
+        arrays["oracle_opp_pure"] = np.stack(oracle_pure_list, axis=0) if n else np.zeros((0, 3, 3), dtype=np.uint8)
+        arrays["oracle_opp_active"] = np.stack(oracle_active_list, axis=0) if n else np.zeros((0, 3), dtype=np.uint8)
+    np.savez_compressed(tmp_path, **arrays)
     os.replace(tmp_path, shard_path)
     _release_caches()
 
@@ -245,8 +384,13 @@ def main() -> None:
     parser.add_argument(
         "--teachers",
         type=str,
-        default="v7_winchoice_det,v9_flush_push_cal_det",
-        help="Comma-separated teacher policies",
+        default="teacher_v1",
+        help="Comma-separated teacher policies (e.g. teacher_v1, assistant_det, v7_winchoice_det)",
+    )
+    parser.add_argument(
+        "--no-oracle",
+        action="store_true",
+        help="Disable saving the 4 Oracle auxiliary belief labels (dealin, tile_loc, opp_tenpai, opp_pure)",
     )
     parser.add_argument(
         "--keep-forced",
@@ -281,6 +425,7 @@ def main() -> None:
             if (args.out / sh["file"]).is_file():
                 existing[int(sh["shard_idx"])] = sh
 
+    with_oracle = not args.no_oracle
     tasks = []
     num_shards = (args.games + args.shard_games - 1) // args.shard_games
     for s_idx in range(num_shards):
@@ -288,10 +433,10 @@ def main() -> None:
             continue
         s_seed = args.seed_start + s_idx * args.shard_games
         s_games = min(args.shard_games, args.games - s_idx * args.shard_games)
-        tasks.append((s_idx, s_seed, s_games, teacher_names, args.keep_forced, str(args.out)))
+        tasks.append((s_idx, s_seed, s_games, teacher_names, args.keep_forced, with_oracle, str(args.out)))
 
     print(
-        f"v7 SL data gen: teachers={teacher_names} | total_games={args.games} ({num_shards} shards) | "
+        f"v7 SL data gen: teachers={teacher_names} | oracle_aux={with_oracle} | total_games={args.games} ({num_shards} shards) | "
         f"resumed={len(existing)} | pending={len(tasks)} | workers={args.workers}",
         flush=True,
     )
@@ -302,8 +447,9 @@ def main() -> None:
     def _save_manifest() -> None:
         shards_sorted = [completed[k] for k in sorted(completed.keys())]
         payload = {
-            "version": "v7_sl_npz_v1",
+            "version": "v7_sl_npz_v2" if with_oracle else "v7_sl_npz_v1",
             "teachers": teacher_names,
+            "with_oracle": with_oracle,
             "seed_start": args.seed_start,
             "total_games": sum(s["games"] for s in shards_sorted),
             "total_samples": sum(s["samples"] for s in shards_sorted),

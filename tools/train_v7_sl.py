@@ -68,7 +68,7 @@ def _discover_shards(data_dir: Path) -> list[Path]:
 
 def _load_shard(path: Path) -> dict[str, np.ndarray]:
     with np.load(path) as data:
-        return {
+        out = {
             "tile_obs": data["tile_obs"],
             "global_obs": data["global_obs"],
             "seq_tiles": data["seq_tiles"],
@@ -78,6 +78,18 @@ def _load_shard(path: Path) -> dict[str, np.ndarray]:
             "final_score": data["final_score"],
             "phase_id": data["phase_id"] if "phase_id" in data.files else np.full(len(data["action_idx"]), 2, dtype=np.uint8),
         }
+        if "oracle_dealin" in data.files:
+            out["oracle_dealin"] = data["oracle_dealin"]
+            out["oracle_tile_loc"] = data["oracle_tile_loc"]
+            out["oracle_opp_tenpai"] = data["oracle_opp_tenpai"]
+            out["oracle_opp_pure"] = data["oracle_opp_pure"]
+            out["oracle_opp_active"] = data["oracle_opp_active"]
+        return out
+
+
+def _shard_has_oracle(path: Path) -> bool:
+    with np.load(path) as data:
+        return "oracle_dealin" in data.files
 
 
 def _iter_shard_batches(
@@ -89,9 +101,19 @@ def _iter_shard_batches(
     n = len(shard["action_idx"])
     if n == 0:
         return
+    has_oracle = "oracle_dealin" in shard
     idx = rng.permutation(n) if shuffle else np.arange(n)
     for start in range(0, n, batch_size):
         sl = idx[start : start + batch_size]
+        oracle_batch = None
+        if has_oracle:
+            oracle_batch = (
+                torch.from_numpy(shard["oracle_dealin"][sl].astype(np.float32)),
+                torch.from_numpy(shard["oracle_tile_loc"][sl].astype(np.float32)),
+                torch.from_numpy(shard["oracle_opp_tenpai"][sl].astype(np.float32)),
+                torch.from_numpy(shard["oracle_opp_pure"][sl].astype(np.float32)),
+                torch.from_numpy(shard["oracle_opp_active"][sl].astype(np.float32)),
+            )
         yield (
             torch.from_numpy(shard["tile_obs"][sl].astype(np.float32)),
             torch.from_numpy(shard["global_obs"][sl].astype(np.float32)),
@@ -101,7 +123,65 @@ def _iter_shard_batches(
             torch.from_numpy(shard["action_idx"][sl].astype(np.int64)),
             torch.from_numpy(shard["final_score"][sl].astype(np.float32) / 10.0),
             shard["phase_id"][sl],
+            oracle_batch,
         )
+
+
+def _compute_aux_loss(
+    out,
+    ph_t: torch.Tensor,
+    oracle_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    *,
+    w_dealin: float,
+    w_loc: float,
+    w_tenpai: float,
+    w_pure: float,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    o_dealin, o_loc, o_tenpai, o_pure, o_active = oracle_tensors
+    zero = out.policy_logits.new_zeros(())
+    play_mask = ph_t >= 2
+    discard_mask = ph_t == 2
+
+    # 1) Deal-in risk BCE on discard turns (calibrated probability)
+    if discard_mask.any():
+        l_dealin = F.binary_cross_entropy_with_logits(
+            out.dealin_logits[discard_mask], o_dealin[discard_mask]
+        )
+    else:
+        l_dealin = zero
+
+    # 2) Tile location soft cross-entropy over (wall, next, across, prev) where unseen > 0 in play
+    unseen_sum = o_loc.sum(dim=-1)  # [B, 27]
+    loc_mask = play_mask.unsqueeze(-1) & (unseen_sum > 0.5)
+    if loc_mask.any():
+        target_p = o_loc[loc_mask] / unseen_sum[loc_mask].unsqueeze(-1)
+        log_q = F.log_softmax(out.tile_loc_logits[loc_mask], dim=-1)
+        l_loc = -(target_p * log_q).sum(dim=-1).mean()
+    else:
+        l_loc = zero
+
+    # 3) Opponent tenpai BCE on active non-won opponents in play
+    act_mask = play_mask.unsqueeze(-1) & (o_active > 0.5)  # [B, 3]
+    if act_mask.any():
+        l_tenpai = F.binary_cross_entropy_with_logits(
+            out.opp_tenpai_logits[act_mask], o_tenpai[act_mask]
+        )
+        # 4) Opponent pure-suit BCE [B, 3, 3] on active non-won opponents
+        pure_mask = act_mask.unsqueeze(-1).expand_as(o_pure)
+        l_pure = F.binary_cross_entropy_with_logits(
+            out.opp_pure_logits[pure_mask], o_pure[pure_mask]
+        )
+    else:
+        l_tenpai = zero
+        l_pure = zero
+
+    aux_total = w_dealin * l_dealin + w_loc * l_loc + w_tenpai * l_tenpai + w_pure * l_pure
+    return aux_total, {
+        "dealin": float(l_dealin.item()),
+        "loc": float(l_loc.item()),
+        "tenpai": float(l_tenpai.item()),
+        "pure": float(l_pure.item()),
+    }
 
 
 @torch.no_grad()
@@ -113,6 +193,11 @@ def _evaluate(
     use_amp: bool,
     amp_dtype: torch.dtype | None,
     value_weight: float,
+    aux_weight: float = 0.0,
+    w_dealin: float = 1.0,
+    w_loc: float = 0.6,
+    w_tenpai: float = 0.5,
+    w_pure: float = 0.5,
 ) -> dict:
     model.eval()
     rng = np.random.default_rng(0)
@@ -120,14 +205,28 @@ def _evaluate(
     total_loss = 0.0
     total_ploss = 0.0
     total_vloss = 0.0
+    total_auxloss = 0.0
     total_vmae = 0.0
     total_correct = 0
     phase_correct = [0, 0, 0, 0]
     phase_total = [0, 0, 0, 0]
 
+    # Exact Oracle calibration accumulators
+    dealin_n = 0
+    dealin_brier = 0.0
+    dealin_ll = 0.0
+    wall_n = 0
+    wall_brier = 0.0
+    tenpai_n = 0
+    tenpai_brier = 0.0
+    tenpai_correct = 0
+    pure_n = 0
+    pure_brier = 0.0
+    use_aux = bool(model.config.enable_aux_heads and aux_weight > 0.0)
+
     for sp in val_shards:
         shard = _load_shard(sp)
-        for tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph in _iter_shard_batches(
+        for tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, oracle_b in _iter_shard_batches(
             shard, batch_size, shuffle=False, rng=rng
         ):
             tile_obs = tile_obs.to(device, non_blocking=True)
@@ -137,12 +236,25 @@ def _evaluate(
             mask = mask.to(device, non_blocking=True)
             act = act.to(device, non_blocking=True)
             val_t = val_t.to(device, non_blocking=True)
+            ph_t = torch.from_numpy(ph.astype(np.int64)).to(device, non_blocking=True)
+            oracle_t = tuple(x.to(device, non_blocking=True) for x in oracle_b) if (use_aux and oracle_b is not None) else None
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                out = model(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
-                ploss = F.cross_entropy(out.policy_logits, act)
-                vloss = F.smooth_l1_loss(out.value, val_t)
-                loss = ploss + value_weight * vloss
+                if use_aux and oracle_t is not None:
+                    out = model.forward_with_aux(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
+                    ploss = F.cross_entropy(out.policy_logits, act)
+                    vloss = F.smooth_l1_loss(out.value, val_t)
+                    auxloss, _ = _compute_aux_loss(
+                        out, ph_t, oracle_t,
+                        w_dealin=w_dealin, w_loc=w_loc, w_tenpai=w_tenpai, w_pure=w_pure,
+                    )
+                    loss = ploss + value_weight * vloss + aux_weight * auxloss
+                else:
+                    out = model(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
+                    ploss = F.cross_entropy(out.policy_logits, act)
+                    vloss = F.smooth_l1_loss(out.value, val_t)
+                    auxloss = ploss.new_zeros(())
+                    loss = ploss + value_weight * vloss
 
             bsz = act.shape[0]
             preds = out.policy_logits.argmax(dim=-1)
@@ -151,6 +263,7 @@ def _evaluate(
             total_loss += float(loss.item()) * bsz
             total_ploss += float(ploss.item()) * bsz
             total_vloss += float(vloss.item()) * bsz
+            total_auxloss += float(auxloss.item()) * bsz
             total_vmae += float((out.value - val_t).abs().sum().item())
             total_correct += int(corr.sum())
             for p_id in range(4):
@@ -160,12 +273,42 @@ def _evaluate(
                     phase_total[p_id] += cnt
                     phase_correct[p_id] += int(corr[m_ph].sum())
 
+            if use_aux and oracle_t is not None:
+                o_dealin, o_loc, o_tenpai, o_pure, o_active = oracle_t
+                play_mask = ph_t >= 2
+                discard_mask = ph_t == 2
+                if discard_mask.any():
+                    pd = torch.sigmoid(out.dealin_logits[discard_mask].float())
+                    yd = o_dealin[discard_mask].float()
+                    dealin_n += int(yd.numel())
+                    dealin_brier += float(((pd - yd) ** 2).sum().item())
+                    dealin_ll += float(F.binary_cross_entropy(pd.clamp(1e-6, 1.0 - 1e-6), yd, reduction="sum").item())
+                unseen_sum = o_loc.sum(dim=-1)
+                loc_mask = play_mask.unsqueeze(-1) & (unseen_sum > 0.5)
+                if loc_mask.any():
+                    pq = torch.softmax(out.tile_loc_logits[loc_mask].float(), dim=-1)[:, 0]
+                    yq = o_loc[loc_mask][:, 0].float() / unseen_sum[loc_mask].float()
+                    wall_n += int(yq.numel())
+                    wall_brier += float(((pq - yq) ** 2).sum().item())
+                act_mask = play_mask.unsqueeze(-1) & (o_active > 0.5)
+                if act_mask.any():
+                    pt = torch.sigmoid(out.opp_tenpai_logits[act_mask].float())
+                    yt = o_tenpai[act_mask].float()
+                    tenpai_n += int(yt.numel())
+                    tenpai_brier += float(((pt - yt) ** 2).sum().item())
+                    tenpai_correct += int(((pt >= 0.5) == (yt >= 0.5)).sum().item())
+                    pure_mask = act_mask.unsqueeze(-1).expand_as(o_pure)
+                    pp = torch.sigmoid(out.opp_pure_logits[pure_mask].float())
+                    yp = o_pure[pure_mask].float()
+                    pure_n += int(yp.numel())
+                    pure_brier += float(((pp - yp) ** 2).sum().item())
+
     denom = max(1, total_n)
     phase_acc = {
         PHASE_NAMES[i]: round(phase_correct[i] / phase_total[i], 4) if phase_total[i] else None
         for i in range(4)
     }
-    return {
+    res = {
         "samples": total_n,
         "loss": round(total_loss / denom, 5),
         "policy_loss": round(total_ploss / denom, 5),
@@ -174,6 +317,17 @@ def _evaluate(
         "acc": round(total_correct / denom, 5),
         "phase_acc": phase_acc,
     }
+    if use_aux:
+        res["aux_loss"] = round(total_auxloss / denom, 5)
+        res["oracle"] = {
+            "dealin_brier": round(dealin_brier / max(1, dealin_n), 5) if dealin_n else None,
+            "dealin_ll": round(dealin_ll / max(1, dealin_n), 5) if dealin_n else None,
+            "wall_brier": round(wall_brier / max(1, wall_n), 5) if wall_n else None,
+            "tenpai_brier": round(tenpai_brier / max(1, tenpai_n), 5) if tenpai_n else None,
+            "tenpai_acc": round(tenpai_correct / max(1, tenpai_n), 4) if tenpai_n else None,
+            "pure_brier": round(pure_brier / max(1, pure_n), 5) if pure_n else None,
+        }
+    return res
 
 
 def _save_model_checkpoint(path: Path, model: TileSeqNet, epoch: int, val_metrics: dict, extra: dict) -> None:
@@ -203,6 +357,11 @@ def main() -> None:
     parser.add_argument("--min-lr", type=float, default=5e-5)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--value-weight", type=float, default=0.25)
+    parser.add_argument("--aux-weight", type=float, default=0.40, help="Total weight for 4 Oracle belief heads (0 disables)")
+    parser.add_argument("--w-dealin", type=float, default=1.0)
+    parser.add_argument("--w-loc", type=float, default=0.6)
+    parser.add_argument("--w-tenpai", type=float, default=0.5)
+    parser.add_argument("--w-pure", type=float, default=0.5)
     parser.add_argument("--label-smoothing", type=float, default=0.0)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--val-shards", type=int, default=0, help="Number of tail shards for val (0 = auto 5%, min 1)")
@@ -242,6 +401,8 @@ def main() -> None:
     state_path = args.out / "latest_v7_sl_trainstate.pt"
     hist_path = args.out / "reports" / "v7_sl_history.json"
 
+    has_oracle = _shard_has_oracle(shards[0])
+    enable_aux = bool(has_oracle and args.aux_weight > 0.0)
     cfg = TileSeqNetConfig(
         d_model=args.d_model,
         d_seq=args.d_seq,
@@ -249,6 +410,7 @@ def main() -> None:
         transformer_layers=args.transformer_layers,
         seq_layers=args.seq_layers,
         dropout=args.dropout,
+        enable_aux_heads=enable_aux,
     )
     model = TileSeqNet(cfg).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -272,6 +434,7 @@ def main() -> None:
     num_params = sum(p.numel() for p in model.parameters())
     print(
         f"TileSeqNet SL | device={device} amp={use_amp}({amp_dtype}) | params={num_params:,} | "
+        f"aux_heads={enable_aux}(w={args.aux_weight}) | "
         f"train_shards={len(train_shards)} val_shards={len(val_shards)} | epochs={start_epoch}..{args.epochs}",
         flush=True,
     )
@@ -296,11 +459,12 @@ def main() -> None:
         tr_loss = 0.0
         tr_ploss = 0.0
         tr_vloss = 0.0
+        tr_auxloss = 0.0
         tr_correct = 0
 
         for sp in order:
             shard = _load_shard(sp)
-            for tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, _ in _iter_shard_batches(
+            for tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, oracle_b in _iter_shard_batches(
                 shard, args.batch_size, shuffle=True, rng=rng
             ):
                 tile_obs = tile_obs.to(device, non_blocking=True)
@@ -310,13 +474,30 @@ def main() -> None:
                 mask = mask.to(device, non_blocking=True)
                 act = act.to(device, non_blocking=True)
                 val_t = val_t.to(device, non_blocking=True)
+                ph_t = torch.from_numpy(ph.astype(np.int64)).to(device, non_blocking=True)
+                oracle_t = (
+                    tuple(x.to(device, non_blocking=True) for x in oracle_b)
+                    if (enable_aux and oracle_b is not None)
+                    else None
+                )
 
                 optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    out = model(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
-                    ploss = F.cross_entropy(out.policy_logits, act, label_smoothing=args.label_smoothing)
-                    vloss = F.smooth_l1_loss(out.value, val_t)
-                    loss = ploss + args.value_weight * vloss
+                    if enable_aux and oracle_t is not None:
+                        out = model.forward_with_aux(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
+                        ploss = F.cross_entropy(out.policy_logits, act, label_smoothing=args.label_smoothing)
+                        vloss = F.smooth_l1_loss(out.value, val_t)
+                        auxloss, _ = _compute_aux_loss(
+                            out, ph_t, oracle_t,
+                            w_dealin=args.w_dealin, w_loc=args.w_loc, w_tenpai=args.w_tenpai, w_pure=args.w_pure,
+                        )
+                        loss = ploss + args.value_weight * vloss + args.aux_weight * auxloss
+                    else:
+                        out = model(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
+                        ploss = F.cross_entropy(out.policy_logits, act, label_smoothing=args.label_smoothing)
+                        vloss = F.smooth_l1_loss(out.value, val_t)
+                        auxloss = ploss.new_zeros(())
+                        loss = ploss + args.value_weight * vloss
 
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
@@ -329,9 +510,23 @@ def main() -> None:
                 tr_loss += float(loss.item()) * bsz
                 tr_ploss += float(ploss.item()) * bsz
                 tr_vloss += float(vloss.item()) * bsz
+                tr_auxloss += float(auxloss.item()) * bsz
                 tr_correct += int((out.policy_logits.argmax(dim=-1) == act).sum().item())
 
-        val_m = _evaluate(model, val_shards, args.batch_size, device, use_amp, amp_dtype, args.value_weight)
+        val_m = _evaluate(
+            model,
+            val_shards,
+            args.batch_size,
+            device,
+            use_amp,
+            amp_dtype,
+            args.value_weight,
+            aux_weight=args.aux_weight if enable_aux else 0.0,
+            w_dealin=args.w_dealin,
+            w_loc=args.w_loc,
+            w_tenpai=args.w_tenpai,
+            w_pure=args.w_pure,
+        )
         elapsed = time.time() - t0
         tr_acc = tr_correct / max(1, tr_n)
         rec = {
@@ -341,6 +536,7 @@ def main() -> None:
             "train_loss": round(tr_loss / max(1, tr_n), 5),
             "train_policy_loss": round(tr_ploss / max(1, tr_n), 5),
             "train_value_loss": round(tr_vloss / max(1, tr_n), 5),
+            "train_aux_loss": round(tr_auxloss / max(1, tr_n), 5) if enable_aux else None,
             "train_acc": round(tr_acc, 5),
             "val": val_m,
             "elapsed_sec": round(elapsed, 2),
@@ -376,11 +572,18 @@ def main() -> None:
 
         ph = val_m["phase_acc"]
         ph_str = " ".join(f"{k}={v:.3f}" for k, v in ph.items() if v is not None)
+        aux_str = ""
+        if enable_aux and val_m.get("oracle"):
+            om = val_m["oracle"]
+            aux_str = (
+                f" | aux(dBr={om['dealin_brier']:.4f} wBr={om['wall_brier']:.4f} "
+                f"tpAcc={om['tenpai_acc']:.3f} pBr={om['pure_brier']:.4f})"
+            )
         print(
             f"[Epoch {epoch:02d}/{args.epochs:02d}] lr={lr_now:.2e} | "
             f"tr_acc={tr_acc:.4f} tr_loss={rec['train_loss']:.4f} | "
             f"val_acc={val_m['acc']:.4f} val_ploss={val_m['policy_loss']:.4f} vMAE={val_m['value_mae_pts']:.2f}pts | "
-            f"{ph_str} | {elapsed:.1f}s{' *BEST*' if is_best else ''}",
+            f"{ph_str}{aux_str} | {elapsed:.1f}s{' *BEST*' if is_best else ''}",
             flush=True,
         )
 
