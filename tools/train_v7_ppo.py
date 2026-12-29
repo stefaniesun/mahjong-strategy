@@ -1026,7 +1026,14 @@ def main() -> None:
                 oldest = next(iter(opp_sd_cache))
                 if oldest != ckpt_path:
                     opp_sd_cache.pop(oldest, None)
-        model_dst.load_state_dict(sd)
+        incompat = model_dst.load_state_dict(sd, strict=False)
+        bad_missing = [k for k in incompat.missing_keys if not k.startswith("aux_")]
+        bad_unexpected = [k for k in incompat.unexpected_keys if not k.startswith("aux_")]
+        if bad_missing or bad_unexpected:
+            raise RuntimeError(
+                f"Incompatible opponent checkpoint {ckpt_path}: "
+                f"missing={bad_missing}, unexpected={bad_unexpected}"
+            )
         model_dst.to(device).eval()
 
     opponent_model = copy.deepcopy(learner).eval()
