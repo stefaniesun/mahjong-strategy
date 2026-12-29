@@ -9,14 +9,15 @@
 //! - `legal_mask`: [637]     (bool)
 
 use crate::game::GameEngine;
-use crate::types::{MeldKind, Phase, ACTION_SPACE_SIZE, NUM_TILES};
-use crate::win::can_win;
+use crate::types::{tile_suit, MeldKind, Phase, ACTION_SPACE_SIZE, NUM_TILES};
+use crate::win::{can_win, has_void_suit, ting_tiles};
 
 pub const V7_TILE_DIM: usize = 42;
 pub const V7_GLOBAL_DIM: usize = 48;
 pub const V7_SEQ_LEN: usize = 72;
 pub const V7_SEQ_META_DIM: usize = 7;
 pub const V7_PAD_TILE: u8 = 27;
+pub const V7_PRIV_DIM: usize = 144;
 
 pub struct EncodedV7 {
     pub tile_obs: Vec<f32>,
@@ -289,4 +290,84 @@ pub fn encode_v7(engine: &GameEngine, viewer: usize) -> EncodedV7 {
         seq_meta,
         legal_mask,
     }
+}
+
+/// Encode privileged (omniscient) 144-dim state strictly for training-time Asymmetric Critic.
+/// NEVER exposed to the deployed Actor. Layout:
+/// - `[0..81]`   (3 x 27): relative opponents' concealed hand counts / 4.0 (next, across, prev)
+/// - `[81..108]` (27):     exact remaining wall counts / 4.0
+/// - `[108..135]`(27):     binary deal-in threat mask (1.0 if any active opponent waits on tile t)
+/// - `[135..144]`(3 x 3):  per active opponent: (is_tenpai, is_pure_suit, wait_width/9.0)
+pub fn encode_v7_privileged_into(engine: &GameEngine, viewer: usize, priv_out: &mut Vec<f32>) {
+    let base = priv_out.len();
+    priv_out.resize(base + V7_PRIV_DIM, 0.0);
+    let buf = &mut priv_out[base..];
+
+    // 1) Relative opponents' concealed hand counts [0..81]
+    for rel_idx in 0..3 {
+        let opp = (viewer + rel_idx + 1) % 4;
+        let counts = &engine.hands[opp].counts;
+        let off = rel_idx * NUM_TILES;
+        for ti in 0..NUM_TILES {
+            let c = counts[ti];
+            if c > 0 {
+                buf[off + ti] = (c as f32) * 0.25;
+            }
+        }
+    }
+
+    // 2) Remaining wall counts [81..108]
+    for &wt in &engine.wall {
+        let ti = wt as usize;
+        if ti < NUM_TILES {
+            buf[81 + ti] += 0.25;
+        }
+    }
+
+    if engine.phase != Phase::Play {
+        return;
+    }
+
+    // 3) Active opponents' deal-in threat [108..135] + per-opponent meta [135..144]
+    for rel_idx in 0..3 {
+        let opp = (viewer + rel_idx + 1) % 4;
+        if engine.won[opp] {
+            continue;
+        }
+        let hand = &engine.hands[opp];
+        let meta_off = 135 + rel_idx * 3;
+
+        // Exact pure-suit check across concealed tiles + melds
+        let mut suit_mask: u8 = 0;
+        for (idx, &c) in hand.counts.iter().enumerate() {
+            if c > 0 {
+                suit_mask |= 1 << tile_suit(idx as u8);
+            }
+        }
+        for m in &hand.melds {
+            suit_mask |= 1 << tile_suit(m.tile);
+        }
+        if suit_mask.count_ones() == 1 {
+            buf[meta_off + 1] = 1.0;
+        }
+
+        // Exact tenpai & wait tiles (fast skip when void suit still held or hand size != 3k+1)
+        let void_suit = engine.void_suits[opp];
+        if hand.size() % 3 == 1 && !has_void_suit(hand, void_suit) {
+            let waits = ting_tiles(hand, void_suit);
+            if !waits.is_empty() {
+                buf[meta_off] = 1.0;
+                buf[meta_off + 2] = ((waits.len() as f32) / 9.0).min(1.0);
+                for w in waits {
+                    buf[108 + (w as usize)] = 1.0;
+                }
+            }
+        }
+    }
+}
+
+pub fn encode_v7_privileged(engine: &GameEngine, viewer: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(V7_PRIV_DIM);
+    encode_v7_privileged_into(engine, viewer, &mut out);
+    out
 }

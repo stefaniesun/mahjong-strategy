@@ -36,6 +36,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from engine.config import active_rule_config
+from learning.models.privileged_critic import (
+    V7_PRIV_DIM,
+    PrivilegedCritic,
+    PrivilegedCriticConfig,
+)
 from learning.models.tile_seq_net import (
     V7_ACTION_SIZE,
     V7_GLOBAL_DIM,
@@ -90,8 +95,14 @@ def _batch_infer(
     use_amp: bool,
     amp_dtype: torch.dtype | None,
     greedy: bool = False,
+    priv_critic: PrivilegedCritic | None = None,
+    priv_np: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Run one batched forward pass; returns `(actions_int, logp_f32, value_f32)` on CPU."""
+    """Run one batched forward pass; returns `(actions_int, logp_f32, value_f32)` on CPU.
+
+    When `priv_critic` and `priv_np` are provided, returns `V_priv(g_detached, priv_obs)` for
+    low-variance asymmetric GAE while keeping Actor logits 100% public-only.
+    """
     tile_t = torch.from_numpy(tile_np).to(device, non_blocking=True)
     glob_t = torch.from_numpy(glob_np).to(device, non_blocking=True)
     seq_tt = torch.from_numpy(seq_t_np).to(device, non_blocking=True)
@@ -99,9 +110,14 @@ def _batch_infer(
     mask_t = torch.from_numpy(mask_np).to(device, non_blocking=True)
 
     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-        out = model(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+        if priv_critic is not None and priv_np is not None:
+            out, feat_g = model.forward_with_features(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+            priv_t = torch.from_numpy(priv_np).to(device, non_blocking=True)
+            values = priv_critic(feat_g, priv_t).float()
+        else:
+            out = model(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+            values = out.value.float()
     logits = out.policy_logits.float()
-    values = out.value.float()
 
     log_probs = F.log_softmax(logits, dim=-1)
     if greedy:
@@ -220,10 +236,13 @@ def _collect_paired_rollout_games(
     device: torch.device,
     use_amp: bool,
     amp_dtype: torch.dtype | None,
+    priv_critic: PrivilegedCritic | None = None,
 ) -> tuple[dict[str, np.ndarray], dict, int]:
     """Mirrored same-deal paired rollouts in `RustVecEnv` for sharp variance-reduced PPO gradients."""
     learner.eval()
     opponent.eval()
+    if priv_critic is not None:
+        priv_critic.eval()
 
     if learner_seats_per_table == 2:
         rot_patterns = ((True, False, True, False), (False, True, False, True))
@@ -271,6 +290,7 @@ def _collect_paired_rollout_games(
     traj_act: list[list[list[int]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
     traj_logp: list[list[list[float]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
     traj_val: list[list[list[float]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
+    traj_priv: list[list[list[np.ndarray]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
 
     deal_buf: list[list[tuple[int, list[float], dict[int, tuple]] | None]] = [
         [None] * rots for _ in range(num_deals)
@@ -285,6 +305,7 @@ def _collect_paired_rollout_games(
     out_logp: list[float] = []
     out_adv: list[float] = []
     out_ret: list[float] = []
+    out_priv: list[np.ndarray] = []
 
     completed_games = 0
     learner_scores: list[float] = []
@@ -305,7 +326,7 @@ def _collect_paired_rollout_games(
                 sc_opp = float(np.mean(opp_scs))
                 learner_scores.append(sc_l)
                 per_deal_diffs.append(sc_l - sc_opp)
-                t_tile, t_glob, t_st, t_sm, t_mask, t_act, t_logp, t_val = tr
+                t_tile, t_glob, t_st, t_sm, t_mask, t_act, t_logp, t_val, t_priv = tr
                 if t_act:
                     adv, ret = _compute_paired_gae(
                         t_val,
@@ -325,12 +346,18 @@ def _collect_paired_rollout_games(
                     out_logp.extend(t_logp)
                     out_adv.extend(adv.tolist())
                     out_ret.extend(ret.tolist())
+                    if priv_critic is not None:
+                        out_priv.extend(t_priv)
         if per_deal_diffs:
             deal_margins.append(float(np.mean(per_deal_diffs)))
         deal_buf[d_idx] = []
 
     while completed_games < total_target:
-        env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b = vec_env.encode_active_v7()
+        if priv_critic is not None:
+            env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b, priv_f = vec_env.encode_active_v7_privileged()
+        else:
+            env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b = vec_env.encode_active_v7()
+            priv_f = None
         n_act = len(env_ids)
         if n_act == 0:
             break
@@ -340,6 +367,7 @@ def _collect_paired_rollout_games(
         tile_np, glob_np, seq_t_np, seq_m_np, mask_np = _unpack_v7_batch(
             n_act, tile_f, glob_f, seq_t, seq_m, mask_b
         )
+        priv_np = np.asarray(priv_f, dtype=np.float32).reshape(n_act, V7_PRIV_DIM) if priv_f is not None else None
         if len(valid_pos) < n_act:
             vp = np.asarray(valid_pos, dtype=np.int64)
             env_ids = [env_ids[i] for i in valid_pos]
@@ -349,6 +377,8 @@ def _collect_paired_rollout_games(
             seq_t_np = seq_t_np[vp]
             seq_m_np = seq_m_np[vp]
             mask_np = mask_np[vp]
+            if priv_np is not None:
+                priv_np = priv_np[vp]
             n_act = len(env_ids)
 
         is_l = np.array([seat_is_learner[e, a] for e, a in zip(env_ids, actors)], dtype=np.bool_)
@@ -367,6 +397,8 @@ def _collect_paired_rollout_games(
                 use_amp,
                 amp_dtype,
                 greedy=False,
+                priv_critic=priv_critic,
+                priv_np=priv_np[l_idx] if priv_np is not None else None,
             )
             actions_all[l_idx] = l_act
             total_decisions += len(l_idx)
@@ -382,6 +414,8 @@ def _collect_paired_rollout_games(
                     traj_act[e][a].append(int(l_act[k]))
                     traj_logp[e][a].append(float(l_logp[k]))
                     traj_val[e][a].append(float(l_val[k]))
+                    if priv_np is not None:
+                        traj_priv[e][a].append(priv_np[pos].astype(np.float16))
 
         o_idx = np.nonzero(~is_l)[0]
         if len(o_idx) > 0:
@@ -421,6 +455,7 @@ def _collect_paired_rollout_games(
                             list(traj_act[e][s]),
                             list(traj_logp[e][s]),
                             list(traj_val[e][s]),
+                            list(traj_priv[e][s]),
                         )
                     traj_tile[e][s].clear()
                     traj_glob[e][s].clear()
@@ -430,6 +465,7 @@ def _collect_paired_rollout_games(
                     traj_act[e][s].clear()
                     traj_logp[e][s].clear()
                     traj_val[e][s].clear()
+                    traj_priv[e][s].clear()
 
                 deal_buf[d_idx][r_idx] = (r_idx, sc, seat_trajs)
                 if all(slot is not None for slot in deal_buf[d_idx]):
@@ -456,6 +492,8 @@ def _collect_paired_rollout_games(
         "advantages": np.asarray(out_adv, dtype=np.float32),
         "returns": np.asarray(out_ret, dtype=np.float32),
     }
+    if priv_critic is not None:
+        batch["priv_obs"] = np.stack(out_priv, axis=0)
     p_mean = float(np.mean(deal_margins)) if deal_margins else 0.0
     p_sd = float(np.std(deal_margins, ddof=1)) if len(deal_margins) > 1 else 0.0
     p_ci95 = 1.96 * p_sd / math.sqrt(max(1, len(deal_margins)))
@@ -469,6 +507,27 @@ def _collect_paired_rollout_games(
         "paired_ci95": round(p_ci95, 4),
     }
     return batch, stats, seed_cursor
+
+
+def _make_rust_vec_env(num_envs: int, cfg):
+    import mahjong_rust
+
+    try:
+        return mahjong_rust.RustVecEnv(
+            num_envs,
+            base_score=cfg.base_score,
+            max_fan=cfg.max_fan,
+            self_draw_mode=cfg.self_draw_mode,
+            ming_gang_each=cfg.ming_gang_each,
+            buji_gang_each=cfg.buji_gang_each,
+        )
+    except TypeError:
+        return mahjong_rust.RustVecEnv(
+            num_envs,
+            base_score=cfg.base_score,
+            max_fan=cfg.max_fan,
+            self_draw_mode=cfg.self_draw_mode,
+        )
 
 
 @torch.no_grad()
@@ -486,11 +545,14 @@ def _collect_rollout_games(
     use_amp: bool,
     amp_dtype: torch.dtype | None,
     rng: random.Random,
+    priv_critic: PrivilegedCritic | None = None,
 ) -> tuple[dict[str, np.ndarray], dict, int]:
     """Run vectorized Rust games until `target_games` complete; return flat PPO batch."""
     learner.eval()
     if opponent is not None:
         opponent.eval()
+    if priv_critic is not None:
+        priv_critic.eval()
 
     # Assign which seats each table uses for learner vs opponent
     seat_is_learner = np.zeros((num_envs, 4), dtype=np.bool_)
@@ -514,6 +576,7 @@ def _collect_rollout_games(
     traj_act: list[list[list[int]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
     traj_logp: list[list[list[float]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
     traj_val: list[list[list[float]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
+    traj_priv: list[list[list[np.ndarray]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
 
     # Completed sample lists
     out_tile: list[np.ndarray] = []
@@ -525,19 +588,25 @@ def _collect_rollout_games(
     out_logp: list[float] = []
     out_adv: list[float] = []
     out_ret: list[float] = []
+    out_priv: list[np.ndarray] = []
 
     completed_games = 0
     learner_scores: list[float] = []
     total_decisions = 0
 
     while completed_games < target_games:
-        env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b = vec_env.encode_active_v7()
+        if priv_critic is not None:
+            env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b, priv_f = vec_env.encode_active_v7_privileged()
+        else:
+            env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b = vec_env.encode_active_v7()
+            priv_f = None
         n_act = len(env_ids)
         if n_act == 0:
             break
         tile_np, glob_np, seq_t_np, seq_m_np, mask_np = _unpack_v7_batch(
             n_act, tile_f, glob_f, seq_t, seq_m, mask_b
         )
+        priv_np = np.asarray(priv_f, dtype=np.float32).reshape(n_act, V7_PRIV_DIM) if priv_f is not None else None
 
         # Split active steps into learner batch and opponent batch (at most 2 GPU calls)
         is_l = np.array([seat_is_learner[e, a] for e, a in zip(env_ids, actors)], dtype=np.bool_)
@@ -556,6 +625,8 @@ def _collect_rollout_games(
                 use_amp,
                 amp_dtype,
                 greedy=False,
+                priv_critic=priv_critic,
+                priv_np=priv_np[l_idx] if priv_np is not None else None,
             )
             actions_all[l_idx] = l_act
             total_decisions += len(l_idx)
@@ -572,6 +643,8 @@ def _collect_rollout_games(
                     traj_act[e][a].append(int(l_act[k]))
                     traj_logp[e][a].append(float(l_logp[k]))
                     traj_val[e][a].append(float(l_val[k]))
+                    if priv_np is not None:
+                        traj_priv[e][a].append(priv_np[pos].astype(np.float16))
 
         o_idx = np.nonzero(~is_l)[0]
         if len(o_idx) > 0:
@@ -616,6 +689,8 @@ def _collect_rollout_games(
                             out_logp.extend(traj_logp[e][s])
                             out_adv.extend(adv.tolist())
                             out_ret.extend(ret.tolist())
+                            if priv_critic is not None:
+                                out_priv.extend(traj_priv[e][s])
                     traj_tile[e][s].clear()
                     traj_glob[e][s].clear()
                     traj_seq_t[e][s].clear()
@@ -624,6 +699,7 @@ def _collect_rollout_games(
                     traj_act[e][s].clear()
                     traj_logp[e][s].clear()
                     traj_val[e][s].clear()
+                    traj_priv[e][s].clear()
 
                 completed_games += 1
                 if completed_games < target_games:
@@ -645,6 +721,8 @@ def _collect_rollout_games(
         "advantages": np.asarray(out_adv, dtype=np.float32),
         "returns": np.asarray(out_ret, dtype=np.float32),
     }
+    if priv_critic is not None:
+        batch["priv_obs"] = np.stack(out_priv, axis=0)
     stats = {
         "games": completed_games,
         "samples": len(out_act),
@@ -680,14 +758,7 @@ def _evaluate_paired_vs_anchor(
             schedule.append((d, seed, rot))
 
     n_envs = min(eval_envs, len(schedule))
-    vec = mahjong_rust.RustVecEnv(
-        n_envs,
-        base_score=cfg.base_score,
-        max_fan=cfg.max_fan,
-        self_draw_mode=cfg.self_draw_mode,
-        ming_gang_each=cfg.ming_gang_each,
-        buji_gang_each=cfg.buji_gang_each,
-    )
+    vec = _make_rust_vec_env(n_envs, cfg)
     cursor = 0
     active_meta: list[tuple[int, int, int] | None] = [None] * n_envs
     for e in range(n_envs):
@@ -889,6 +960,18 @@ def main() -> None:
         action="store_true",
         help="Keep Dropout active during PPO optimization (OFF by default so rollout eval() and update logprobs match exactly)",
     )
+    parser.add_argument(
+        "--asymmetric-critic",
+        action="store_true",
+        help="Use training-only omniscient PrivilegedCritic (144-dim hands/wall/waits) for low-variance GAE; exported Actor remains 100% public-only",
+    )
+    parser.add_argument(
+        "--priv-lr",
+        type=float,
+        default=None,
+        help="Learning rate for PrivilegedCritic (defaults to 3x --lr)",
+    )
+    parser.add_argument("--priv-hidden", type=int, default=256, help="Hidden width of PrivilegedCritic MLP")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--resume", action="store_true")
@@ -954,6 +1037,18 @@ def main() -> None:
     optimizer = torch.optim.AdamW(learner.parameters(), lr=args.lr, weight_decay=1e-5)
     scaler = torch.amp.GradScaler(device.type, enabled=(use_amp and amp_dtype == torch.float16))
 
+    priv_critic: PrivilegedCritic | None = None
+    priv_optimizer: torch.optim.Optimizer | None = None
+    if args.asymmetric_critic:
+        priv_cfg = PrivilegedCriticConfig(
+            actor_feat_dim=learner.config.d_model * 2,
+            priv_dim=V7_PRIV_DIM,
+            hidden_dim=args.priv_hidden,
+        )
+        priv_critic = PrivilegedCritic(priv_cfg).to(device)
+        priv_lr = float(args.priv_lr) if args.priv_lr is not None else float(args.lr) * 3.0
+        priv_optimizer = torch.optim.AdamW(priv_critic.parameters(), lr=priv_lr, weight_decay=1e-5)
+
     start_update = 1
     seed_cursor = args.seed
     total_games_done = 0
@@ -965,6 +1060,10 @@ def main() -> None:
         st = torch.load(state_path, map_location=device, weights_only=False)
         learner.load_state_dict(st["model_state_dict"])
         optimizer.load_state_dict(st["optimizer_state_dict"])
+        if priv_critic is not None and st.get("priv_critic_state_dict") is not None:
+            priv_critic.load_state_dict(st["priv_critic_state_dict"])
+            if priv_optimizer is not None and st.get("priv_optimizer_state_dict") is not None:
+                priv_optimizer.load_state_dict(st["priv_optimizer_state_dict"])
         if st.get("scaler_state_dict") is not None:
             scaler.load_state_dict(st["scaler_state_dict"])
         start_update = int(st["update"]) + 1
@@ -979,14 +1078,12 @@ def main() -> None:
             flush=True,
         )
 
-    vec_env = mahjong_rust.RustVecEnv(
-        args.num_envs,
-        base_score=cfg.base_score,
-        max_fan=cfg.max_fan,
-        self_draw_mode=cfg.self_draw_mode,
-        ming_gang_each=cfg.ming_gang_each,
-        buji_gang_each=cfg.buji_gang_each,
-    )
+    vec_env = _make_rust_vec_env(args.num_envs, cfg)
+    if priv_critic is not None and not hasattr(vec_env, "encode_active_v7_privileged"):
+        raise RuntimeError(
+            "--asymmetric-critic requires mahjong_rust with RustVecEnv.encode_active_v7_privileged(). "
+            "Rebuild the Rust extension with: cd rust_engine && maturin develop --release"
+        )
     rng = random.Random(args.seed + 777)
 
     if args.elite_only_snapshots and args.snapshot_every % args.eval_every != 0:
@@ -1005,7 +1102,8 @@ def main() -> None:
         f"games/upd={args.games_per_update} | updates={start_update}..{args.updates} | "
         f"lr={args.lr:.1e}->{min_lr:.1e}({args.lr_schedule}) "
         f"paired={args.paired_rollout}(w0={args.paired_adv_weight},decay={args.paired_adv_decay}) | "
-        f"ppo_dropout={args.ppo_enable_dropout} seeds=[{train_lo}..{train_hi}] eval=[{eval_lo}..{eval_hi}] | "
+        f"ppo_dropout={args.ppo_enable_dropout} asym_critic={args.asymmetric_critic} "
+        f"seeds=[{train_lo}..{train_hi}] eval=[{eval_lo}..{eval_hi}] | "
         f"ent={args.ent_coef} ref_kl={args.ref_kl_coef} seats={args.learner_seats} | "
         f"anchor={anchor_path.name} fixed_league={len(fixed_league_paths)}",
         flush=True,
@@ -1047,6 +1145,7 @@ def main() -> None:
                 device=device,
                 use_amp=use_amp,
                 amp_dtype=amp_dtype,
+                priv_critic=priv_critic,
             )
         else:
             batch, r_stats, seed_cursor = _collect_rollout_games(
@@ -1063,6 +1162,7 @@ def main() -> None:
                 use_amp=use_amp,
                 amp_dtype=amp_dtype,
                 rng=rng,
+                priv_critic=priv_critic,
             )
         t_roll = time.time() - t0
         total_games_done += r_stats["games"]
@@ -1090,7 +1190,9 @@ def main() -> None:
                 p.requires_grad_(True)
 
         idx_gen = np.random.default_rng(args.seed + upd * 997)
-        pg_losses, vf_losses, ent_vals, kl_vals, ref_kl_vals = [], [], [], [], []
+        pg_losses, vf_losses, priv_vf_losses, ent_vals, kl_vals, ref_kl_vals = [], [], [], [], [], []
+        if priv_critic is not None:
+            priv_critic.train()
 
         for _ in range(args.ppo_epochs):
             perm = idx_gen.permutation(n_samples)
@@ -1108,10 +1210,21 @@ def main() -> None:
                 old_logp_t = torch.from_numpy(batch["old_logp"][mb]).to(device, non_blocking=True)
                 adv_t = torch.from_numpy(adv_np[mb]).to(device, non_blocking=True)
                 ret_t = torch.from_numpy(batch["returns"][mb]).to(device, non_blocking=True)
+                priv_t = (
+                    torch.from_numpy(batch["priv_obs"][mb].astype(np.float32)).to(device, non_blocking=True)
+                    if priv_critic is not None
+                    else None
+                )
 
                 optimizer.zero_grad(set_to_none=True)
+                if priv_optimizer is not None:
+                    priv_optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    out = learner(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+                    if priv_critic is not None:
+                        out, feat_g = learner.forward_with_features(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+                    else:
+                        out = learner(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+                        feat_g = None
                 logits = out.policy_logits.float()
                 values = out.value.float()
 
@@ -1156,6 +1269,18 @@ def main() -> None:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(learner.parameters(), args.max_grad_norm)
                 scaler.step(optimizer)
+
+                # Separate PrivilegedCritic update on detached actor features (zero privileged grad into Actor!)
+                if priv_critic is not None and priv_optimizer is not None and priv_t is not None and feat_g is not None:
+                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                        p_val = priv_critic(feat_g.detach(), priv_t).float()
+                        p_vf_loss = F.smooth_l1_loss(p_val, ret_t)
+                    scaler.scale(p_vf_loss).backward()
+                    scaler.unscale_(priv_optimizer)
+                    torch.nn.utils.clip_grad_norm_(priv_critic.parameters(), args.max_grad_norm)
+                    scaler.step(priv_optimizer)
+                    priv_vf_losses.append(float(p_vf_loss.item()))
+
                 scaler.update()
 
         t_opt = time.time() - t_opt0
@@ -1208,6 +1333,7 @@ def main() -> None:
             "games_per_sec": round(gps, 1),
             "pg_loss": round(float(np.mean(pg_losses)), 5),
             "vf_loss": round(float(np.mean(vf_losses)), 5),
+            "priv_vf_loss": round(float(np.mean(priv_vf_losses)), 5) if priv_vf_losses else None,
             "entropy": round(float(np.mean(ent_vals)), 5),
             "kl": round(float(np.mean(kl_vals)), 5),
             "ref_kl": round(float(np.mean(ref_kl_vals)), 5),
@@ -1216,21 +1342,23 @@ def main() -> None:
         history.append(rec)
 
         tmp_st = state_path.with_suffix(".tmp.pt")
-        torch.save(
-            {
-                "update": upd,
-                "seed_cursor": seed_cursor,
-                "total_games_done": total_games_done,
-                "best_eval_score": best_eval_score,
-                "snapshot_paths": snapshot_paths,
-                "model_config": learner.config.to_dict(),
-                "model_state_dict": learner.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "scaler_state_dict": scaler.state_dict() if scaler.is_enabled() else None,
-                "history": history,
-            },
-            tmp_st,
-        )
+        state_payload = {
+            "update": upd,
+            "seed_cursor": seed_cursor,
+            "total_games_done": total_games_done,
+            "best_eval_score": best_eval_score,
+            "snapshot_paths": snapshot_paths,
+            "model_config": learner.config.to_dict(),
+            "model_state_dict": learner.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scaler_state_dict": scaler.state_dict() if scaler.is_enabled() else None,
+            "history": history,
+        }
+        if priv_critic is not None and priv_optimizer is not None:
+            state_payload["priv_critic_config"] = priv_critic.config.to_dict()
+            state_payload["priv_critic_state_dict"] = priv_critic.state_dict()
+            state_payload["priv_optimizer_state_dict"] = priv_optimizer.state_dict()
+        torch.save(state_payload, tmp_st)
         os.replace(tmp_st, state_path)
         hist_path.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -1242,11 +1370,12 @@ def main() -> None:
             if r_stats.get("paired_margin") is not None
             else ""
         )
+        pvf_str = f" pvf={rec['priv_vf_loss']:.4f}" if rec.get("priv_vf_loss") is not None else ""
         tag = "[WARMUP] " if is_warmup else ""
         print(
             f"{tag}[Upd {upd:04d}/{args.updates:04d}] games={total_games_done:,} ({gps:.1f} g/s) lr={lr_now:.1e} | "
             f"opp={opp_label} sc={rec['rollout_score']:+.3f}{pm_str} n={n_samples:,} | "
-            f"vf={rec['vf_loss']:.4f} ent={rec['entropy']:.3f} kl={rec['kl']:.4f} rKL={rec['ref_kl']:.4f} | "
+            f"vf={rec['vf_loss']:.4f}{pvf_str} ent={rec['entropy']:.3f} kl={rec['kl']:.4f} rKL={rec['ref_kl']:.4f} | "
             f"roll={t_roll:.1f}s opt={t_opt:.1f}s{eval_str}",
             flush=True,
         )

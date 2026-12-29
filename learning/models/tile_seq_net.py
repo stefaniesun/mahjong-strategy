@@ -290,6 +290,19 @@ class TileSeqNet(nn.Module):
         policy_logits, value = self._policy_and_value(h, g, legal_mask=legal_mask)
         return TileSeqOutput(policy_logits=policy_logits, value=value)
 
+    def forward_with_features(
+        self,
+        tile_obs: torch.Tensor,
+        global_obs: torch.Tensor,
+        seq_tiles: torch.Tensor,
+        seq_meta: torch.Tensor,
+        legal_mask: torch.Tensor | None = None,
+    ) -> tuple[TileSeqOutput, torch.Tensor]:
+        """Single forward pass returning `(TileSeqOutput, pooled_g [B, 2*d_model])` for Asymmetric Critic."""
+        h, g = self._encode_backbone(tile_obs, global_obs, seq_tiles, seq_meta)
+        policy_logits, value = self._policy_and_value(h, g, legal_mask=legal_mask)
+        return TileSeqOutput(policy_logits=policy_logits, value=value), g
+
     def forward_with_aux(
         self,
         tile_obs: torch.Tensor,

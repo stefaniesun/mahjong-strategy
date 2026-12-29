@@ -11,7 +11,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::encoder_v7::{
-    encode_v7, encode_v7_into, V7_GLOBAL_DIM, V7_SEQ_LEN, V7_SEQ_META_DIM, V7_TILE_DIM,
+    encode_v7, encode_v7_into, encode_v7_privileged, encode_v7_privileged_into, V7_GLOBAL_DIM,
+    V7_PRIV_DIM, V7_SEQ_LEN, V7_SEQ_META_DIM, V7_TILE_DIM,
 };
 use crate::game::{FastRng, GameEngine};
 use crate::types::{RuleConfig, SelfDrawMode, ACTION_SPACE_SIZE, NUM_TILES};
@@ -102,6 +103,14 @@ impl RustGame {
             enc.seq_meta,
             enc.legal_mask,
         ))
+    }
+
+    /// Encode training-only 144-dim privileged Critic vector for `viewer`.
+    fn encode_v7_privileged(&self, viewer: usize) -> PyResult<Vec<f32>> {
+        if viewer >= 4 {
+            return Err(PyValueError::new_err("viewer must be in 0..4"));
+        }
+        Ok(encode_v7_privileged(&self.inner, viewer))
     }
 
     #[getter]
@@ -271,6 +280,61 @@ impl RustVecEnv {
         })
     }
 
+    /// Encode all active tables with both leak-free v7 Actor tensors AND 144-dim privileged Critic vector.
+    /// Returns `(env_ids, actors, tile_obs, global_obs, seq_tiles, seq_meta, legal_mask, priv_obs)`.
+    fn encode_active_v7_privileged(
+        &self,
+        py: Python<'_>,
+    ) -> (
+        Vec<usize>,
+        Vec<usize>,
+        Vec<f32>,
+        Vec<f32>,
+        Vec<u8>,
+        Vec<f32>,
+        Vec<bool>,
+        Vec<f32>,
+    ) {
+        py.allow_threads(|| {
+            let n = self.envs.len();
+            let mut env_ids = Vec::with_capacity(n);
+            let mut actors = Vec::with_capacity(n);
+            let mut tile_obs = Vec::with_capacity(n * NUM_TILES * V7_TILE_DIM);
+            let mut global_obs = Vec::with_capacity(n * V7_GLOBAL_DIM);
+            let mut seq_tiles = Vec::with_capacity(n * V7_SEQ_LEN);
+            let mut seq_meta = Vec::with_capacity(n * V7_SEQ_LEN * V7_SEQ_META_DIM);
+            let mut legal_mask = Vec::with_capacity(n * ACTION_SPACE_SIZE);
+            let mut priv_obs = Vec::with_capacity(n * V7_PRIV_DIM);
+
+            for (i, env) in self.envs.iter().enumerate() {
+                if let Some(actor) = env.next_actor() {
+                    env_ids.push(i);
+                    actors.push(actor);
+                    encode_v7_into(
+                        env,
+                        actor,
+                        &mut tile_obs,
+                        &mut global_obs,
+                        &mut seq_tiles,
+                        &mut seq_meta,
+                        &mut legal_mask,
+                    );
+                    encode_v7_privileged_into(env, actor, &mut priv_obs);
+                }
+            }
+            (
+                env_ids,
+                actors,
+                tile_obs,
+                global_obs,
+                seq_tiles,
+                seq_meta,
+                legal_mask,
+                priv_obs,
+            )
+        })
+    }
+
     /// Step only the specified active `env_ids` with their chosen `action_indices`.
     fn step_active(&mut self, env_ids: Vec<usize>, action_indices: Vec<usize>) -> PyResult<()> {
         if env_ids.len() != action_indices.len() {
@@ -426,6 +490,11 @@ fn v7_dims() -> (usize, usize, usize, usize, usize, usize) {
     )
 }
 
+#[pyfunction]
+fn v7_priv_dim() -> usize {
+    V7_PRIV_DIM
+}
+
 #[pymodule]
 fn mahjong_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustGame>()?;
@@ -434,5 +503,6 @@ fn mahjong_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(benchmark_v7_encode, m)?)?;
     m.add_function(wrap_pyfunction!(action_space_size, m)?)?;
     m.add_function(wrap_pyfunction!(v7_dims, m)?)?;
+    m.add_function(wrap_pyfunction!(v7_priv_dim, m)?)?;
     Ok(())
 }
