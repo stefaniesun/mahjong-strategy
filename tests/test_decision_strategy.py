@@ -633,6 +633,67 @@ def test_exposed_kong_dead_bridge_trap_prefers_pong_to_preserve_sequence():
     assert kong_tactic["verdict"] == "权衡" and "死嵌" in kong_tactic["summary"]
 
 
+def test_added_kong_immediate_respects_endgame_rob_kong_guard_and_late_unready_guard():
+    """Verify two added-kong guards:
+    1) Endgame `rob_kong_guard` must also intercept immediate added kongs (`verdict == '建议明杠'`);
+    2) `advise_kong` must warn (`慎杠`) on late far-unready (`wall<=12, sh_after>=2`) added kongs."""
+    from dataclasses import replace
+    from assistant.state import MeldView
+    from assistant.tactics import advise_kong
+    from tests.assistant_fixtures import make_state
+    from engine.tiles import full_wall, tile_to_str
+
+    # 1) Endgame rob_kong_guard on immediate added kong (`own_last_drawn == '2B'` -> verdict '建议明杠')
+    game = Game(seed=271)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.TIAO, Suit.WAN, Suit.WAN, Suit.WAN]
+    state.hands[0] = Hand.from_strings("2B 4B 5B 6B 7B 8B 9B 3W 3W 5W 6W".split())
+    state.hands[0].add_meld(Meld(MeldKind.PONG, (parse_tile("2B"),) * 3, exposed=True, from_player=1))
+    state.last_drawn[0] = parse_tile("2B")
+    state.wall = [parse_tile("1T")] * 8
+    snap = snapshot(game)
+    fake_endgame = {
+        "status": "complete",
+        "kong_lookahead": {
+            "added:2B": {
+                "rob_kong_prob": 0.45,
+                "next_draw_zimo_prob": 0.0,
+                "post_kong_safe_tenpai_prob": 1.0,
+                "kong_win_prob": 0.0,
+                "denies_last_wall": False,
+            }
+        },
+    }
+    rec = recommend(snap, endgame=fake_endgame)
+    kong_tactic = next(t for t in rec["tactics"] if t.get("kind") == "added")
+    assert kong_tactic.get("endgame_override") == "rob_kong_guard"
+    assert kong_tactic["verdict"] == "不建议明杠"
+    assert rec["source"] != "kong"
+
+    # 2) Late far-unready (`wall<=12, sh_after>=2`) added kong triggers `慎杠`
+    own = "1T 3T 6T 9T 1B 4B 7B 9B 2B 2B 5T".split()
+    rem = [tile_to_str(t) for t in full_wall()]
+    for t in own + ["5T"] * 3:
+        rem.remove(t)
+    rv = rem[: len(rem) - 49]  # wall=10 + 39 hidden
+    st_late = make_state(
+        own,
+        voids={0: "W", 1: "W", 2: "T", 3: "B"},
+        melds={0: [MeldView(kind="pong", tile="5T")]},
+        rivers={1: rv[:16], 2: rv[16:32], 3: rv[32:]},
+        hidden={1: 13, 2: 13, 3: 13},
+    )
+    assert st_late.wall_count == 10
+    st_late = replace(st_late, own_last_drawn="5T")
+    h = Hand.from_strings(own)
+    h.add_meld(Meld(MeldKind.PONG, (parse_tile("5T"),) * 3, exposed=True, from_player=1))
+    res = advise_kong(st_late, h, parse_tile("5T"), "added", sh_before=2, sh_after=2, opp_reads={})
+    assert res["verdict"] == "慎杠"
+
+
+
 
 
 

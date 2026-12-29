@@ -821,6 +821,10 @@ def advise_kong(
         if tile_dealin_prob >= 0.10:
             verdict = "慎杠" if immediate else "慎补杠"
             summary = f"{name}{label(tile.index)}有较高被抢杠胡风险(估计约 {tile_dealin_prob:.0%})，被抢不收杠钱"
+        elif late_far_unready:
+            verdict = "慎杠" if immediate else "慎补杠"
+            summary = f"残局远未听牌{name}{label(tile.index)}: 流局无叫将退回杠钱且有抢杠风险"
+            reasons.append(f"牌墙仅余 {state.wall_count} 张且杠后仍 {sh_after} 向听, 流局查叫会退税")
         elif sh_after > sh_before and sh_before <= 1:
             verdict = "建议不杠" if immediate else "建议不补杠"
             summary = f"{name}{label(tile.index)}会退向听({sh_before}→{sh_after})"

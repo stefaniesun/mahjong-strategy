@@ -98,10 +98,10 @@ def recommend(
                 win_p = float(kl.get("kong_win_prob", 0.0))
                 denies_last = bool(kl.get("denies_last_wall"))
                 reasons = list(detail.get("reasons") or [])
-                if kong_kind == "added" and rob_p >= 0.25 and detail["verdict"] == "建议补杠":
-                    detail["verdict"] = "不建议补杠"
+                if kong_kind == "added" and rob_p >= 0.25 and detail["verdict"] in {"建议补杠", "建议明杠"}:
+                    detail["verdict"] = "不建议补杠" if detail["verdict"] == "建议补杠" else "不建议明杠"
                     detail["endgame_override"] = "rob_kong_guard"
-                    detail["summary"] = f"尾局精确枚举：补杠有 {rob_p * 100:.0f}% 抢杠胡风险，放弃补杠。"
+                    detail["summary"] = f"尾局精确枚举：加杠有 {rob_p * 100:.0f}% 抢杠胡风险，放弃加杠。"
                     reasons.append(detail["summary"])
                 elif (
                     rob_p <= 0.02
