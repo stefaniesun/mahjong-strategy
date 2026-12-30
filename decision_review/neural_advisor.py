@@ -219,11 +219,13 @@ def _apply_public_conservation_guards(
             continue
 
         meld_suits = {m.tiles[0].suit.value for m in engine_state.hands[seat].melds if m.tiles}
+        known_suits = {t[-1] for t in known_tiles if len(t) >= 2}
         p_row: list[float] = []
         for s_idx, s_code in enumerate(SUIT_CODES):
             if (
                 vs_code == s_code
                 or bool(meld_suits - {s_code})
+                or bool(known_suits - {s_code})
                 or (seat, s_code) in impossible_pure
             ):
                 p_row.append(0.0)

@@ -143,9 +143,11 @@ function pureSuitStatus(seatId) {
     return { seat: seatId, name: names[seatId], won: false, suit: null, suitName: "", prob: 0, gap: 0, level: "normal", label: "常规", impossible: false, expectedSuits: null, exact: false };
   }
   const e = ctx?.endgame_enumeration;
+  const knownSuits = new Set((s.known_tiles || []).map(t => t.slice(-1)).filter(Boolean));
   const impossibleSuits = new Set([
     ...((e?.isolated_suits || []).filter(x => x.seat === seatId && x.pure_suit_status === "impossible_insufficient_tiles").map(x => x.suit)),
     ...((e?.pure_suit_scenarios || []).filter(x => x.seat === seatId && x.pure_suit_status === "impossible_insufficient_tiles").map(x => x.suit)),
+    ...codes.filter(c => [...knownSuits].some(ks => ks !== c)),
   ]);
   const unreadyPureSuits = new Set([
     ...((e?.isolated_suits || []).filter(x => x.seat === seatId && x.pure_suit_status === "pure_unready").map(x => x.suit)),
@@ -161,8 +163,8 @@ function pureSuitStatus(seatId) {
     let fused = rp;
     if (!imp && np !== null) {
       if (np >= 0.45) fused = Math.max(rp, np);
-      else if (np <= 0.04 && rp < 0.65) fused = 0.55 * rp + 0.45 * np;
-      else fused = 0.50 * rp + 0.50 * Math.max(rp, np);
+      else if (np <= 0.05) fused = 0.35 * rp + 0.65 * np;
+      else fused = 0.45 * rp + 0.55 * np;
     }
     return {
       suit: codes[i],

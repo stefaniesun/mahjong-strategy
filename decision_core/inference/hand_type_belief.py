@@ -250,11 +250,17 @@ def infer_hand_type_beliefs(
         fixed_suits = {t[-1] for meld in melds for t in meld.tiles}
         concealed = int(player.concealed_count.value or 0) if player.concealed_count.value is not None else 0
         player_slot = RELATIVE_TO_SLOT.get(player.relative_position)
+        own_floor = swap_floors.get(player_slot) if player_slot is not None else None
         pure_probs: list[float] = []
         for index, suit in enumerate(SUITS):
             sp = suit_pressure.get(suit.value)
             fp = sp.flush_pressure_by_player[player.player_id]
             s_base = index * 9
+            known_other = (
+                sum(sum(own_floor[o_idx * 9 : (o_idx + 1) * 9]) for o_idx in range(3) if o_idx != index)
+                if own_floor is not None
+                else 0
+            )
             avail = tuple(
                 max(
                     0,
@@ -267,6 +273,7 @@ def infer_hand_type_beliefs(
             if (
                 player.void_suit.value == suit.value
                 or fixed_suits - {suit.value}
+                or known_other > 0
                 or (concealed > 0 and sum(avail) < concealed)
                 or fp <= 0.0
             ):

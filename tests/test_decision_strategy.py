@@ -650,6 +650,37 @@ def test_winner_beliefs_counts_ponged_discards_not_just_remaining_river():
     assert wbs[3]["pure_suit"][0] >= 0.65
 
 
+def test_known_swapped_other_suit_tiles_rule_out_current_pure_suit():
+    """Hand 6 Step 106 regression: Seat 0 swapped ['1W','2W','5W'] to Seat 2 (swap_direction=2).
+    Seat 2 only discarded 1W and still holds 2W and 5W in concealed hand (7 tiles) while melding 4B kong + 2B pong.
+    Holding 2 known Wan tiles proves Seat 2 is 0.0% currently Bing pure-suit and >=2/7 Wan in suit_distribution."""
+    from decision_core import build_decision_snapshot
+
+    game = Game(seed=16)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.swap_direction = 2
+    state.swap_choices = [
+        (parse_tile("1W"), parse_tile("2W"), parse_tile("5W")),
+        (parse_tile("3T"), parse_tile("4T"), parse_tile("5T")),
+        (parse_tile("1W"), parse_tile("6W"), parse_tile("9W")),
+        (parse_tile("3B"), parse_tile("5B"), parse_tile("7B")),
+    ]
+    state.void_suits = [Suit.TIAO, Suit.WAN, Suit.TIAO, Suit.BING]
+    state.hands[2] = Hand.from_strings("2W 3W 4W 5W 5W 6B 6B".split())
+    state.hands[2].add_meld(Meld(MeldKind.KONG, (parse_tile("4B"),) * 4, exposed=True, from_player=1))
+    state.hands[2].add_meld(Meld(MeldKind.PONG, (parse_tile("2B"),) * 3, exposed=True, from_player=1))
+    state.rivers[2] = [parse_tile(c) for c in ("5T", "9T", "8T", "4T", "8B", "1W", "1T", "2T", "7W")]
+
+    snap = build_decision_snapshot(state, 0, legal_actions=game.legal_actions(0))
+    ht2 = next(x for x in snap.beliefs["opponent_hand_type"] if x.player_id == 2)
+    hs2 = next(x for x in snap.beliefs["opponent_hand_structure"] if x.player_id == 2)
+    assert ht2.pure_suit[2] == 0.0
+    assert hs2.suit_distribution[0] >= 2.0 / 7.0 - 1e-6
+
+
+
 
 def test_exposed_kong_dead_bridge_trap_prefers_pong_to_preserve_sequence():
     """Hand 1 Step 79 regression (4,000-deal paired verified: +33 pts, W:L=10:7, +10 wins, -8 deal-ins, -2 blowups):
