@@ -515,7 +515,8 @@ function pureSuitMonitorPanel() {
     : "";
   const cells=items.map(x=>{
     const pPct=Math.round(x.prob*100);
-    const suitTxt=x.suitName?`${x.suitName}清 ${pPct}%`:`${pPct}%`;
+    const pctStr=(x.prob>1e-6 && pPct===0)?"<1%":`${pPct}%`;
+    const suitTxt=x.suitName?`${x.suitName}清 ${pctStr}`:pctStr;
     let lockNote="";
     if (x.won && Array.isArray(x.expectedSuits)) {
       const topSuits=["万","条","筒"].map((nm,i)=>[nm,x.expectedSuits[i]||0]).filter(([,n])=>n>=0.5).sort((a,b)=>b[1]-a[1]);

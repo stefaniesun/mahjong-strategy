@@ -118,8 +118,9 @@ function pureSuitStatus(seatId) {
     const second = ranked[1]?.prob ?? 0;
     const gap = top.prob - second;
     const exact = wb.status === "complete";
+    const zeroPure = exact && top.prob <= 1e-6;
     let level = "won";
-    let label = exact && top.prob < 0.01 ? "已胡·非清" : "已胡·常规";
+    let label = zeroPure ? "已胡·非清" : "已胡·常规";
     if (top.prob >= PURE_SUIT_DANGER && (gap >= 0.15 || top.prob >= 0.70)) {
       level = "danger";
       label = `已胡·高危${top.suitName}清`;
@@ -132,7 +133,7 @@ function pureSuitStatus(seatId) {
       suit: top.prob > 0 ? top.suit : (wb.win_tile ? wb.win_tile.slice(-1) : null),
       suitName: top.prob > 0 ? top.suitName : (wb.win_tile ? suits[wb.win_tile.slice(-1)] : ""),
       prob: top.prob, secondProb: second, gap,
-      level, label, impossible: exact && top.prob < 0.01,
+      level, label, impossible: zeroPure,
       expectedSuits: wb.expected_suit_counts || null,
       exact,
       exactCandidates: wb.exact_candidates ?? null,
