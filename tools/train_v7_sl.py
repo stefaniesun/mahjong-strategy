@@ -371,6 +371,17 @@ def main() -> None:
     parser.add_argument("--transformer-layers", type=int, default=3)
     parser.add_argument("--seq-layers", type=int, default=2)
     parser.add_argument("--dropout", type=float, default=0.05)
+    parser.add_argument(
+        "--enable-cross-attn",
+        action="store_true",
+        help="Enable Gen3+ 27x72 Flamingo-gated Tile-to-History Cross-Attention block",
+    )
+    parser.add_argument(
+        "--init-weights",
+        type=Path,
+        default=None,
+        help="Optional prior TileSeqNet checkpoint to transplant matching backbone/policy weights from",
+    )
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
@@ -411,8 +422,25 @@ def main() -> None:
         seq_layers=args.seq_layers,
         dropout=args.dropout,
         enable_aux_heads=enable_aux,
+        enable_cross_attn=args.enable_cross_attn,
     )
     model = TileSeqNet(cfg).to(device)
+    if args.init_weights is not None and not (args.resume and state_path.is_file()):
+        ck = torch.load(args.init_weights, map_location="cpu", weights_only=False)
+        sd = ck["model_state_dict"]
+        incompat = model.load_state_dict(sd, strict=False)
+        allowed_prefixes = ("cross_history.", "aux_")
+        bad_miss = [k for k in incompat.missing_keys if not k.startswith(allowed_prefixes)]
+        bad_unexp = [k for k in incompat.unexpected_keys if not k.startswith(allowed_prefixes)]
+        if bad_miss or bad_unexp:
+            raise RuntimeError(
+                f"Incompatible --init-weights {args.init_weights}: missing={bad_miss}, unexpected={bad_unexp}"
+            )
+        print(
+            f"Transplanted weights from {args.init_weights} "
+            f"(new_layers={len(incompat.missing_keys)}, dropped={len(incompat.unexpected_keys)})",
+            flush=True,
+        )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scaler = torch.amp.GradScaler(device.type, enabled=(use_amp and amp_dtype == torch.float16))
 
@@ -434,7 +462,7 @@ def main() -> None:
     num_params = sum(p.numel() for p in model.parameters())
     print(
         f"TileSeqNet SL | device={device} amp={use_amp}({amp_dtype}) | params={num_params:,} | "
-        f"aux_heads={enable_aux}(w={args.aux_weight}) | "
+        f"cross_attn={args.enable_cross_attn} aux_heads={enable_aux}(w={args.aux_weight}) | "
         f"train_shards={len(train_shards)} val_shards={len(val_shards)} | epochs={start_epoch}..{args.epochs}",
         flush=True,
     )

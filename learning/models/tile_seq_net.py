@@ -64,6 +64,7 @@ class TileSeqNetConfig:
     seq_heads: int = 4
     dropout: float = 0.05
     enable_aux_heads: bool = False
+    enable_cross_attn: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -112,6 +113,48 @@ class _PreLNTransformerBlock(nn.Module):
         return x
 
 
+class _TileHistoryCrossAttention(nn.Module):
+    """Flamingo-style `tanh(gate)` Pre-LN Cross-Attention from 27 tile tokens to 72 discard events.
+
+    Gates start at 0.0 so transplanting Gen2 backbone weights preserves exact step-0 equivalence
+    while giving non-zero first-step gradients (`d/dg tanh(0) * out = out`).
+    """
+
+    def __init__(self, d_model: int, d_seq: int, num_heads: int, dropout: float = 0.05) -> None:
+        super().__init__()
+        self.q_norm = nn.LayerNorm(d_model)
+        self.kv_proj = nn.Sequential(
+            nn.Linear(d_seq, d_model),
+            nn.LayerNorm(d_model),
+        )
+        self.cross_attn = nn.MultiheadAttention(d_model, num_heads, dropout=dropout, batch_first=True)
+        self.attn_gate = nn.Parameter(torch.zeros(1))
+        self.ffn_norm = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * 2, d_model),
+            nn.Dropout(dropout),
+        )
+        self.ffn_gate = nn.Parameter(torch.zeros(1))
+
+    def forward(
+        self,
+        tiles: torch.Tensor,
+        seq_tokens: torch.Tensor,
+        safe_mask: torch.Tensor,
+        has_any: torch.Tensor,
+    ) -> torch.Tensor:
+        q = self.q_norm(tiles)
+        kv = self.kv_proj(seq_tokens)
+        attn_out, _ = self.cross_attn(q, kv, kv, key_padding_mask=safe_mask, need_weights=False)
+        active = has_any.view(-1, 1, 1).to(attn_out.dtype)
+        tiles = tiles + torch.tanh(self.attn_gate) * (attn_out * active)
+        tiles = tiles + torch.tanh(self.ffn_gate) * (self.ffn(self.ffn_norm(tiles)) * active)
+        return tiles
+
+
 class TileSeqNet(nn.Module):
     def __init__(self, config: TileSeqNetConfig | None = None) -> None:
         super().__init__()
@@ -153,6 +196,11 @@ class TileSeqNet(nn.Module):
         self.conv_blocks = nn.ModuleList(
             [_SuitConvBlock(c.d_model, c.dropout) for _ in range(c.conv_blocks)]
         )
+        self.cross_history = (
+            _TileHistoryCrossAttention(c.d_model, c.d_seq, c.num_heads, c.dropout)
+            if c.enable_cross_attn
+            else None
+        )
         self.tile_blocks = nn.ModuleList(
             [_PreLNTransformerBlock(c.d_model, c.num_heads, c.dropout) for _ in range(c.transformer_layers)]
         )
@@ -189,7 +237,9 @@ class TileSeqNet(nn.Module):
             self.aux_opp_tenpai_head = None
             self.aux_opp_pure_head = None
 
-    def _encode_sequence(self, seq_tiles: torch.Tensor, seq_meta: torch.Tensor) -> torch.Tensor:
+    def _encode_sequence_full(
+        self, seq_tiles: torch.Tensor, seq_meta: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         # seq_tiles: [B, L] int64, 27 = PAD; seq_meta: [B, L, 7] float32
         pad_mask = seq_tiles == V7_PAD_TILE  # [B, L], True where padded
         has_any = (~pad_mask).any(dim=1)     # [B]
@@ -209,7 +259,11 @@ class TileSeqNet(nn.Module):
         scores = scores.masked_fill(safe_mask, -1e9)
         weights = torch.softmax(scores, dim=-1).unsqueeze(-1)
         pooled = (s * weights).sum(dim=1)
-        return pooled * has_any.unsqueeze(-1).to(pooled.dtype)
+        pooled = pooled * has_any.unsqueeze(-1).to(pooled.dtype)
+        return s, pooled, safe_mask, has_any
+
+    def _encode_sequence(self, seq_tiles: torch.Tensor, seq_meta: torch.Tensor) -> torch.Tensor:
+        return self._encode_sequence_full(seq_tiles, seq_meta)[1]
 
     def _encode_backbone(
         self,
@@ -219,7 +273,7 @@ class TileSeqNet(nn.Module):
         seq_meta: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         bsz = tile_obs.shape[0]
-        seq_ctx = self._encode_sequence(seq_tiles, seq_meta)
+        seq_tokens, seq_ctx, safe_mask, has_any = self._encode_sequence_full(seq_tiles, seq_meta)
         ctx = self.ctx_proj(torch.cat([global_obs, seq_ctx], dim=-1))  # [B, d_model]
 
         # Per-tile tokens + suit/rank + global/seq context injection
@@ -232,6 +286,10 @@ class TileSeqNet(nn.Module):
         for blk in self.conv_blocks:
             h_suit = blk(h_suit)
         h = h_suit.transpose(1, 2).contiguous().view(bsz, V7_NUM_TILES, self.config.d_model)
+
+        # Optional 27x72 Tile-to-History Cross-Attention (Gen3+)
+        if self.cross_history is not None:
+            h = self.cross_history(h, seq_tokens, safe_mask, has_any)
 
         # Cross-tile Transformer
         for blk in self.tile_blocks:
@@ -302,6 +360,32 @@ class TileSeqNet(nn.Module):
         h, g = self._encode_backbone(tile_obs, global_obs, seq_tiles, seq_meta)
         policy_logits, value = self._policy_and_value(h, g, legal_mask=legal_mask)
         return TileSeqOutput(policy_logits=policy_logits, value=value), g
+
+    def forward_with_features_and_aux(
+        self,
+        tile_obs: torch.Tensor,
+        global_obs: torch.Tensor,
+        seq_tiles: torch.Tensor,
+        seq_meta: torch.Tensor,
+        legal_mask: torch.Tensor | None = None,
+    ) -> tuple[TileSeqAuxOutput, torch.Tensor]:
+        """Single pass returning `(TileSeqAuxOutput, pooled_g)` for joint Asymmetric Critic + Online Oracle PPO."""
+        h, g = self._encode_backbone(tile_obs, global_obs, seq_tiles, seq_meta)
+        policy_logits, value = self._policy_and_value(h, g, legal_mask=legal_mask)
+        if self.aux_dealin_head is None:
+            return TileSeqAuxOutput(policy_logits, value, None, None, None, None), g
+        bsz = h.shape[0]
+        return (
+            TileSeqAuxOutput(
+                policy_logits=policy_logits,
+                value=value,
+                dealin_logits=self.aux_dealin_head(h).squeeze(-1),
+                tile_loc_logits=self.aux_tile_loc_head(h),
+                opp_tenpai_logits=self.aux_opp_tenpai_head(g),
+                opp_pure_logits=self.aux_opp_pure_head(g).view(bsz, 3, 3),
+            ),
+            g,
+        )
 
     def forward_with_aux(
         self,

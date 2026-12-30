@@ -191,12 +191,32 @@ def _init_worker(teacher_names: list[str]) -> None:
 
     from assistant.bot import AssistantPolicy
     from assistant.zoo import load_version, parse_zoo_spec
+    from play.ai import DEFAULT_V7_PPO
     from policies.rule_policy import RulePolicy
     from policies.rule_policy_plus import PlusConfig, RulePlusPolicy
+    from policies.tile_seq_policy import TileSeqPolicy
 
-    for name in teacher_names:
+    if any(
+        n in ("v7_ppo", "v7_ppo_rand", "gen1_ppo") or n.startswith("v7_ppo:")
+        for n in teacher_names
+    ):
+        import torch
+
+        torch.set_num_threads(1)
+
+    for name in set(teacher_names):
         if name == "teacher_v1":
             _WORKER_TEACHERS[name] = _TeacherV1Policy()
+        elif name == "v7_ppo":
+            _WORKER_TEACHERS[name] = TileSeqPolicy(DEFAULT_V7_PPO, device="cpu", stochastic=False)
+        elif name == "v7_ppo_rand":
+            _WORKER_TEACHERS[name] = TileSeqPolicy(DEFAULT_V7_PPO, device="cpu", stochastic=True, temperature=0.45)
+        elif name == "gen1_ppo":
+            gen1_p = ROOT / "training_artifacts" / "v7_rust_run1" / "best_v7_ppo_v020_500upd.pt"
+            _WORKER_TEACHERS[name] = TileSeqPolicy(gen1_p, device="cpu", stochastic=False)
+        elif name.startswith("v7_ppo:"):
+            ckpt_p = Path(name.split(":", 1)[1])
+            _WORKER_TEACHERS[name] = TileSeqPolicy(ckpt_p, device="cpu", stochastic=False)
         elif name == "s3_rule":
             _WORKER_TEACHERS[name] = RulePolicy()
         elif name == "s3_plus":
@@ -224,8 +244,11 @@ def _phase_id(rs_game) -> int:
 
 
 def _generate_shard(args: tuple) -> dict:
-    shard_idx, seed_start, num_games, teacher_names, keep_forced, with_oracle, out_dir_str = args
+    shard_idx, seed_start, num_games, teacher_names, record_names, keep_forced, with_oracle, out_dir_str = args
     import mahjong_rust
+
+    record_set = set(record_names) if record_names else None
+    record_sorted = sorted(record_set) if record_set else []
 
     out_dir = Path(out_dir_str)
     shard_path = out_dir / f"shard_{shard_idx:04d}.npz"
@@ -269,6 +292,8 @@ def _generate_shard(args: tuple) -> dict:
         seed = seed_start + g
         dealer = seed % 4
         lineup = [rng.choice(teacher_names) for _ in range(4)]
+        if record_set and not any(t in record_set for t in lineup):
+            lineup[rng.randrange(4)] = rng.choice(record_sorted)
 
         # Deterministic wall & dice shared between Python Game and RustGame
         py_rng_clone = random.Random(seed)
@@ -291,15 +316,19 @@ def _generate_shard(args: tuple) -> dict:
             if actor is None:
                 break
             legal = py_game.legal_actions(actor)
-            pol = _WORKER_TEACHERS[lineup[actor]]
-            if hasattr(pol, "choose_from_game"):
+            t_name = lineup[actor]
+            pol = _WORKER_TEACHERS[t_name]
+            if getattr(pol, "uses_rust_v7", False):
+                act = pol.choose_from_rust(rs_game, actor, legal)
+            elif hasattr(pol, "choose_from_game"):
                 act = pol.choose_from_game(py_game.state, rec, actor, legal)
             else:
                 act = choose_policy_action(py_game.state, actor, pol).action
 
             act_idx = engine_action_to_index(act)
+            should_record = (record_set is None or t_name in record_set) and (keep_forced or len(legal) > 1)
 
-            if keep_forced or len(legal) > 1:
+            if should_record:
                 tile_f, glob_f, seq_t, seq_m, mask_b = rs_game.encode_v7(actor)
                 if not mask_b[act_idx]:
                     raise RuntimeError(
@@ -385,7 +414,13 @@ def main() -> None:
         "--teachers",
         type=str,
         default="teacher_v1",
-        help="Comma-separated teacher policies (e.g. teacher_v1, assistant_det, v7_winchoice_det)",
+        help="Comma-separated table policies (e.g. v7_ppo,v7_ppo,v7_ppo,teacher_v1)",
+    )
+    parser.add_argument(
+        "--record-teachers",
+        type=str,
+        default="",
+        help="Optional comma-separated subset of --teachers whose turns are recorded as SL targets (default: record all)",
     )
     parser.add_argument(
         "--no-oracle",
@@ -415,6 +450,11 @@ def main() -> None:
     )
 
     teacher_names = [x.strip() for x in args.teachers.split(",") if x.strip()]
+    record_names = [x.strip() for x in args.record_teachers.split(",") if x.strip()]
+    if record_names:
+        unknown_rec = set(record_names) - set(teacher_names)
+        if unknown_rec:
+            raise ValueError(f"--record-teachers {unknown_rec} must appear in --teachers {teacher_names}")
     args.out.mkdir(parents=True, exist_ok=True)
     manifest_path = args.out / "manifest.json"
 
@@ -433,10 +473,10 @@ def main() -> None:
             continue
         s_seed = args.seed_start + s_idx * args.shard_games
         s_games = min(args.shard_games, args.games - s_idx * args.shard_games)
-        tasks.append((s_idx, s_seed, s_games, teacher_names, args.keep_forced, with_oracle, str(args.out)))
+        tasks.append((s_idx, s_seed, s_games, teacher_names, record_names, args.keep_forced, with_oracle, str(args.out)))
 
     print(
-        f"v7 SL data gen: teachers={teacher_names} | oracle_aux={with_oracle} | total_games={args.games} ({num_shards} shards) | "
+        f"v7 SL data gen: teachers={teacher_names} record={record_names or 'ALL'} | oracle_aux={with_oracle} | total_games={args.games} ({num_shards} shards) | "
         f"resumed={len(existing)} | pending={len(tasks)} | workers={args.workers}",
         flush=True,
     )
@@ -449,6 +489,7 @@ def main() -> None:
         payload = {
             "version": "v7_sl_npz_v2" if with_oracle else "v7_sl_npz_v1",
             "teachers": teacher_names,
+            "record_teachers": record_names or teacher_names,
             "with_oracle": with_oracle,
             "seed_start": args.seed_start,
             "total_games": sum(s["games"] for s in shards_sorted),

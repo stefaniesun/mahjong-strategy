@@ -49,6 +49,7 @@ from learning.models.tile_seq_net import (
     V7_SEQ_META_DIM,
     V7_TILE_DIM,
     TileSeqNet,
+    TileSeqNetConfig,
 )
 from policies.tile_seq_policy import load_tile_seq_model
 
@@ -220,6 +221,48 @@ def _scheduled_lr(
     return float(min_lr + 0.5 * (lr - min_lr) * (1.0 + math.cos(math.pi * prog)))
 
 
+def extract_oracle_targets_from_privileged(
+    priv_t: torch.Tensor,
+    tile_t: torch.Tensor,
+    glob_t: torch.Tensor,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Reconstruct exact 4-head Oracle targets directly from GPU `(priv_t [B,144], tile_t [B,27,42], glob_t [B,48])`.
+
+    Zero privileged leakage to Actor inputs: used strictly as training loss targets for `aux_*` heads.
+    Bit-for-bit identical to `tools.generate_v7_sl_data.extract_oracle_labels`.
+    """
+    bsz = priv_t.shape[0]
+    dev = priv_t.device
+    ph_t = torch.full((bsz,), 3, dtype=torch.long, device=dev)
+    ph_t = torch.where(glob_t[:, 2] > 0.5, torch.full_like(ph_t, 2), ph_t)
+    ph_t = torch.where(glob_t[:, 1] > 0.5, torch.full_like(ph_t, 1), ph_t)
+    ph_t = torch.where(glob_t[:, 0] > 0.5, torch.full_like(ph_t, 0), ph_t)
+
+    o_dealin = (priv_t[:, 108:135] > 0.5).float()
+    o_loc = torch.round(
+        torch.stack(
+            [priv_t[:, 81:108], priv_t[:, 0:27], priv_t[:, 27:54], priv_t[:, 54:81]],
+            dim=-1,
+        )
+        * 4.0
+    )
+    o_tenpai = (priv_t[:, [135, 138, 141]] > 0.5).float()
+    in_play = ph_t >= 2
+    o_active = (in_play.unsqueeze(1) & (glob_t[:, 16:19] < 0.5)).float()
+
+    is_pure = priv_t[:, [136, 139, 142]] > 0.5
+    o_pure = torch.zeros((bsz, 3, 3), dtype=torch.float32, device=dev)
+    for rel_idx in range(3):
+        hand_counts = priv_t[:, rel_idx * 27 : (rel_idx + 1) * 27]
+        meld_vals = tile_t[:, :, 11 + rel_idx]
+        for s_idx in range(3):
+            s_lo, s_hi = s_idx * 9, (s_idx + 1) * 9
+            has_suit = (hand_counts[:, s_lo:s_hi].sum(dim=-1) + meld_vals[:, s_lo:s_hi].sum(dim=-1)) > 1e-4
+            o_pure[:, rel_idx, s_idx] = (is_pure[:, rel_idx] & has_suit).float()
+
+    return ph_t, (o_dealin, o_loc, o_tenpai, o_pure, o_active)
+
+
 @torch.no_grad()
 def _collect_paired_rollout_games(
     vec_env,
@@ -237,12 +280,14 @@ def _collect_paired_rollout_games(
     use_amp: bool,
     amp_dtype: torch.dtype | None,
     priv_critic: PrivilegedCritic | None = None,
+    collect_priv: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict, int]:
     """Mirrored same-deal paired rollouts in `RustVecEnv` for sharp variance-reduced PPO gradients."""
     learner.eval()
     opponent.eval()
     if priv_critic is not None:
         priv_critic.eval()
+    want_priv = (priv_critic is not None) or collect_priv
 
     if learner_seats_per_table == 2:
         rot_patterns = ((True, False, True, False), (False, True, False, True))
@@ -346,14 +391,14 @@ def _collect_paired_rollout_games(
                     out_logp.extend(t_logp)
                     out_adv.extend(adv.tolist())
                     out_ret.extend(ret.tolist())
-                    if priv_critic is not None:
+                    if want_priv:
                         out_priv.extend(t_priv)
         if per_deal_diffs:
             deal_margins.append(float(np.mean(per_deal_diffs)))
         deal_buf[d_idx] = []
 
     while completed_games < total_target:
-        if priv_critic is not None:
+        if want_priv:
             env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b, priv_f = vec_env.encode_active_v7_privileged()
         else:
             env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b = vec_env.encode_active_v7()
@@ -492,7 +537,7 @@ def _collect_paired_rollout_games(
         "advantages": np.asarray(out_adv, dtype=np.float32),
         "returns": np.asarray(out_ret, dtype=np.float32),
     }
-    if priv_critic is not None:
+    if want_priv:
         batch["priv_obs"] = np.stack(out_priv, axis=0)
     p_mean = float(np.mean(deal_margins)) if deal_margins else 0.0
     p_sd = float(np.std(deal_margins, ddof=1)) if len(deal_margins) > 1 else 0.0
@@ -546,6 +591,7 @@ def _collect_rollout_games(
     amp_dtype: torch.dtype | None,
     rng: random.Random,
     priv_critic: PrivilegedCritic | None = None,
+    collect_priv: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict, int]:
     """Run vectorized Rust games until `target_games` complete; return flat PPO batch."""
     learner.eval()
@@ -553,6 +599,7 @@ def _collect_rollout_games(
         opponent.eval()
     if priv_critic is not None:
         priv_critic.eval()
+    want_priv = (priv_critic is not None) or collect_priv
 
     # Assign which seats each table uses for learner vs opponent
     seat_is_learner = np.zeros((num_envs, 4), dtype=np.bool_)
@@ -595,7 +642,7 @@ def _collect_rollout_games(
     total_decisions = 0
 
     while completed_games < target_games:
-        if priv_critic is not None:
+        if want_priv:
             env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b, priv_f = vec_env.encode_active_v7_privileged()
         else:
             env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b = vec_env.encode_active_v7()
@@ -689,7 +736,7 @@ def _collect_rollout_games(
                             out_logp.extend(traj_logp[e][s])
                             out_adv.extend(adv.tolist())
                             out_ret.extend(ret.tolist())
-                            if priv_critic is not None:
+                            if want_priv:
                                 out_priv.extend(traj_priv[e][s])
                     traj_tile[e][s].clear()
                     traj_glob[e][s].clear()
@@ -721,7 +768,7 @@ def _collect_rollout_games(
         "advantages": np.asarray(out_adv, dtype=np.float32),
         "returns": np.asarray(out_ret, dtype=np.float32),
     }
-    if priv_critic is not None:
+    if want_priv:
         batch["priv_obs"] = np.stack(out_priv, axis=0)
     stats = {
         "games": completed_games,
@@ -972,6 +1019,12 @@ def main() -> None:
         help="Learning rate for PrivilegedCritic (defaults to 3x --lr)",
     )
     parser.add_argument("--priv-hidden", type=int, default=256, help="Hidden width of PrivilegedCritic MLP")
+    parser.add_argument(
+        "--ppo-aux-coef",
+        type=float,
+        default=0.0,
+        help="Online 4-head Oracle belief calibration loss weight during PPO (e.g. 0.15; keeps belief heads calibrated across RL)",
+    )
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--resume", action="store_true")
@@ -1014,31 +1067,33 @@ def main() -> None:
             elif rp:
                 print(f"[WARN] league opponent not found, skipped: {rp}", flush=True)
 
-    opp_sd_cache: dict[str, dict] = {}
+    opp_sd_cache: dict[str, tuple[dict, dict]] = {}
+    opp_gpu_models: dict[tuple, TileSeqNet] = {}
 
-    def _load_opp_into(model_dst: TileSeqNet, ckpt_path: str) -> None:
-        sd = opp_sd_cache.get(ckpt_path)
-        if sd is None:
+    def _get_opp_model(ckpt_path: str) -> TileSeqNet:
+        entry = opp_sd_cache.get(ckpt_path)
+        if entry is None:
             ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            cfg_dict = dict(ck.get("model_config") or {})
             sd = ck["model_state_dict"]
-            opp_sd_cache[ckpt_path] = sd
+            entry = (cfg_dict, sd)
+            opp_sd_cache[ckpt_path] = entry
             if len(opp_sd_cache) > args.pool_size + len(fixed_league_paths) + 4:
                 oldest = next(iter(opp_sd_cache))
                 if oldest != ckpt_path:
                     opp_sd_cache.pop(oldest, None)
-        incompat = model_dst.load_state_dict(sd, strict=False)
-        bad_missing = [k for k in incompat.missing_keys if not k.startswith("aux_")]
-        bad_unexpected = [k for k in incompat.unexpected_keys if not k.startswith("aux_")]
-        if bad_missing or bad_unexpected:
-            raise RuntimeError(
-                f"Incompatible opponent checkpoint {ckpt_path}: "
-                f"missing={bad_missing}, unexpected={bad_unexpected}"
-            )
-        model_dst.to(device).eval()
-
-    opponent_model = copy.deepcopy(learner).eval()
-    for p in opponent_model.parameters():
-        p.requires_grad_(False)
+        cfg_dict, sd = entry
+        cfg_obj = TileSeqNetConfig(**cfg_dict)
+        cfg_key = tuple(sorted(cfg_obj.to_dict().items()))
+        model_dst = opp_gpu_models.get(cfg_key)
+        if model_dst is None:
+            model_dst = TileSeqNet(cfg_obj).to(device).eval()
+            for p in model_dst.parameters():
+                p.requires_grad_(False)
+            opp_gpu_models[cfg_key] = model_dst
+        model_dst.load_state_dict(sd, strict=True)
+        model_dst.eval()
+        return model_dst
 
     min_lr = args.lr if args.min_lr is None else float(args.min_lr)
     optimizer = torch.optim.AdamW(learner.parameters(), lr=args.lr, weight_decay=1e-5)
@@ -1085,10 +1140,15 @@ def main() -> None:
             flush=True,
         )
 
+    use_ppo_aux = bool(args.ppo_aux_coef > 0.0 and learner.config.enable_aux_heads)
+    if args.ppo_aux_coef > 0.0 and not learner.config.enable_aux_heads:
+        print("[WARN] --ppo-aux-coef > 0 ignored because learner checkpoint has enable_aux_heads=False", flush=True)
+    need_priv = (priv_critic is not None) or use_ppo_aux
+
     vec_env = _make_rust_vec_env(args.num_envs, cfg)
-    if priv_critic is not None and not hasattr(vec_env, "encode_active_v7_privileged"):
+    if need_priv and not hasattr(vec_env, "encode_active_v7_privileged"):
         raise RuntimeError(
-            "--asymmetric-critic requires mahjong_rust with RustVecEnv.encode_active_v7_privileged(). "
+            "--asymmetric-critic / --ppo-aux-coef requires mahjong_rust with RustVecEnv.encode_active_v7_privileged(). "
             "Rebuild the Rust extension with: cd rust_engine && maturin develop --release"
         )
     rng = random.Random(args.seed + 777)
@@ -1109,7 +1169,7 @@ def main() -> None:
         f"games/upd={args.games_per_update} | updates={start_update}..{args.updates} | "
         f"lr={args.lr:.1e}->{min_lr:.1e}({args.lr_schedule}) "
         f"paired={args.paired_rollout}(w0={args.paired_adv_weight},decay={args.paired_adv_decay}) | "
-        f"ppo_dropout={args.ppo_enable_dropout} asym_critic={args.asymmetric_critic} "
+        f"ppo_dropout={args.ppo_enable_dropout} asym_critic={args.asymmetric_critic} ppo_aux={args.ppo_aux_coef} "
         f"seeds=[{train_lo}..{train_hi}] eval=[{eval_lo}..{eval_hi}] | "
         f"ent={args.ent_coef} ref_kl={args.ref_kl_coef} seats={args.learner_seats} | "
         f"anchor={anchor_path.name} fixed_league={len(fixed_league_paths)}",
@@ -1132,8 +1192,7 @@ def main() -> None:
             opp_label = "anchor"
         else:
             pick = rng.choice(combined_pool)
-            _load_opp_into(opponent_model, pick)
-            opp = opponent_model
+            opp = _get_opp_model(pick)
             opp_label = Path(pick).stem
 
         if args.paired_rollout and opp is not None and args.learner_seats in (1, 2):
@@ -1153,6 +1212,7 @@ def main() -> None:
                 use_amp=use_amp,
                 amp_dtype=amp_dtype,
                 priv_critic=priv_critic,
+                collect_priv=use_ppo_aux,
             )
         else:
             batch, r_stats, seed_cursor = _collect_rollout_games(
@@ -1170,6 +1230,7 @@ def main() -> None:
                 amp_dtype=amp_dtype,
                 rng=rng,
                 priv_critic=priv_critic,
+                collect_priv=use_ppo_aux,
             )
         t_roll = time.time() - t0
         total_games_done += r_stats["games"]
@@ -1197,9 +1258,10 @@ def main() -> None:
                 p.requires_grad_(True)
 
         idx_gen = np.random.default_rng(args.seed + upd * 997)
-        pg_losses, vf_losses, priv_vf_losses, ent_vals, kl_vals, ref_kl_vals = [], [], [], [], [], []
+        pg_losses, vf_losses, priv_vf_losses, aux_losses, ent_vals, kl_vals, ref_kl_vals = [], [], [], [], [], [], []
         if priv_critic is not None:
             priv_critic.train()
+        from tools.train_v7_sl import _compute_aux_loss
 
         for _ in range(args.ppo_epochs):
             perm = idx_gen.permutation(n_samples)
@@ -1219,7 +1281,7 @@ def main() -> None:
                 ret_t = torch.from_numpy(batch["returns"][mb]).to(device, non_blocking=True)
                 priv_t = (
                     torch.from_numpy(batch["priv_obs"][mb].astype(np.float32)).to(device, non_blocking=True)
-                    if priv_critic is not None
+                    if need_priv
                     else None
                 )
 
@@ -1227,11 +1289,18 @@ def main() -> None:
                 if priv_optimizer is not None:
                     priv_optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    if priv_critic is not None:
+                    if use_ppo_aux and not is_warmup:
+                        out_aux, feat_g = learner.forward_with_features_and_aux(
+                            tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t
+                        )
+                        out = out_aux
+                    elif priv_critic is not None:
                         out, feat_g = learner.forward_with_features(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+                        out_aux = None
                     else:
                         out = learner(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
                         feat_g = None
+                        out_aux = None
                 logits = out.policy_logits.float()
                 values = out.value.float()
 
@@ -1266,6 +1335,20 @@ def main() -> None:
                         ref_kl = (probs * (log_probs - ref_logp).clamp(-20.0, 20.0)).sum(dim=-1).mean()
 
                     loss = pg_loss + args.vf_coef * vf_loss - args.ent_coef * ent + args.ref_kl_coef * ref_kl
+                    if use_ppo_aux and out_aux is not None and priv_t is not None:
+                        ph_t, oracle_t = extract_oracle_targets_from_privileged(priv_t, tile_t, glob_t)
+                        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                            aux_loss, _ = _compute_aux_loss(
+                                out_aux,
+                                ph_t,
+                                oracle_t,
+                                w_dealin=1.0,
+                                w_loc=0.6,
+                                w_tenpai=0.5,
+                                w_pure=0.5,
+                            )
+                        loss = loss + args.ppo_aux_coef * aux_loss.float()
+                        aux_losses.append(float(aux_loss.item()))
                     pg_losses.append(float(pg_loss.item()))
                     vf_losses.append(float(vf_loss.item()))
                     ent_vals.append(float(ent.item()))
@@ -1341,6 +1424,7 @@ def main() -> None:
             "pg_loss": round(float(np.mean(pg_losses)), 5),
             "vf_loss": round(float(np.mean(vf_losses)), 5),
             "priv_vf_loss": round(float(np.mean(priv_vf_losses)), 5) if priv_vf_losses else None,
+            "aux_loss": round(float(np.mean(aux_losses)), 5) if aux_losses else None,
             "entropy": round(float(np.mean(ent_vals)), 5),
             "kl": round(float(np.mean(kl_vals)), 5),
             "ref_kl": round(float(np.mean(ref_kl_vals)), 5),
@@ -1378,11 +1462,12 @@ def main() -> None:
             else ""
         )
         pvf_str = f" pvf={rec['priv_vf_loss']:.4f}" if rec.get("priv_vf_loss") is not None else ""
+        aux_str = f" aux={rec['aux_loss']:.4f}" if rec.get("aux_loss") is not None else ""
         tag = "[WARMUP] " if is_warmup else ""
         print(
             f"{tag}[Upd {upd:04d}/{args.updates:04d}] games={total_games_done:,} ({gps:.1f} g/s) lr={lr_now:.1e} | "
             f"opp={opp_label} sc={rec['rollout_score']:+.3f}{pm_str} n={n_samples:,} | "
-            f"vf={rec['vf_loss']:.4f}{pvf_str} ent={rec['entropy']:.3f} kl={rec['kl']:.4f} rKL={rec['ref_kl']:.4f} | "
+            f"vf={rec['vf_loss']:.4f}{pvf_str}{aux_str} ent={rec['entropy']:.3f} kl={rec['kl']:.4f} rKL={rec['ref_kl']:.4f} | "
             f"roll={t_roll:.1f}s opt={t_opt:.1f}s{eval_str}",
             flush=True,
         )
