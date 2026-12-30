@@ -609,6 +609,48 @@ def test_winner_beliefs_proves_certain_5b_when_6b_and_8b_exhausted():
     assert wbs[2]["certain_tiles"] == ["5B"]
 
 
+def test_winner_beliefs_counts_ponged_discards_not_just_remaining_river():
+    """Hand 5 Step 165 regression: Seat 3 discarded 5 Bing tiles (3 of which were ponged out of state.rivers[3]),
+    made 2 Wan melds (777W, 9999W), discarded two overflow 8W, and self-drew 3W. _winner_beliefs must read full
+    public discard events (`pv.discards`) rather than `pv.river` so Wan pure-suit probability stays high (>=0.65)."""
+    from decision_core import build_decision_snapshot
+    from decision_core.types import PublicEvent
+    from decision_review.session import _winner_beliefs
+    from engine.state import WinRecord
+
+    game = Game(seed=15)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.WAN, Suit.WAN, Suit.TIAO, Suit.TIAO]
+    state.won = [False, False, False, True]
+    state.hands[3] = Hand.from_strings("1W 2W 4W 5W 6W 2W 2W".split())
+    state.hands[3].add_meld(Meld(MeldKind.PONG, (parse_tile("7W"),) * 3, exposed=True, from_player=1))
+    state.hands[3].add_meld(Meld(MeldKind.KONG, (parse_tile("9W"),) * 4, exposed=True, from_player=2))
+    # Only 2 Bing tiles left physically in state.rivers[3] because 9B, 7B, 2B were ponged away!
+    state.rivers[3] = [parse_tile(c) for c in ("5T", "1B", "5B", "8T", "4T", "8W", "4T", "8W")]
+    state.hands[1].add_meld(Meld(MeldKind.PONG, (parse_tile("9B"),) * 3, exposed=True, from_player=3))
+    state.hands[2].add_meld(Meld(MeldKind.PONG, (parse_tile("7B"),) * 3, exposed=True, from_player=3))
+    state.hands[2].add_meld(Meld(MeldKind.PONG, (parse_tile("2B"),) * 3, exposed=True, from_player=3))
+    state.win_records[3] = WinRecord(tile=parse_tile("3W"), kind="self_draw", from_player=None)
+    state.win_order = [3]
+
+    events = [
+        PublicEvent(kind="discard", player_id=3, sequence=i, tile=t, mode=m)
+        for i, (t, m) in enumerate([
+            ("5T", "tedashi"), ("9B", "tedashi"), ("1B", "tedashi"),
+            ("7B", "tsumogiri"), ("5B", "tedashi"), ("8T", "tsumogiri"),
+            ("4T", "tsumogiri"), ("8W", "tedashi"), ("4T", "tsumogiri"),
+            ("8W", "tsumogiri"), ("2B", "tsumogiri"),
+        ])
+    ] + [PublicEvent(kind="self_draw", player_id=3, sequence=11, tile="3W")]
+
+    snap = build_decision_snapshot(state, 0, legal_actions=[], public_events=events)
+    wbs = {row["player_id"]: row for row in _winner_beliefs(snap)}
+    assert wbs[3]["pure_suit"][0] >= 0.65
+
+
+
 def test_exposed_kong_dead_bridge_trap_prefers_pong_to_preserve_sequence():
     """Hand 1 Step 79 regression (4,000-deal paired verified: +33 pts, W:L=10:7, +10 wins, -8 deal-ins, -2 blowups):
     Holding 668W + 23334T + 77899T (void=B), an exposed kong on 3T leaves a dead 24T kanchan (0 copies of 3T left)

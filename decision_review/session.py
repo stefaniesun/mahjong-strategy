@@ -175,7 +175,13 @@ def _winner_beliefs(snapshot: DecisionSnapshot) -> list[dict]:
         win_suit = wi.tile[-1] if wi.tile else None
         exp_suits = [round(sum(wi.expected[s * 9 : (s + 1) * 9]), 2) for s in range(3)]
         tot_exp = max(1e-6, sum(exp_suits))
-        non_void_river = [t for t in pv.river if pv.void_suit is None or t[-1] != pv.void_suit]
+        all_discards = pv.discards or pv.river
+        tsumo_flags = pv.discard_tsumogiri if len(pv.discard_tsumogiri) == len(all_discards) else (False,) * len(all_discards)
+        non_void_discards = [
+            (t, bool(is_tsumo))
+            for t, is_tsumo in zip(all_discards, tsumo_flags)
+            if pv.void_suit is None or t[-1] != pv.void_suit
+        ]
         pure: list[float] = []
         for s_idx, s_code in enumerate(suit_codes):
             if (
@@ -197,19 +203,24 @@ def _winner_beliefs(snapshot: DecisionSnapshot) -> list[dict]:
                     pure.append(1.0)
                     continue
 
-            # Calibrated river + meld flush signal for a winner whose winning tile & melds match s_code
+            # Calibrated full-discard (including ponged/konged discards!) + meld flush signal
             m_s = sum(1 for m in pv.melds if m.tile and m.tile[-1] == s_code)
-            n_target = sum(1 for t in non_void_river if t[-1] == s_code)
-            other_disc = [t for t in non_void_river if t[-1] != s_code]
+            target_disc = [(t, ts) for t, ts in non_void_discards if t[-1] == s_code]
+            other_disc = [t for t, _ in non_void_discards if t[-1] != s_code]
+            n_target = len(target_disc)
+            eff_target = sum(0.5 if ts else 1.0 for _, ts in target_disc)
             n_other = len(other_disc)
             other_mid = sum(1 for t in other_disc if "3" <= t[0] <= "7")
-            target_mid = sum(1 for t in non_void_river if t[-1] == s_code and "3" <= t[0] <= "7")
+            target_mid = sum(0.5 if ts else 1.0 for t, ts in target_disc if "3" <= t[0] <= "7")
             if n_target == 0 and (m_s >= 1 or n_other >= 2):
                 flush_sig = min(0.95, 0.22 + 0.22 * min(3, m_s) + 0.11 * min(5, n_other) + 0.06 * min(3, other_mid))
-            elif n_other > n_target:
-                flush_sig = min(0.75, 0.14 + 0.16 * min(3, m_s) + 0.08 * (n_other - n_target) - 0.10 * target_mid)
+            elif n_other > eff_target:
+                flush_sig = min(
+                    0.86,
+                    0.16 + 0.18 * min(3, m_s) + 0.08 * (n_other - eff_target) + 0.04 * min(3, other_mid) - 0.10 * target_mid,
+                )
             else:
-                flush_sig = max(0.02, 0.12 + 0.10 * min(2, m_s) - 0.08 * n_target - 0.06 * target_mid)
+                flush_sig = max(0.02, 0.12 + 0.10 * min(2, m_s) - 0.08 * eff_target - 0.06 * target_mid)
             flush_sig = max(0.0, min(0.95, flush_sig))
 
             if exact_mass is not None:
@@ -443,7 +454,7 @@ class DecisionReviewSession:
                     else:
                         inferred_list.append(code)
             seat_entry = {
-                "seat": seat, "score": player.score.value, "void": player.void_suit.value,
+                "seat": seat, "score": player.score.value if self.state.finished else 0, "void": player.void_suit.value,
                 "won": player.won.value, "win": base["seats"][seat]["win"],
                 "known_tiles": known_list,
                 "inferred_tiles": inferred_list,
