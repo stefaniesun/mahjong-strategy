@@ -121,6 +121,10 @@ def _init_worker(
             _WORKER_POLICIES[name] = AssistantPolicy(stochastic=False, exact_swap_live=False)
         elif name == "assistant_rand":
             _WORKER_POLICIES[name] = AssistantPolicy(stochastic=True, exact_swap_live=False)
+        elif name == "teacher_v1":
+            from tools.generate_v7_sl_data import _TeacherV1Policy
+
+            _WORKER_POLICIES[name] = _TeacherV1Policy()
         elif name == "s4_v5":
             from play.ai import load_ai
 
@@ -174,7 +178,6 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
     engine_action_to_index = None
     if need_rust_v7:
         import mahjong_rust
-        from engine.config import active_rule_config
         from engine.tiles import full_wall
         from policies.tile_seq_policy import engine_action_to_index as _act_to_idx
 
@@ -185,13 +188,20 @@ def _play_one_game(seed: int, dealer: int, lineup: list[str], rand_seed: int) ->
         py_rng_clone.shuffle(raw_wall)
         raw_wall_indices = [t.index for t in raw_wall]
         dice = (py_rng_clone.randint(1, 6), py_rng_clone.randint(1, 6))
-        rs_game = mahjong_rust.RustGame(
-            base_score=cfg.base_score,
-            max_fan=cfg.max_fan,
-            self_draw_mode=cfg.self_draw_mode,
-            ming_gang_each=cfg.ming_gang_each,
-            buji_gang_each=cfg.buji_gang_each,
-        )
+        try:
+            rs_game = mahjong_rust.RustGame(
+                base_score=cfg.base_score,
+                max_fan=cfg.max_fan,
+                self_draw_mode=cfg.self_draw_mode,
+                ming_gang_each=cfg.ming_gang_each,
+                buji_gang_each=cfg.buji_gang_each,
+            )
+        except TypeError:
+            rs_game = mahjong_rust.RustGame(
+                base_score=cfg.base_score,
+                max_fan=cfg.max_fan,
+                self_draw_mode=cfg.self_draw_mode,
+            )
         rs_game.reset_from_wall(raw_wall_indices, dealer, dice)
 
     game = Game(seed=seed, dealer=dealer)

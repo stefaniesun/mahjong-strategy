@@ -1,0 +1,89 @@
+{
+  "checkpoint": "/content/drive/MyDrive/mahjong_s4_v2/v7_gen2_oracle/sl_run_gen2/best_v7_sl.pt",
+  "games": 200,
+  "seed_start": 860000,
+  "neural": {
+    "dealin": {
+      "n": 21640,
+      "brier": 0.04727,
+      "ll": 0.17078,
+      "acc": 0.9421,
+      "mean_p": 0.0563,
+      "mean_y": 0.0583
+    },
+    "wall_all": {
+      "n": 56439,
+      "brier": 0.09251,
+      "ll": 0.62063,
+      "acc": 0.6811,
+      "mean_p": 0.5069,
+      "mean_y": 0.5081
+    },
+    "wall_dead_iso": {
+      "n": 1059,
+      "brier": 0.078,
+      "ll": 0.2783,
+      "acc": 0.8961,
+      "mean_p": 0.7999,
+      "mean_y": 0.8395
+    },
+    "tenpai": {
+      "n": 5450,
+      "brier": 0.11512,
+      "ll": 0.35905,
+      "acc": 0.8341,
+      "mean_p": 0.322,
+      "mean_y": 0.3204
+    },
+    "pure": {
+      "n": 16350,
+      "brier": 0.00913,
+      "ll": 0.03289,
+      "acc": 0.988,
+      "mean_p": 0.0148,
+      "mean_y": 0.013
+    }
+  },
+  "decision_core": {
+    "dealin": {
+      "n": 21640,
+      "brier": 0.05131,
+      "ll": 0.23715,
+      "acc": 0.9418,
+      "mean_p": 0.027,
+      "mean_y": 0.0583
+    },
+    "wall_all": {
+      "n": 56439,
+      "brier": 0.12039,
+      "ll": 0.78698,
+      "acc": 0.6525,
+      "mean_p": 0.5124,
+      "mean_y": 0.5081
+    },
+    "wall_dead_iso": {
+      "n": 1059,
+      "brier": 0.10422,
+      "ll": 0.34489,
+      "acc": 0.8687,
+      "mean_p": 0.8486,
+      "mean_y": 0.8395
+    },
+    "tenpai": {
+      "n": 5450,
+      "brier": 0.13001,
+      "ll": 0.3954,
+      "acc": 0.8072,
+      "mean_p": 0.327,
+      "mean_y": 0.3204
+    },
+    "pure": {
+      "n": 16350,
+      "brier": 0.08946,
+      "ll": 0.27354,
+      "acc": 0.872,
+      "mean_p": 0.1899,
+      "mean_y": 0.013
+    }
+  }
+}

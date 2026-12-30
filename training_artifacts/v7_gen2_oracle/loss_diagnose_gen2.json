@@ -1,0 +1,279 @@
+{
+  "policy": "v7_ppo",
+  "overall": {
+    "n": 4688,
+    "deals": 1064,
+    "net_score": 0.5149,
+    "ci95": 0.1423,
+    "hu_rate": 0.7323,
+    "self_draw_rate": 0.3142,
+    "dealin_per_game": 0.4221,
+    "big_win_rate": 0.1792,
+    "flush_rate": 0.0996,
+    "blowup_rate": 0.1239,
+    "unready_end_rate": 0.0058,
+    "kongs_per_game": 0.2854
+  },
+  "exact_flush_dealin": true,
+  "exact_score_breakdown": true,
+  "total_seats": 4688,
+  "negative_seats": 1984,
+  "negative_total_pts": -8750.0,
+  "blowup_seats": 581,
+  "loss_buckets": {
+    "dealin_normal": {
+      "count": 382,
+      "pts": -1326.0,
+      "desc": "点炮丢分(对手非清一色)",
+      "share_of_neg_pts": 0.1515
+    },
+    "dealin_vs_flush": {
+      "count": 209,
+      "pts": -1530.0,
+      "desc": "给清一色对手点炮/重赔",
+      "share_of_neg_pts": 0.1749
+    },
+    "opp_selfdraw_or_kong": {
+      "count": 1376,
+      "pts": -5793.0,
+      "desc": "未放炮但被自摸/杠钱压制",
+      "share_of_neg_pts": 0.6621
+    },
+    "unready_chajiao": {
+      "count": 17,
+      "pts": -101.0,
+      "desc": "流局无叫被查叫/退税",
+      "share_of_neg_pts": 0.0115
+    }
+  },
+  "worst_cases": [
+    {
+      "seed": 4000185,
+      "dealer": 1,
+      "seat": 2,
+      "score": -20.0,
+      "won": false,
+      "dealt_in": 1,
+      "dealt_in_to_flush": 1,
+      "unready_end": false,
+      "opp_flush": true,
+      "bucket": "opp_selfdraw_or_kong",
+      "score_breakdown": {
+        "win_gain": 0.0,
+        "dealin_normal": 0.0,
+        "dealin_flush": -8.0,
+        "opp_selfdraw": -11.0,
+        "kong": -1.0,
+        "chajiao": 0.0,
+        "tax_refund": 0.0
+      }
+    },
+    {
+      "seed": 4000214,
+      "dealer": 2,
+      "seat": 1,
+      "score": -20.0,
+      "won": false,
+      "dealt_in": 0,
+      "dealt_in_to_flush": 0,
+      "unready_end": false,
+      "opp_flush": true,
+      "bucket": "opp_selfdraw_or_kong",
+      "score_breakdown": {
+        "win_gain": 0.0,
+        "dealin_normal": 0.0,
+        "dealin_flush": 0.0,
+        "opp_selfdraw": -19.0,
+        "kong": -1.0,
+        "chajiao": 0.0,
+        "tax_refund": 0.0
+      }
+    },
+    {
+      "seed": 4000431,
+      "dealer": 3,
+      "seat": 1,
+      "score": -19.0,
+      "won": false,
+      "dealt_in": 0,
+      "dealt_in_to_flush": 0,
+      "unready_end": false,
+      "opp_flush": true,
+      "bucket": "opp_selfdraw_or_kong",
+      "score_breakdown": {
+        "win_gain": 0.0,
+        "dealin_normal": 0.0,
+        "dealin_flush": 0.0,
+        "opp_selfdraw": -23.0,
+        "kong": 4.0,
+        "chajiao": 0.0,
+        "tax_refund": 0.0
+      }
+    },
+    {
+      "seed": 4000150,
+      "dealer": 2,
+      "seat": 0,
+      "score": -18.0,
+      "won": false,
+      "dealt_in": 1,
+      "dealt_in_to_flush": 1,
+      "unready_end": false,
+      "opp_flush": true,
+      "bucket": "opp_selfdraw_or_kong",
+      "score_breakdown": {
+        "win_gain": 0.0,
+        "dealin_normal": 0.0,
+        "dealin_flush": -8.0,
+        "opp_selfdraw": -8.0,
+        "kong": -2.0,
+        "chajiao": 0.0,
+        "tax_refund": 0.0
+      }
+    },
+    {
+      "seed": 4000248,
+      "dealer": 0,
+      "seat": 3,
+      "score": -18.0,
+      "won": false,
+      "dealt_in": 0,
+      "dealt_in_to_flush": 0,
+      "unready_end": false,
+      "opp_flush": true,
+      "bucket": "opp_selfdraw_or_kong",
+      "score_breakdown": {
+        "win_gain": 0.0,
+        "dealin_normal": 0.0,
+        "dealin_flush": 0.0,
+        "opp_selfdraw": -18.0,
+        "kong": 0.0,
+        "chajiao": 0.0,
+        "tax_refund": 0.0
+      }
+    },
+    {
+      "seed": 4000895,
+      "dealer": 3,
+      "seat": 1,
+      "score": -18.0,
+      "won": false,
+      "dealt_in": 0,
+      "dealt_in_to_flush": 0,
+      "unready_end": false,
+      "opp_flush": true,
+      "bucket": "opp_selfdraw_or_kong",
+      "score_breakdown": {
+        "win_gain": 0.0,
+        "dealin_normal": 0.0,
+        "dealin_flush": 0.0,
+        "opp_selfdraw": -16.0,
+        "kong": -2.0,
+        "chajiao": 0.0,
+        "tax_refund": 0.0
+      }
+    },
+    {
+      "seed": 4000011,
+      "dealer": 3,
+      "seat": 3,
+      "score": -17.0,
+      "won": false,
+      "dealt_in": 1,
+      "dealt_in_to_flush": 1,
+      "unready_end": false,
+      "opp_flush": true,
+      "bucket": "opp_selfdraw_or_kong",
+      "score_breakdown": {
+        "win_gain": 0.0,
+        "dealin_normal": 0.0,
+        "dealin_flush": -8.0,
+        "opp_selfdraw": -7.0,
+        "kong": -2.0,
+        "chajiao": 0.0,
+        "tax_refund": 0.0
+      }
+    },
+    {
+      "seed": 4000070,
+      "dealer": 2,
+      "seat": 3,
+      "score": -17.0,
+      "won": false,
+      "dealt_in": 0,
+      "dealt_in_to_flush": 0,
+      "unready_end": false,
+      "opp_flush": false,
+      "bucket": "opp_selfdraw_or_kong",
+      "score_breakdown": {
+        "win_gain": 0.0,
+        "dealin_normal": 0.0,
+        "dealin_flush": 0.0,
+        "opp_selfdraw": -15.0,
+        "kong": -2.0,
+        "chajiao": 0.0,
+        "tax_refund": 0.0
+      }
+    },
+    {
+      "seed": 4000301,
+      "dealer": 1,
+      "seat": 0,
+      "score": -17.0,
+      "won": false,
+      "dealt_in": 1,
+      "dealt_in_to_flush": 1,
+      "unready_end": false,
+      "opp_flush": true,
+      "bucket": "opp_selfdraw_or_kong",
+      "score_breakdown": {
+        "win_gain": 0.0,
+        "dealin_normal": 0.0,
+        "dealin_flush": -8.0,
+        "opp_selfdraw": -9.0,
+        "kong": 0.0,
+        "chajiao": 0.0,
+        "tax_refund": 0.0
+      }
+    },
+    {
+      "seed": 4000669,
+      "dealer": 1,
+      "seat": 2,
+      "score": -17.0,
+      "won": false,
+      "dealt_in": 1,
+      "dealt_in_to_flush": 0,
+      "unready_end": false,
+      "opp_flush": false,
+      "bucket": "opp_selfdraw_or_kong",
+      "score_breakdown": {
+        "win_gain": 0.0,
+        "dealin_normal": -4.0,
+        "dealin_flush": 0.0,
+        "opp_selfdraw": -11.0,
+        "kong": -2.0,
+        "chajiao": 0.0,
+        "tax_refund": 0.0
+      }
+    }
+  ],
+  "event_breakdown_total": {
+    "win_gain": 13030.0,
+    "dealin_normal": -2742.0,
+    "dealin_flush": -1512.0,
+    "opp_selfdraw": -6977.0,
+    "kong": 583.0,
+    "chajiao": 36.0,
+    "tax_refund": -4.0
+  },
+  "event_breakdown_per_game": {
+    "win_gain": 2.7794,
+    "dealin_normal": -0.5849,
+    "dealin_flush": -0.3225,
+    "opp_selfdraw": -1.4883,
+    "kong": 0.1244,
+    "chajiao": 0.0077,
+    "tax_refund": -0.0009
+  }
+}

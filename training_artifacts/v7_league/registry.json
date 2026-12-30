@@ -1,6 +1,6 @@
 {
   "schema_version": "v7_league_registry_v1",
-  "current_champion": "gen1_v020_upd25",
+  "current_champion": "gen2_oracle_asym",
   "generations": [
     {
       "gen_id": "gen0_sl_mix30k",
@@ -59,6 +59,83 @@
       },
       "promoted": true,
       "notes": "Verified on 1,200 independent deals (4,800 games, seed 600000). Tied with assistant_det, significantly ahead of v7_winchoice_det (+0.251) and v9 (+0.273)."
+    },
+    {
+      "gen_id": "gen2_oracle_asym",
+      "timestamp": "2026-12-30 04:39:33",
+      "checkpoint": "training_artifacts/v7_gen2_oracle/best_v7_ppo.pt",
+      "candidate_sha256": "c48b0d4b98b046a9e1e60e460dfdffe283a540cd72ea87e8991c6e3eb13a0cd2",
+      "parent_champion": "training_artifacts/v7_rust_run1/best_v7_ppo_v020_500upd.pt",
+      "parent_champion_id": "gen1_v020_upd25",
+      "champion_sha256": "869177cbcc98458cb68f220c94914518b16dc235efdbb3dc68dff702197125ac",
+      "checkpoint_update": 1325,
+      "lineage": "Teacher v1 15k Multitask Oracle SL (ep11) + 1500upd Paired PPO w/ 144-dim Asymmetric Privileged Critic (peak upd 1325)",
+      "neural_seed_start": 3000000,
+      "neural_seed_range": [
+        3000000,
+        3002499
+      ],
+      "neural_min_lcb": 0.0,
+      "neural_gate": {
+        "deals": 2500,
+        "games": 10000,
+        "score_vs_sl": 0.3636,
+        "ci95": 0.0905,
+        "elapsed_sec": 296.93
+      },
+      "neural_passed": true,
+      "neural_gate_reasons": [
+        "PASS neural gate: +0.3636 ±0.0905 (LCB=+0.2731 > +0.0000)"
+      ],
+      "promoted": true,
+      "arena_timestamp": "2026-12-30 12:59:47",
+      "arena_json": "outputs/arena_gen2_4800g.json",
+      "arena_games": 4800,
+      "arena_deals": 1200,
+      "arena_seed_start": 4000000,
+      "arena_seed_range": [
+        4000000,
+        4001199
+      ],
+      "candidate_stats": {
+        "n": 4688,
+        "deals": 1064,
+        "net_score": 0.5149,
+        "ci95": 0.1423,
+        "hu_rate": 0.7323,
+        "self_draw_rate": 0.3142,
+        "dealin_per_game": 0.4221,
+        "big_win_rate": 0.1792,
+        "flush_rate": 0.0996,
+        "blowup_rate": 0.1239,
+        "unready_end_rate": 0.0058,
+        "kongs_per_game": 0.2854
+      },
+      "paired_vs_champion": {
+        "deals": 979,
+        "diff": 0.4748,
+        "ci95": 0.2514,
+        "significant": true
+      },
+      "paired_vs_assistant_det": {
+        "deals": 972,
+        "diff": 0.8298,
+        "ci95": 0.2436,
+        "significant": true
+      },
+      "paired_vs_v9": {
+        "deals": 986,
+        "diff": 0.9143,
+        "ci95": 0.2394,
+        "significant": true
+      },
+      "gate_reasons": [
+        "PASS neural gate: +0.3636 ±0.0905 (LCB=+0.2731 > +0.0000)",
+        "PASS arena non-regression vs champ: +0.4748 ±0.2514 (>= -0.02)",
+        "PASS assistant_det guardrail: +0.8298 ±0.2436",
+        "PASS v9 anchor guardrail: +0.9143 ±0.2394",
+        "PASS defense guardrail: blowup delta -0.0256 <= +0.0100"
+      ]
     }
   ]
 }
