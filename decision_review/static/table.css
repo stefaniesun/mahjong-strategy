@@ -1,5 +1,5 @@
-@import url("classic.css?v=20261230c");
-@import url("analysis.css?v=20261230c");
+@import url("classic.css?v=20261230d");
+@import url("analysis.css?v=20261230d");
 
 :root {
   --green:#116553; --ink:#1b332f; --line:#e1e7e4; --mint:#eaf5f0; --rust:#bc542c;
@@ -106,6 +106,12 @@ dialog fieldset label { display:flex; align-items:center }
 .actions,.prompt,.tenpai-dock { bottom:min(133px,calc(10.2cqw + 28px)) }
 .actions { z-index:8 }
 .reviewing .actions { z-index:10 }
+.greed-pill { position:absolute; right:0; bottom:calc(100% + 9px); padding:4px 11px; border-radius:999px; font:700 12px/1.35 "Microsoft YaHei UI",system-ui,sans-serif; color:#fff; white-space:nowrap; box-shadow:0 3px 10px rgba(0,0,0,.48); border:1.5px solid rgba(255,255,255,.72); pointer-events:auto; cursor:help; font-variant-numeric:tabular-nums }
+.greed-pill.go { background:linear-gradient(135deg,#0f8a5f,#0a6947) }
+.greed-pill.caution { background:linear-gradient(135deg,#c98212,#a16207) }
+.greed-pill.stop { background:linear-gradient(135deg,#dd5618,#b63a10) }
+.greed-pill.must_win { background:linear-gradient(135deg,#e11d48,#b91c1c); box-shadow:0 0 14px rgba(239,68,68,.78),0 3px 10px rgba(0,0,0,.5); animation:greedPulse 1.35s ease-in-out infinite }
+@keyframes greedPulse { 0%,100% { transform:scale(1) } 50% { transform:scale(1.045) } }
 @container (max-width:958px) {
   .myrow { --hand-w:min(60px,(100cqw - 86px)/14); padding:0 12px }
   .p-bottom { bottom:min(120px,calc(10.2cqw + 30px)); left:8px; transform:scale(.86); transform-origin:bottom left }

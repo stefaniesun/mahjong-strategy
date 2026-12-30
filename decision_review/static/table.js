@@ -29,6 +29,78 @@ const tileIdxOf = code => code ? ["W","T","B"].indexOf(code[1])*9 + (+code[0]-1)
 const PURE_SUIT_WATCH = 0.45;
 const PURE_SUIT_DANGER = 0.65;
 const nnAdvisor = () => ctx?.neural_advisor?.available ? ctx.neural_advisor : null;
+function winGreedVerdict() {
+  if (!Array.isArray(candidates) || !view || view.finished) return null;
+  const winCand = candidates.find(c => c.action.kind === "win");
+  const passCand = candidates.find(c => c.action.kind === "pass");
+  if (!winCand || !passCand) return null;
+  const nn = nnAdvisor();
+  const rawW = nn?.action_probs?.[String(winCand.action_id)];
+  const rawP = nn?.action_probs?.[String(passCand.action_id)];
+  const tactic = ctx?.strategy?.tactics?.find(t => t.action_id === winCand.action_id || t.action_id === passCand.action_id);
+  const fan = tactic?.fan;
+  const payPts = tactic?.score_per_payer;
+  const fromSeat = view.pending?.seat;
+  const fromName = fromSeat != null ? names[fromSeat] : "对手";
+  const wall = Number(view.wall) || 0;
+  const activeOpps = (view.seats || []).slice(1).filter(s => !s.won).length;
+
+  let winProb = null, passProb = null;
+  if (typeof rawW === "number" && typeof rawP === "number" && (rawW + rawP) > 1e-6) {
+    winProb = rawW / (rawW + rawP);
+    passProb = rawP / (rawW + rawP);
+  } else {
+    const recWin = ctx?.recommended_action_ids?.[0] === winCand.action_id;
+    winProb = recWin ? 0.85 : 0.35;
+    passProb = 1 - winProb;
+  }
+
+  const valPts = typeof nn?.value_pts === "number" ? nn.value_pts : null;
+  const winPct = Math.round(winProb * 100);
+  const passPct = Math.round(passProb * 100);
+  const lockWarn = fromSeat !== 3 ? `${fromName}供牌过掉需扛过胡锁 · ` : "";
+  const ptsNote = payPts != null ? `+${payPts} 分` : "点炮分";
+
+  if (passProb >= 0.50) {
+    const unlockNote = fromSeat === 3 ? "上家供牌过完即摸自动解锁，" : "";
+    return {
+      level: "go",
+      dot: "🟢",
+      short: `可搏自摸 · 冠军 ${passPct}% 过`,
+      title: "贪牌窗口开启 · 可搏自摸 / 换好叫",
+      detail: `${unlockNote}余墙 ${wall} 张（${activeOpps} 家在场），冠军估算局面期望 ${valPts != null ? signed(valPts.toFixed(2)) + " 分" : "高于直胡"} vs 直胡 ${ptsNote}，可贪一手但下巡若墙深警报亮起须及时收手。`,
+      winProb, passProb, valPts, payPts, fan,
+    };
+  }
+  if (winProb < 0.72) {
+    return {
+      level: "caution",
+      dot: "🟡",
+      short: `临界莫贪 · 冠军 ${winPct}% 胡`,
+      title: "贪牌临界区 · 建议见好就收",
+      detail: `${lockWarn}余墙 ${wall} 张，自摸收益与踏空风险已近临界，冠军 ${winPct}% 倾向直接收下 ${ptsNote} 落袋为安。`,
+      winProb, passProb, valPts, payPts, fan,
+    };
+  }
+  if (winProb < 0.90) {
+    return {
+      level: "stop",
+      dot: "🟠",
+      short: `止盈收手 · 冠军 ${winPct}% 胡`,
+      title: "贪牌窗口已关 · 立即止盈收手",
+      detail: `${lockWarn}余墙仅 ${wall} 张且对手听牌威胁上升，继续贪自摸期望已明显低于直胡 ${ptsNote}，切勿留恋！`,
+      winProb, passProb, valPts, payPts, fan,
+    };
+  }
+  return {
+    level: "must_win",
+    dot: "🔴",
+    short: `严禁再贪 · 冠军 ${winPct}% 必胡`,
+    title: "高危止盈红线 · 严禁再贪（必胡！）",
+    detail: `${lockWarn}余墙仅剩 ${wall} 张！此刻弃胡极易被对手抢先自摸大牌反杀，必须立刻胡牌收下 ${ptsNote} 并压制点炮方！`,
+    winProb, passProb, valPts, payPts, fan,
+  };
+}
 function riskHue(riskScore) {
   const s = 100 - Math.max(0, Math.min(100, Number(riskScore) || 0));
   return s <= 50 ? Math.round((s / 50) * 42) : Math.round(42 + ((s - 50) / 50) * 98);

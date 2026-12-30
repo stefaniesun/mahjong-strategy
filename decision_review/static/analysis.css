@@ -42,6 +42,13 @@ aside footer { border-top:1px solid var(--line); background:#fbfcfa; padding:13p
 .pong-warn { margin-top:6px; padding:6px 9px; border-radius:7px; background:#fff4dc; border:1px solid #f0d39a; color:#8f4b14; font-size:12px; line-height:1.6 }
 .haidi-banner { margin-top:8px; padding:10px 12px; border-radius:10px; border:1px solid #e8c78a; background:#fff7e6; color:#7c4710; font-size:12px; line-height:1.65 }
 .haidi-banner p { margin:4px 0 0; color:#8a5418 }
+.greed-banner { margin-top:8px; padding:10px 12px; border-radius:10px; font-size:12px; line-height:1.65; border:1.5px solid #b8dfcd; background:#e9f7f0; color:#154c3c }
+.greed-banner p { margin:4px 0 0 }
+.greed-head { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:13px }
+.greed-head strong { font-variant-numeric:tabular-nums }
+.greed-banner.caution { border-color:#ecd095; background:#fff9ec; color:#824b0f }
+.greed-banner.stop { border-color:#efb89e; background:#fef2ec; color:#8f2d14 }
+.greed-banner.must_win { border-color:#eb9a9a; background:linear-gradient(135deg,#fff0f0,#fde4e1); color:#8b1515; box-shadow:0 2px 10px rgba(220,38,38,.12) }
 .badge-haidi { display:inline-block; background:#b66412; color:#fff; font-size:11px; font-weight:700; padding:1px 6px; border-radius:5px; vertical-align:middle; margin-right:4px }
 .exact-cost { margin-top:6px; padding:6px 9px; border-radius:7px; font-size:12px; line-height:1.6 }
 .exact-cost.warn { background:#fdf1ec; border:1px solid #ecc2b3; color:#7c2817 }

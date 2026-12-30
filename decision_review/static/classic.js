@@ -652,8 +652,12 @@ function actionsHtml() {
     btnParts.push(`<button class="btn-act ${k}"${titleAttr} onclick="pressButton(${b.index})">${esc(b.label)}</button>`);
   }
   const btns = btnParts.join('');
+  const gv = (hasWin && typeof winGreedVerdict === 'function') ? winGreedVerdict() : null;
+  const greedBadge = gv
+    ? `<div class="greed-pill ${gv.level}" title="${esc(gv.title + '：' + gv.detail)}">${gv.dot} ${esc(gv.short)}</div>`
+    : '';
 
-  return `<div class="actions">${btns}</div>`;
+  return `<div class="actions">${greedBadge}${btns}</div>`;
 }
 function swapTarget() {
   const d = view.swap_direction;

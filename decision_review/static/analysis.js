@@ -286,6 +286,14 @@ function remainingPanel() {
     `<div class="rem-grid">${cells.join("")}</div>`;
 }
 const countText = n=>n.toLocaleString("zh-CN");
+function greedBannerHtml() {
+  const gv = typeof winGreedVerdict === "function" ? winGreedVerdict() : null;
+  if (!gv) return "";
+  return `<div class="greed-banner ${gv.level}">
+    <div class="greed-head"><span>${gv.dot} <b>${esc(gv.title)}</b></span><strong>冠军 ${(gv.winProb >= gv.passProb ? `胡 ${Math.round(gv.winProb*100)}%` : `过 ${Math.round(gv.passProb*100)}%`)}</strong></div>
+    <p>${esc(gv.detail)}</p>
+  </div>`;
+}
 function haidiBanner() {
   if (view.phase!=="play" || view.finished || view.wall!==0) return "";
   return `<div class="haidi-banner"><div><span class="badge-haidi">海底最后一打</span> <b>牌墙已空（0 张）</b></div><p>本步点炮计海底捞月 <b>+1 番翻倍</b>，后续无摸牌进张，仅计保叫 / 查叫与避炮收益。</p></div>`;
@@ -550,7 +558,7 @@ function advicePanel() {
   const shape=title("我的牌型",h.tile_count+" 张暗牌")+metrics([["当前牌型",shanten(h.shanten)],["对子",h.pair_count+" 组"],["刻子",h.triplet_count+" 组"],["万 / 条 / 筒",h.suit_counts.join(" / ")]])+
     (h.ting_tiles.length?hint("听牌　"+list(h.ting_tiles)):"");
   const strategy=title("攻守判断",modes[s.recommended_mode])+metrics([["胡牌估计",pct(s.own_win_probability)],["进攻值",fixed(s.own_attack_value)],["对手威胁",fixed(s.opponent_threat_score)],["局面风险",pct(s.deal_in_risk)]]);
-  return adviceHero()+haidiBanner()+pureSuitMonitorPanel()+unreadyBanner()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
+  return adviceHero()+greedBannerHtml()+haidiBanner()+pureSuitMonitorPanel()+unreadyBanner()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
     (ctx.opening.length?strategy:"");
 }
 function pressure() {
