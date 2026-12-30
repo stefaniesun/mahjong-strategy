@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from decision_review.session import DecisionReviewSession
-from play.ai import load_ai
+from play.ai import DEFAULT_V7_PPO, load_ai
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).resolve().parent / "static"
@@ -112,7 +112,11 @@ def create_app(session: DecisionReviewSession) -> FastAPI:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="川麻决策复核台")
-    parser.add_argument("--ai", default="rule", help="rule / rule_plus / top_mix / v7_ppo / assistant")
+    parser.add_argument(
+        "--ai",
+        default="v7_ppo" if DEFAULT_V7_PPO.is_file() else "rule",
+        help="v7_ppo (默认 Gen2 总冠军) / top_mix / assistant / rule_plus / rule",
+    )
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--port", type=int, default=8790)
     parser.add_argument("--host", default="127.0.0.1")

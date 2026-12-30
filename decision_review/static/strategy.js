@@ -7,15 +7,53 @@ const strategyNames = {
 const scoreOf = id => ctx.strategy?.discards.find(r=>r.action_id===id);
 const openingOf = id => ctx.strategy?.opening_scores.find(r=>r.action_id===id);
 
+function nnPanelHtml(current) {
+  const nn=nnAdvisor();
+  if (!nn || nn.recommended_action_id==null) return "";
+  const nnPick=byId(nn.recommended_action_id);
+  if (!nnPick) return "";
+  const agree=Boolean(current && nnPick.action_id===current.action_id);
+  const valTxt=typeof nn.value_pts==="number"?`${nn.value_pts>=0?"+":""}${nn.value_pts.toFixed(2)} 分`:"—";
+  const topRows=(nn.top_actions || []).slice(0,3).map((item,idx)=>{
+    const cand=byId(item.action_id);
+    if (!cand) return "";
+    const p=Math.max(0,Math.min(1,Number(item.prob)||0));
+    const w=Math.max(2,Math.round(p*100));
+    const canClick=!replay && ["declare_void","discard","swap_three"].includes(cand.action.kind);
+    const isRule=current && cand.action_id===current.action_id;
+    return `<button type="button" class="nn-bar-row ${idx===0?"top":""}" ${canClick?`data-preview="${cand.action_id}"`:"disabled"}>
+      <span class="nn-act">${label(cand.action)}${idx===0?'<em class="nn-tag">冠军荐</em>':""}${isRule&&idx>0?'<em class="nn-tag rule">规则荐</em>':""}</span>
+      <span class="nn-bar-track"><i style="width:${w}%"></i></span>
+      <strong class="nn-pct">${pct(p,1)}</strong>
+    </button>`;
+  }).join("");
+  const consensus=agree
+    ? `<div class="nn-consensus ok">✓ 双核共识：Gen2 总冠军与规则新策略均首选 <b>${label(nnPick.action)}</b></div>`
+    : `<div class="nn-consensus warn">⚡ 冠军分歧：Gen2 首选 <b>${label(nnPick.action)}</b>（${pct(nn.top_actions?.[0]?.prob,1)}），规则首选 <b>${current?label(current.action):"—"}</b></div>`;
+  return `<div class="nn-card ${agree?"agree":"diff"}">
+    <div class="nn-head">
+      <span><b class="nn-badge">Gen2 AI</b> ${esc(nn.ppo_label || "v7 PPO")}</span>
+      <span class="nn-val" title="冠军价值网络评估当前局面期望净得分">局面期望 <b>${valTxt}</b></span>
+    </div>
+    ${consensus}
+    <div class="nn-bars">${topRows}</div>
+  </div>`;
+}
+
 function modelPanel() {
   const s=ctx.strategy;
   if (!s) return "";
   const current=topPick(), reference=byId(s.legacy_action_id), simple=byId(s.simple_action_id);
+  const nn=nnAdvisor();
+  const nnPick=nn?.recommended_action_id!=null?byId(nn.recommended_action_id):null;
   const simplified=simple ? label(simple.action) : "未排序";
-  const different=s.disagreement || (simple && simple!==current);
+  const different=s.disagreement || (simple && simple!==current) || (nnPick && nnPick!==current);
   const cell=(name,text,marked)=>`<div class="${marked?"changed":""}">${name}<strong>${text}</strong></div>`;
-  const compare=title("同局对照",s.disagreement?"新策略调整了首选":different?"简化版选择不同":"与战术基线一致")+
-    `<div class="metrics models">${cell("新策略",label(current.action))}${cell("战术基线",label(reference.action),s.disagreement)}${cell("简化版",simplified,simple&&simple!==current)}</div>`;
+  const cols=nnPick
+    ? `${cell("Gen2 冠军",label(nnPick.action),nnPick!==current)}${cell("规则新策略",label(current.action))}${cell("战术基线",label(reference.action),s.disagreement)}`
+    : `${cell("新策略",label(current.action))}${cell("战术基线",label(reference.action),s.disagreement)}${cell("简化版",simplified,simple&&simple!==current)}`;
+  const compare=nnPanelHtml(current)+title("同局对照",nnPick&&nnPick!==current?"冠军与规则首选不同":s.disagreement?"新策略调整了首选":different?"简化版选择不同":"双核与基线一致")+
+    `<div class="metrics models">${cols}</div>`;
   if (s.disagreement && s.arbitration?.reason==="core_dominance") {
     const delta=(a,b)=>pct(a,2)+" → "+pct(b,2);
     return compare+`<div class="reason">基线前两名评分相差 ${fixed(s.arbitration.gap,4)}，向听相同。新底座估计摸进率 ${delta(reference.future.wall_draw_probability,current.future.wall_draw_probability)}，点炮风险 ${delta(reference.defense.multi_ron_probability,current.defense.multi_ron_probability)}。</div>`;
@@ -112,8 +150,17 @@ function strategyReason(c) {
 
 function openingTable() {
   const swap=view.phase==="swap_three", scores=ctx.strategy.opening_scores;
-  const head=swap?["换出","预计向听","送牌代价","总代价"]:["定缺","缺门张数","向听","有效张","总代价"];
-  const rows=scores.map(r=>[actionPreview(byId(r.action_id)),...(swap
+  const nn=nnAdvisor();
+  const hasNN=Boolean(nn && nn.action_probs && Object.keys(nn.action_probs).length);
+  const nnCell=id=>{
+    const p=nn?.action_probs?.[String(id)];
+    if (typeof p!=="number") return "—";
+    return `<span class="nn-prob-tag ${p>=0.25?"hi":""}">${pct(p,0)}</span>`;
+  };
+  const head=swap
+    ?["换出",...(hasNN?["冠军"]:[]),"预计向听","送牌代价","总代价"]
+    :["定缺",...(hasNN?["冠军"]:[]),"缺门张数","向听","有效张","总代价"];
+  const rows=scores.map(r=>[actionPreview(byId(r.action_id)),...(hasNN?[nnCell(r.action_id)]:[]),...(swap
     ?[fixed(r.exp_shanten),fixed(r.gift_cost,3)]
     :[r.void_cnt,shanten(r.shanten),r.live]),fixed(r.total_cost,3)]);
   return title("开局对比","总代价越低越好")+grid(head,rows.slice(0,4),"scores")+
@@ -172,7 +219,7 @@ function strategyTrace() {
     win_or_pass:"自摸和抢杠胡直接胡。点炮胡仅在零番、可过、余牌至少 24 张且仍有至少两家对手时，评估过胡搏大。",
     discard_v2:"战术基线综合进张、牌型、听口质量、大番潜力、早晚切/换牌邻张防守及海底规则，保留清缺顺序与清一色专项判断。"
   };
-  return hint(`${esc(s.version)} · ${strategyNames[s.source]}。战术基线用同一份可见信息计算，再经新底座与尾局精确推演仲裁。简化版单独列出供对照。v7 PPO 没有参与建议排序。`)+
+  return hint(`${esc(s.version)} · ${strategyNames[s.source]}。Gen2 双核架构：同台展示 Gen2 总冠军（v7 PPO 1325轮策略与价值估计）与 Oracle 校准读牌网（点炮/牌墙/听牌/清一色 4 路预测），主推荐保留规则新策略与尾局精确守恒仲裁供对照。`)+
     hint(rules[s.source]||"先评估杠牌，再考虑碰牌后的弃牌、进张与风险。未通过判断时过牌或出牌。")+
     (a?hint(`基线前两名评分差不超过 ${fixed(a.max_gap)} 时进一步比较新底座；尾局命中精确防炮/防喂碰条件时直接仲裁。${why[a.reason]}`):"")+
     hint("路线表与攻守判断来自新底座。战术基线另算进张和风险，两个估计可能不同。公开过牌只作参考，不使用对手是否能胡的内部数据。")+

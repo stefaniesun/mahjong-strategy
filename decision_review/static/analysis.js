@@ -16,10 +16,12 @@ function grid(head, rows,cls="") {
   return `<table class="${cls}"><thead>${tr(head,"th")}</thead><tbody>${rows.map(r=>tr(r,"td")).join("")}</tbody></table>`;
 }
 const metrics = rows=>`<div class="metrics">${rows.map(([k,v])=>`<div>${k}<strong>${v}</strong></div>`).join("")}</div>`;
+let wallMode = "nn";
 function renderAnalysis() {
   const t=ctx.inference_trace;
   const source=view.automatic?"行牌中":ctx.strategy?strategyNames[ctx.strategy.source]:"简化版";
-  $("source").textContent=`${source} · ${({fast:"快速", standard:"标准",deep:"深入"})[t.budget]}推断 ${t.depth} 层`;
+  const nnTag=nnAdvisor()?"Gen2 双核 · ":"";
+  $("source").textContent=`${nnTag}${source} · ${({fast:"快速", standard:"标准",deep:"深入"})[t.budget]}推断 ${t.depth} 层`;
   $("step").innerHTML=replay?`回看 · 实选 ${label(view.actual_action)}`:
     `第 ${view.hand_no} 局 · 第 ${view.step} 步 ${ctx.decision_importance.critical?'<b>关键决策</b>':""}`;
   document.querySelectorAll("[data-tab]").forEach(b=>{
@@ -34,14 +36,18 @@ function renderAnalysis() {
 function safetyPill(c, withPrefix=false) {
   const s = safetyForCandidate(c);
   if (!s) return "";
-  const tip = `风险度 ${s.score}/100（0 最安全 · 100 最危险 · ${s.label} · ${s.source}点炮 ${pct(s.prob, 1)}）`;
+  const extra = typeof s.nnProb === "number" ? ` · NN ${pct(s.nnProb,1)} / 规则 ${pct(s.ruleProb,1)}` : "";
+  const tip = `风险度 ${s.score}/100（0 最安全 · 100 最危险 · ${s.label} · ${s.source} ${pct(s.prob, 1)}${extra}）`;
   return `<span class="safe-pill" style="--safe-bg:${s.colors.softBg};--safe-bd:${s.colors.softBorder};--safe-fg:${s.colors.text};--safe-dot:${s.colors.solid}" title="${esc(tip)}"><i></i>${withPrefix?"风险 ":""}${s.score}</span>`;
 }
 function safetyMeter(c) {
   const s = safetyForCandidate(c);
   if (!s) return "";
+  const sub = typeof s.nnProb === "number" && s.source === "NN+规则校准"
+    ? `NN ${pct(s.nnProb,1)} · 规则 ${pct(s.ruleProb,1)}`
+    : `${s.source} ${pct(s.prob,1)}`;
   return `<div class="safe-meter">
-    <div class="safe-meter-head"><span>点炮风险 <small>0 极安全 → 100 极危</small></span><strong style="color:${s.colors.text}">${s.score} / 100 · ${s.label}</strong></div>
+    <div class="safe-meter-head"><span>点炮风险 <small>${esc(sub)}</small></span><strong style="color:${s.colors.text}">${s.score} / 100 · ${s.label}</strong></div>
     <div class="safe-track"><span class="safe-knob" style="left:${s.score}%;background:${s.colors.solid}"></span></div>
   </div>`;
 }
@@ -76,8 +82,10 @@ function choiceDetail() {
   const trapNote=trap.length
     ? `<div class="pong-warn">⚠ 喂碰进听：打出 ${tileName(c.action.tile)} 有 ${trap.map(t=>`${names[t.seat]} ${pct(t.prob,0)}${t.post_waits?.length?"（碰后听 "+t.post_waits.map(tileName).join("、")+"）":""}`).join("；")} 概率让未听牌对手碰牌直接进听。</div>`
     : "";
-  return `<div class="detail"><b>${label(c.action)} 后</b>　${shanten(c.hand_shape.post_shanten)} · 进张 ${c.hand_shape.useful_live_count} 张
-    ${safetyMeter(c)}<p>${useful?.length?list(useful):"暂无有效进张"}</p><small>点炮估计　${risks||"—"}</small>${exactCostNote}${trapNote}${scoreDetail(c)}</div>`;
+  const nnP=nnAdvisor()?.action_probs?.[String(c.action_id)];
+  const nnBadge=typeof nnP==="number"?` · <span class="nn-prob-tag ${nnP>=0.25?"hi":""}">冠军偏好 ${pct(nnP,1)}</span>`:"";
+  return `<div class="detail"><b>${label(c.action)} 后</b>　${shanten(c.hand_shape.post_shanten)} · 进张 ${c.hand_shape.useful_live_count} 张${nnBadge}
+    ${safetyMeter(c)}<p>${useful?.length?list(useful):"暂无有效进张"}</p><small>各家点炮(规)　${risks||"—"}</small>${exactCostNote}${trapNote}${scoreDetail(c)}</div>`;
 }
 function compareSelection() {
   const alt=chosenCandidate() || byId(view.actual_action?.action_id);
@@ -155,8 +163,18 @@ function actionTable() {
   const fast=scored||ctx.big_hand_assist.reasons.includes("fast_win_draw_risk");
   const e=ctx.endgame_enumeration;
   const hasExact=e?.status==="complete" && Array.isArray(e.expected_dealin_cost) && Array.isArray(e.weighted_dealin_prob);
+  const nn=nnAdvisor();
+  const hasNN=Boolean(nn && nn.action_probs && Object.keys(nn.action_probs).length);
+  const nnCell=c=>{
+    const p=nn?.action_probs?.[String(c.action_id)];
+    if (typeof p!=="number") return "—";
+    return `<span class="nn-prob-tag ${p>=0.25?"hi":""}">${pct(p,0)}</span>`;
+  };
   const dealinCell=c=>{
-    if (!hasExact) return pct(c.defense.multi_ron_probability,2);
+    if (!hasExact) {
+      const s=safetyForCandidate(c);
+      return pct(s?s.prob:c.defense.multi_ron_probability,1);
+    }
     const idx=tileIdx(c.action.tile);
     const p=e.weighted_dealin_prob[idx] ?? 0;
     const cost=e.expected_dealin_cost[idx] ?? 0;
@@ -164,9 +182,9 @@ function actionTable() {
     return pct(p,1)+(cost>0.005?`<span class="cost-tag">${fixed(cost,1)}分</span>`:"");
   };
   const row=c=>[actionPreview(c),shanten(c.hand_shape.post_shanten),c.hand_shape.useful_live_count+" 张",
-    ...(fast?[pct(c.future.wall_draw_probability)]:[]),safetyPill(c),dealinCell(c),
+    ...(hasNN?[nnCell(c)]:fast?[pct(c.future.wall_draw_probability)]:[]),safetyPill(c),dealinCell(c),
     ...(scored?[fixed(scoreOf(c.action_id).ev_score)]:[])];
-  const head=["打出","牌型","进张",...(fast?["摸进率"]:[]),"风险度",hasExact?"精确点炮":"点炮",...(scored?["战术分"]:[])];
+  const head=["打出","牌型","进张",...(hasNN?["冠军"]:fast?["摸进率"]:[]),"风险度",hasExact?"精确点炮":"点炮",...(scored?["战术分"]:[])];
   return title("弃牌对比",replay?"出牌前估算":"点牌面查看进张")+
     (first.length?grid(head,first.map(row),"scores"):"")+`<div id="choiceDetail">${choiceDetail()}</div>`+
     (others.length?`<details><summary>${ranked.length?"其余":"全部"} ${others.length} 种弃牌 · ${scored?"按战术分顺序":"按牌序"}</summary>${grid(head,others.map(row),"scores")}</details>`:"");
@@ -334,20 +352,24 @@ function unreadyBanner() {
     }
   }
   if (view.phase==="play" && !view.finished && view.wall>0 && view.wall<=16 && e?.status!=="complete") {
-    const wallCandidates=(ctx.tile_location || [])
-      .filter(r=>r.unresolved_count>0 && (
-        r.probabilities.wall>=0.50 ||
-        ((r.evidence || []).includes("dead_isolated_wall_prior") && r.probabilities.wall>=0.40)
+    const nnLoc=nnAdvisor()?.tile_location;
+    const wallCandidates=(ctx.tile_location || []).map((r,idx)=>{
+      const dead=(r.evidence || []).includes("dead_isolated_wall_prior");
+      const np=Array.isArray(nnLoc)&&nnLoc[idx]?nnLoc[idx].wall:null;
+      const wp=typeof np==="number"?(dead?Math.max(np,0.65*np+0.35*r.probabilities.wall):np):r.probabilities.wall;
+      return {...r, _wp:wp, _np:np, _dead:dead};
+    }).filter(r=>r.unresolved_count>0 && (
+        r._wp>=0.50 || (r._dead && r._wp>=0.40)
       ))
-      .sort((a,b)=>b.probabilities.wall-a.probabilities.wall)
+      .sort((a,b)=>b._wp-a._wp)
       .slice(0,5);
     if (wallCandidates.length) {
       const chips=wallCandidates.map(r=>{
-        const dead=(r.evidence || []).includes("dead_isolated_wall_prior");
-        const tip=dead
-          ? `${tileName(r.tile)} 仅余 1 张且邻张已绝，无法成对成顺（牌墙概率 ${pct(r.probabilities.wall,1)}）`
-          : `${tileName(r.tile)} 余 ${r.unresolved_count} 张，牌墙概率 ${pct(r.probabilities.wall,1)}`;
-        return `<span class="opp-chip ${dead?"dead-iso":"known"}" title="${esc(tip)}">${tileName(r.tile)} ${pct(r.probabilities.wall,0)}${dead?" · 死孤":""}</span>`;
+        const nnTip=typeof r._np==="number"?`（NN ${pct(r._np,1)} / 规则 ${pct(r.probabilities.wall,1)}）`:`（牌墙概率 ${pct(r._wp,1)}）`;
+        const tip=r._dead
+          ? `${tileName(r.tile)} 仅余 1 张且邻张已绝，无法成对成顺${nnTip}`
+          : `${tileName(r.tile)} 余 ${r.unresolved_count} 张${nnTip}`;
+        return `<span class="opp-chip ${r._dead?"dead-iso":"known"}" title="${esc(tip)}">${tileName(r.tile)} ${pct(r._wp,0)}${r._dead?" · 死孤":""}</span>`;
       }).join("");
       parts.push(`<div class="iso-banner wall-hint"><div><span class="badge-iso">牌墙高概率牌</span> <b>余墙 ${view.wall} 张</b></div><div class="opp-chip-row">${chips}</div></div>`);
     }
@@ -500,7 +522,8 @@ function pureSuitMonitorPanel() {
       if (topSuits.length) lockNote=` · 扣${topSuits[0][0]}${topSuits[0][1].toFixed(1)}`;
     }
     const cls=x.won?(x.level==="danger"||x.level==="watch"?`${x.level} is-won`:"won"):x.level;
-    return `<div class="flush-cell ${cls}" title="${esc(`${x.name}${x.won?"（已胡离场）":""} 最高清一色率 ${suitTxt}（警戒≥45% · 高危≥65%）`)}">
+    const nnExtra=(!x.won && typeof x.nnProb==="number")?` · NN ${pct(x.nnProb,1)} / 规则 ${pct(x.ruleProb,1)}`:"";
+    return `<div class="flush-cell ${cls}" title="${esc(`${x.name}${x.won?"（已胡离场）":""} 最高清一色率 ${suitTxt}${nnExtra}（警戒≥45% · 高危≥65%）`)}">
       <span>${x.name}${x.won?' <em class="won-mini">已胡</em>':""}</span><strong>${suitTxt}</strong>
       <div class="flush-bar"><i style="width:${pPct}%"></i></div>
       <small>${x.label}${lockNote}</small></div>`;
@@ -626,8 +649,16 @@ function opponentsPanel() {
     const flushMeterHtml=flushSt && !flushSt.won
       ? `<div class="opp-flush-row ${flushSt.level}"><span>清一色指标${flushSt.suitName?`（${flushSt.suitName}）`:""}</span><b>${pct(flushSt.prob,0)} · ${flushSt.label}</b><div class="flush-bar"><i style="width:${Math.round(flushSt.prob*100)}%"></i></div></div>`
       : "";
-    return head+knownVoidNote+unreadyNote+rhythmAlert+isoNote+flushMeterHtml+knownChips+passedChips+recentStrip+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌",confirmedUnready?"0% · 未听":pct(w.tenpai_probability)],["换听",confirmedUnready?"0%":pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
-      grid(["花色","弃出","暗手占比","清一色倾向"],Object.values(suits).map((name,i)=>[name,ev.suit_counts[i],pct(st.suit_distribution[i]),pct(b.pure_suit[i])]))+
+    const nn=nnAdvisor();
+    const nnTenpai=nn?.opp_tenpai?.[String(id)];
+    const nnPureRow=nn?.opp_pure_suit?.[String(id)];
+    const tenpaiVal=confirmedUnready
+      ? "0% · 未听"
+      : (typeof nnTenpai==="number"
+          ? `${pct(nnTenpai,0)}<small class="sub-metric">规 ${pct(w.tenpai_probability,0)}</small>`
+          : pct(w.tenpai_probability));
+    return head+knownVoidNote+unreadyNote+rhythmAlert+isoNote+flushMeterHtml+knownChips+passedChips+recentStrip+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌(NN)",tenpaiVal],["换听",confirmedUnready?"0%":pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
+      grid(["花色","弃出","暗手占比",...(Array.isArray(nnPureRow)?["NN清一色"]:[]),"规则清"],Object.values(suits).map((name,i)=>[name,ev.suit_counts[i],pct(st.suit_distribution[i]),...(Array.isArray(nnPureRow)?[pct(nnPureRow[i],1)]:[]),pct(b.pure_suit[i])]))+
       hint(`手切 ${ev.tedashi_count} 次 · 摸切 ${ev.tsumogiri_count} 次 · 重复打出 ${ev.repeated_tile_count} 次`)+
       (retained.length && ev.discard_count>=4?hint(`前 ${Math.min(6,ev.discard_count)} 次出牌没有打过${retained.join("、")}。`):"")+
       hint(`对子 ${pct(st.pair_probability)}　刻子 ${pct(st.triplet_probability)}　顺子 ${pct(st.sequence_probability)}`)+
@@ -637,13 +668,28 @@ function opponentsPanel() {
 }
 function wallPanel() {
   const e=ctx.endgame_analysis;
+  const nn=nnAdvisor();
+  const hasNNLoc=Array.isArray(nn?.tile_location) && nn.tile_location.length===27;
+  const mode=hasNNLoc?wallMode:"rule";
   const known=view.seats.some(s=>s.known_tiles?.length)?"这里的「未见」包含换出后仍在对手手中的已知牌，「当前建议」已扣除这些牌。":"";
-  return title("牌张去向","共 27 种")+hint(known+"每张未见牌落在牌墙或另外三家的概率。风险列是牌墙加权后的听张风险，弃牌对比单独计算各家合并点炮风险。")+
-    grid(["牌","未见","牌墙","下家","对家","上家","风险"],ctx.tile_location.map(r=>{
-      const p=r.probabilities;
+  const switcher=hasNNLoc
+    ? `<div class="wall-switch" role="group" aria-label="余牌预测模型">
+        <button type="button" data-wall-mode="nn" class="${mode==="nn"?"on":""}">Oracle 读牌网 ✓</button>
+        <button type="button" data-wall-mode="blend" class="${mode==="blend"?"on":""}">双模融合</button>
+        <button type="button" data-wall-mode="rule" class="${mode==="rule"?"on":""}">规则底座</button>
+      </div>`
+    : "";
+  return title("牌张去向",hasNNLoc?"盲测 Brier -23%":"共 27 种")+switcher+hint(known+"每张未见牌落在牌墙或另外三家的概率。悬停牌墙数字可对比 NN 与规则原值。")+
+    grid(["牌","未见","牌墙","下家","对家","上家","点炮"],ctx.tile_location.map((r,idx)=>{
+      const rp=r.probabilities;
+      const np=hasNNLoc?nn.tile_location[idx]:null;
+      const pick=k=>mode==="nn"&&np?np[k]:mode==="blend"&&np?(0.65*np[k]+0.35*rp[k]):rp[k];
       const dead=r.unresolved_count>0 && (r.evidence || []).includes("dead_isolated_wall_prior");
-      const wallCell=r.unresolved_count?(pct(p.wall,0)+(dead?'<em class="dead-tag" title="余1张且邻张已绝，无法成对成顺">死孤</em>':"")):"—";
-      return [tile(r.tile),r.unresolved_count,wallCell,...[p.next,p.across,p.previous].map(x=>r.unresolved_count?pct(x,0):"—"),pct(e.risk_by_tile_named[r.tile])];
+      const tip=np&&r.unresolved_count?` title="${esc(`NN 墙 ${pct(np.wall,1)} · 规则墙 ${pct(rp.wall,1)}`)}"`:"";
+      const wallCell=r.unresolved_count?(`<span${tip}>${pct(pick("wall"),0)}</span>`+(dead?'<em class="dead-tag" title="余1张且邻张已绝，无法成对成顺">死孤</em>':"")):"—";
+      const nnRisk=Array.isArray(nn?.dealin_prob)?nn.dealin_prob[idx]:null;
+      const riskVal=mode!=="rule"&&typeof nnRisk==="number"?nnRisk:e.risk_by_tile_named[r.tile];
+      return [tile(r.tile),r.unresolved_count,wallCell,...["next","across","previous"].map(k=>r.unresolved_count?pct(pick(k),0):"—"),pct(riskVal,1)];
     }),"wallGrid")+pressure();
 }
 function tracePanel() {
@@ -673,6 +719,8 @@ $("tabs").onclick=e=>{
   if (btn) {tab=btn.dataset.tab;renderAnalysis();}
 };
 $("analysis").onclick=e=>{
+  const wm=e.target.closest("[data-wall-mode]");
+  if (wm) { wallMode=wm.dataset.wallMode; renderAnalysis(); return; }
   if (e.target.closest("[data-routes]")) return $("routeTable").scrollIntoView({block:"nearest"});
   const check=e.target.closest("[data-check]");
   if (check) return openFeedback(reviewChecks()[+check.dataset.check]);

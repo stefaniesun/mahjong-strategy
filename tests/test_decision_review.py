@@ -186,3 +186,45 @@ def test_late_game_void_tile_is_not_a_wait_or_a_seven_pairs_route():
     opponent = snapshot.beliefs["opponent_hand_type"][0]
     assert opponent.seven_pairs == 0 and opponent.pure_suit[2] == 0
     assert all(x == 0 for x in snapshot.beliefs["opponent_wait"][0].tile_probabilities[9:18])
+
+
+def test_gen2_neural_advisor_public_only_and_conservation_guards(tmp_path):
+    session = make_session(tmp_path)
+    data = session.view()
+    assert_public(data)
+    nn_open = data["review_context"]["neural_advisor"]
+    assert nn_open["available"] is True
+    legal_ids = {c["action_id"] for c in data["review_context"]["candidate_table"]["candidates"]}
+    assert nn_open["recommended_action_id"] in legal_ids
+    assert isinstance(nn_open["value_pts"], float)
+    assert nn_open["top_actions"] and nn_open["dealin_prob"] is None
+
+    # Advance into play phase
+    session.act(**pick(data))
+    data2 = session.view()
+    session.act(**pick(data2))
+    play = session.view()
+    assert_public(play)
+    assert play["view"]["phase"] == "play"
+    nn_play = play["review_context"]["neural_advisor"]
+    assert nn_play["available"] is True
+    assert len(nn_play["dealin_prob"]) == 27
+    assert len(nn_play["tile_location"]) == 27
+    assert set(nn_play["opp_tenpai"].keys()) == {"1", "2", "3"}
+    assert set(nn_play["opp_pure_suit"].keys()) == {"1", "2", "3"}
+
+    suit_codes = ("W", "T", "B")
+    for seat in (1, 2, 3):
+        vs = play["view"]["seats"][seat]["void"]
+        if vs in suit_codes:
+            s_idx = suit_codes.index(vs)
+            assert nn_play["opp_pure_suit"][str(seat)][s_idx] == 0.0
+
+    for idx, loc in enumerate(nn_play["tile_location"]):
+        unres = play["review_context"]["tile_location"][idx]["unresolved_count"]
+        tot = loc["wall"] + loc["next"] + loc["across"] + loc["previous"]
+        if unres == 0:
+            assert tot == 0.0
+        else:
+            assert abs(tot - 1.0) < 0.01
+

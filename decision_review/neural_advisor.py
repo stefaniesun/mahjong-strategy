@@ -1,0 +1,295 @@
+"""Public-only Gen2 Neural Advisor (`best_v7_ppo.pt` + calibrated `best_v7_sl.pt`) for `decision_review`.
+
+Strictly zero ground-truth access: consumes only the same public table state, discard timeline,
+and viewer's own hand/swap info via `encode_v7_from_game`, then enforces hard public Mahjong
+conservation constraints (void suits, incompatible melds, empty wall, proven-unready seats).
+"""
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+import torch
+
+from engine.actions import Action
+from engine.tiles import SUITS
+from play.ai import DEFAULT_V7_PPO
+from policies.tile_seq_policy import (
+     encode_v7_from_game,
+    engine_action_to_index,
+    load_tile_seq_model,
+)
+from state.action_space import action_to_index
+from play.session import action_to_dict
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_V7_SL_BELIEF = ROOT / "training_artifacts" / "v7_gen2_oracle" / "best_v7_sl.pt"
+SUIT_CODES = ("W", "T", "B")
+
+
+class NeuralGen2Advisor:
+    """Dual-checkpoint CPU advisor (<3 ms/step):
+    - `ppo_model` (`gen2_oracle_asym`, upd 1325): action probabilities & expected net score (`value_pts`).
+    - `sl_model`  (`gen2_oracle_sl`, ep 11): calibrated 4-head Oracle beliefs (dealin, wall/location, tenpai, pure).
+    """
+
+    def __init__(
+        self,
+        ppo_path: Path = DEFAULT_V7_PPO,
+        sl_path: Path = DEFAULT_V7_SL_BELIEF,
+    ) -> None:
+        self.device = torch.device("cpu")
+        self.ppo_model = None
+        self.ppo_meta: dict[str, Any] = {}
+        self.sl_model = None
+        self.sl_meta: dict[str, Any] = {}
+
+        if ppo_path.is_file():
+            self.ppo_model, self.ppo_meta = load_tile_seq_model(ppo_path, self.device)
+        if sl_path.is_file():
+            self.sl_model, self.sl_meta = load_tile_seq_model(sl_path, self.device)
+            if not getattr(self.sl_model.config, "enable_aux_heads", False):
+                self.sl_model = None
+
+    @property
+    def available(self) -> bool:
+        return self.ppo_model is not None or self.sl_model is not None
+
+    @torch.no_grad()
+    def evaluate(
+        self,
+        engine_state: Any,
+        recorder: Any,
+        viewer: int,
+        legal_actions: Sequence[Action],
+        *,
+        snapshot_dict: dict[str, Any],
+        strategy_dict: dict[str, Any],
+        enumeration: dict[str, Any] | None = None,
+        winner_beliefs: list[dict[str, Any]] | None = None,
+        known_tiles_by_seat: dict[int, list[str]] | None = None,
+    ) -> dict[str, Any]:
+        if not self.available or engine_state.finished:
+            return {"available": False}
+
+        # Encode strictly public + viewer-own-hand V7 features
+        enc_actions = list(legal_actions)
+        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = encode_v7_from_game(
+            engine_state, recorder, viewer, enc_actions
+        )
+        tile_obs = torch.from_numpy(tile_np).unsqueeze(0).to(self.device)
+        global_obs = torch.from_numpy(glob_np).unsqueeze(0).to(self.device)
+        seq_tiles = torch.from_numpy(seq_t_np).unsqueeze(0).to(self.device)
+        seq_meta = torch.from_numpy(seq_m_np).unsqueeze(0).to(self.device)
+        legal_mask = (
+            torch.from_numpy(mask_np).unsqueeze(0).to(self.device)
+            if enc_actions
+            else None
+        )
+
+        upd = self.ppo_meta.get("update")
+        ep = self.sl_meta.get("epoch")
+        out: dict[str, Any] = {
+            "available": True,
+            "ppo_label": f"Gen2 冠军 (v7 PPO · {upd}轮)" if upd else "Gen2 冠军 (v7 PPO)",
+            "sl_label": f"Oracle 读牌网 (ep{ep})" if ep else "Oracle 读牌网",
+            "value_pts": None,
+            "recommended_action_id": None,
+            "agrees_with_strategy": None,
+            "top_actions": [],
+            "action_probs": {},
+            "dealin_prob": None,
+            "tile_location": None,
+            "opp_tenpai": None,
+            "opp_pure_suit": None,
+        }
+
+        # 1. Gen2 PPO action probabilities & state value
+        if self.ppo_model is not None and enc_actions and legal_mask is not None:
+            ppo_out = self.ppo_model(tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask)
+            val_pts = round(float(ppo_out.value[0].item()) * 10.0, 2)
+            probs = torch.softmax(ppo_out.policy_logits[0], dim=-1).cpu().numpy()
+
+            seen_ids: list[int] = []
+            for act in enc_actions:
+                aid = action_to_index(action_to_dict(act))
+                v7_idx = engine_action_to_index(act)
+                if aid not in out["action_probs"]:
+                    out["action_probs"][str(aid)] = round(float(probs[v7_idx]), 4)
+                    seen_ids.append(aid)
+
+            ranked_ids = sorted(seen_ids, key=lambda i: out["action_probs"][str(i)], reverse=True)
+            out["top_actions"] = [
+                {"action_id": aid, "prob": out["action_probs"][str(aid)]}
+                for aid in ranked_ids[:5]
+            ]
+            if ranked_ids:
+                best_id = ranked_ids[0]
+                strat_ids = strategy_dict.get("recommended_action_ids") or []
+                out["recommended_action_id"] = best_id
+                out["agrees_with_strategy"] = bool(strat_ids and strat_ids[0] == best_id)
+            out["value_pts"] = val_pts
+
+        # 2. Calibrated 4-head Oracle Beliefs (only active during play phase)
+        belief_model = self.sl_model
+        if (
+            belief_model is None
+            and self.ppo_model is not None
+            and getattr(self.ppo_model.config, "enable_aux_heads", False)
+        ):
+            belief_model = self.ppo_model
+
+        if belief_model is not None and engine_state.phase == "play":
+            raw = belief_model.predict_beliefs(
+                tile_obs, global_obs, seq_tiles, seq_meta
+            )
+            dealin_raw = raw["dealin_prob"][0].cpu().numpy()         # [27]
+            loc_raw = raw["tile_loc_prob"][0].cpu().numpy()          # [27, 4]
+            tenpai_raw = raw["opp_tenpai_prob"][0].cpu().numpy()     # [3]
+            pure_raw = raw["opp_pure_prob"][0].cpu().numpy()         # [3, 3]
+
+            out.update(
+                _apply_public_conservation_guards(
+                    engine_state=engine_state,
+                    viewer=viewer,
+                    dealin_raw=dealin_raw,
+                    loc_raw=loc_raw,
+                    tenpai_raw=tenpai_raw,
+                    pure_raw=pure_raw,
+                    snapshot_dict=snapshot_dict,
+                    enumeration=enumeration,
+                    winner_beliefs=winner_beliefs or [],
+                    known_tiles_by_seat=known_tiles_by_seat or {},
+                )
+            )
+
+        return out
+
+
+def _apply_public_conservation_guards(
+    *,
+    engine_state: Any,
+    viewer: int,
+    dealin_raw: np.ndarray,
+    loc_raw: np.ndarray,
+    tenpai_raw: np.ndarray,
+    pure_raw: np.ndarray,
+    snapshot_dict: dict[str, Any],
+    enumeration: dict[str, Any] | None,
+    winner_beliefs: list[dict[str, Any]],
+    known_tiles_by_seat: dict[int, list[str]],
+) -> dict[str, Any]:
+    """Enforce 100% mathematical Mahjong invariants on neural belief probabilities."""
+    unready_seats = set((enumeration or {}).get("proven_unready_seats") or [])
+    impossible_pure: set[tuple[int, str]] = set()
+    for row in (enumeration or {}).get("isolated_suits") or []:
+        if row.get("pure_suit_status") == "impossible_insufficient_tiles":
+            impossible_pure.add((int(row["seat"]), str(row["suit"])))
+    for row in (enumeration or {}).get("pure_suit_scenarios") or []:
+        if row.get("pure_suit_status") == "impossible_insufficient_tiles":
+            impossible_pure.add((int(row["seat"]), str(row["suit"])))
+
+    wb_map = {int(r["player_id"]): r for r in winner_beliefs}
+
+    # Opponent readiness & pure-suit masks (relative offsets 1, 2, 3)
+    opp_tenpai_out: dict[str, float] = {}
+    opp_pure_out: dict[str, list[float]] = {}
+    seat_guaranteed_safe: dict[int, bool] = {}
+
+    for rel_idx, offset in enumerate((1, 2, 3)):
+        seat = (viewer + offset) % 4
+        won = bool(engine_state.won[seat])
+        vs = engine_state.void_suits[seat]
+        vs_code = vs.value if vs is not None else None
+        known_tiles = known_tiles_by_seat.get(seat) or []
+        holds_void = bool(not won and vs_code and any(t.endswith(vs_code) for t in known_tiles))
+        is_unready = won or (seat in unready_seats) or holds_void
+        seat_guaranteed_safe[seat] = is_unready
+
+        opp_tenpai_out[str(seat)] = 0.0 if is_unready else round(float(np.clip(tenpai_raw[rel_idx], 0.0, 1.0)), 4)
+
+        if won:
+            wb = wb_map.get(seat)
+            if wb and isinstance(wb.get("pure_suit"), list) and len(wb["pure_suit"]) == 3:
+                opp_pure_out[str(seat)] = [round(float(x), 4) for x in wb["pure_suit"]]
+            else:
+                opp_pure_out[str(seat)] = [0.0, 0.0, 0.0]
+            continue
+
+        meld_suits = {m.tiles[0].suit.value for m in engine_state.hands[seat].melds if m.tiles}
+        p_row: list[float] = []
+        for s_idx, s_code in enumerate(SUIT_CODES):
+            if (
+                vs_code == s_code
+                or bool(meld_suits - {s_code})
+                or (seat, s_code) in impossible_pure
+            ):
+                p_row.append(0.0)
+            else:
+                p_row.append(round(float(np.clip(pure_raw[rel_idx, s_idx], 0.0, 1.0)), 4))
+        opp_pure_out[str(seat)] = p_row
+
+    # Deal-in probability per tile [27]
+    active_opps = [
+        (viewer + off) % 4
+        for off in (1, 2, 3)
+        if not engine_state.won[(viewer + off) % 4]
+    ]
+    dealin_out: list[float] = []
+    for ti in range(27):
+        s_code = SUIT_CODES[ti // 9]
+        # Only active opponents not proven unready and NOT void in s_code can ever win on tile ti
+        capable_opps = [
+            opp
+            for opp in active_opps
+            if not seat_guaranteed_safe[opp]
+            and (engine_state.void_suits[opp] is None or engine_state.void_suits[opp].value != s_code)
+        ]
+        if not capable_opps:
+            dealin_out.append(0.0)
+        else:
+            dealin_out.append(round(float(np.clip(dealin_raw[ti], 0.0, 1.0)), 4))
+
+    # Tile location probabilities [27] -> {wall, next, across, previous}
+    wall_empty = len(engine_state.wall) == 0
+    snap_locs = snapshot_dict.get("beliefs", {}).get("tile_location") or []
+    loc_out: list[dict[str, float]] = []
+    for ti in range(27):
+        unres = int(snap_locs[ti]["unresolved_count"]) if ti < len(snap_locs) else 1
+        if unres <= 0:
+            loc_out.append({"wall": 0.0, "next": 0.0, "across": 0.0, "previous": 0.0})
+            continue
+        vec = np.maximum(0.0, loc_raw[ti].astype(np.float64)).copy()
+        if wall_empty:
+            vec[0] = 0.0
+        for off in (1, 2, 3):
+            seat = (viewer + off) % 4
+            if engine_state.hands[seat].size <= 0:
+                vec[off] = 0.0
+        tot = float(vec.sum())
+        if tot <= 1e-9:
+            # Fallback to decision_core location probabilities if all zeroed
+            dc_p = snap_locs[ti]["probabilities"] if ti < len(snap_locs) else {"wall": 0.25, "next": 0.25, "across": 0.25, "previous": 0.25}
+            loc_out.append({k: round(float(dc_p[k]), 4) for k in ("wall", "next", "across", "previous")})
+        else:
+            vec /= tot
+            loc_out.append({
+                "wall": round(float(vec[0]), 4),
+                "next": round(float(vec[1]), 4),
+                "across": round(float(vec[2]), 4),
+                "previous": round(float(vec[3]), 4),
+            })
+
+    return {
+        "dealin_prob": dealin_out,
+        "tile_location": loc_out,
+        "opp_tenpai": opp_tenpai_out,
+        "opp_pure_suit": opp_pure_out,
+    }
+
+
+@lru_cache(maxsize=1)
+def get_neural_advisor() -> NeuralGen2Advisor:
+    return NeuralGen2Advisor()

@@ -28,6 +28,7 @@ const tiles = codes => codes.map(c=>tile(c)).join("");
 const tileIdxOf = code => code ? ["W","T","B"].indexOf(code[1])*9 + (+code[0]-1) : -1;
 const PURE_SUIT_WATCH = 0.45;
 const PURE_SUIT_DANGER = 0.65;
+const nnAdvisor = () => ctx?.neural_advisor?.available ? ctx.neural_advisor : null;
 function riskHue(riskScore) {
   const s = 100 - Math.max(0, Math.min(100, Number(riskScore) || 0));
   return s <= 50 ? Math.round((s / 50) * 42) : Math.round(42 + ((s - 50) / 50) * 98);
@@ -57,10 +58,16 @@ function safetyForCandidate(c) {
   const code = c.action.tile;
   const idx = tileIdxOf(code);
   const e = ctx?.endgame_enumeration;
-  let prob = c.defense?.multi_ron_probability ?? 0;
-  let source = "综合风险";
   const stratRow = ctx?.strategy?.discards?.find(r => r.action_id === c.action_id);
   const v2Prob = stratRow?.dealin_prob;
+  const baseRule = c.defense?.multi_ron_probability ?? 0;
+  const ruleProb = typeof v2Prob === "number" ? Math.max(baseRule, v2Prob) : baseRule;
+  const nn = nnAdvisor();
+  const nnProb = (Array.isArray(nn?.dealin_prob) && idx >= 0 && typeof nn.dealin_prob[idx] === "number")
+    ? Math.max(0, Math.min(1, nn.dealin_prob[idx]))
+    : null;
+  let prob = ruleProb;
+  let source = "综合风险";
   if (e?.status === "complete" && idx >= 0 && Array.isArray(e.weighted_dealin_prob)) {
     prob = e.weighted_dealin_prob[idx] ?? 0;
     const pongTrap = Array.isArray(e.pong_into_tenpai_prob) ? (e.pong_into_tenpai_prob[idx] ?? 0) : 0;
@@ -75,13 +82,15 @@ function safetyForCandidate(c) {
     if (allKnownSafe) {
       prob = 0;
       source = "全员未听";
-    } else if (typeof v2Prob === "number") {
-      prob = Math.max(prob, v2Prob);
+    } else if (nnProb !== null) {
+      const blended = 0.65 * nnProb + 0.35 * ruleProb;
+      prob = Math.max(blended, 0.82 * Math.max(nnProb, ruleProb));
+      source = "NN+规则校准";
     }
   }
   prob = Math.max(0, Math.min(1, Number(prob) || 0));
   const score = prob <= 0.002 ? 0 : Math.max(0, Math.min(100, Math.round(100 * (1 - Math.pow(1 - prob, 3.6)))));
-  return { score, prob, label: riskLabel(score), source, colors: riskColors(score) };
+  return { score, prob, nnProb, ruleProb, label: riskLabel(score), source, colors: riskColors(score) };
 }
 function safetyByTileMap() {
   const map = {};
@@ -142,13 +151,29 @@ function pureSuitStatus(seatId) {
     ...((e?.isolated_suits || []).filter(x => x.seat === seatId && x.pure_suit_status === "pure_unready").map(x => x.suit)),
     ...((e?.pure_suit_scenarios || []).filter(x => x.seat === seatId && x.pure_suit_status === "pure_unready").map(x => x.suit)),
   ]);
-  const ranked = b.pure_suit.map((p, i) => ({
-    suit: codes[i],
-    suitName: suits[codes[i]],
-    prob: impossibleSuits.has(codes[i]) ? 0 : Math.max(0, Math.min(1, Number(p) || 0)),
-    impossible: impossibleSuits.has(codes[i]),
-    pureUnready: unreadyPureSuits.has(codes[i]),
-  })).sort((a, b) => b.prob - a.prob);
+  const ranked = b.pure_suit.map((p, i) => {
+    const imp = impossibleSuits.has(codes[i]);
+    const rp = imp ? 0 : Math.max(0, Math.min(1, Number(p) || 0));
+    const nnRow = nnAdvisor()?.opp_pure_suit?.[String(seatId)];
+    const np = (!imp && Array.isArray(nnRow) && typeof nnRow[i] === "number")
+      ? Math.max(0, Math.min(1, nnRow[i]))
+      : null;
+    let fused = rp;
+    if (!imp && np !== null) {
+      if (np >= 0.45) fused = Math.max(rp, np);
+      else if (np <= 0.04 && rp < 0.65) fused = 0.55 * rp + 0.45 * np;
+      else fused = 0.50 * rp + 0.50 * Math.max(rp, np);
+    }
+    return {
+      suit: codes[i],
+      suitName: suits[codes[i]],
+      prob: fused,
+      nnProb: np,
+      ruleProb: rp,
+      impossible: imp,
+      pureUnready: unreadyPureSuits.has(codes[i]),
+    };
+  }).sort((a, b) => b.prob - a.prob);
   const top = ranked[0];
   const second = ranked[1]?.prob ?? 0;
   const gap = top.prob - second;
@@ -159,10 +184,10 @@ function pureSuitStatus(seatId) {
       level = "watch";
       label = `疑似${top.suitName}清(无叫)`;
     }
-  } else if (top.prob >= PURE_SUIT_DANGER && (gap >= 0.15 || top.prob >= 0.70)) {
+  } else if (top.prob >= PURE_SUIT_DANGER && (gap >= 0.15 || top.prob >= 0.70 || (top.nnProb ?? 0) >= 0.60)) {
     level = "danger";
     label = `高危${top.suitName}清`;
-  } else if (top.prob >= PURE_SUIT_WATCH && gap >= 0.12) {
+  } else if (top.prob >= PURE_SUIT_WATCH && (gap >= 0.12 || (top.nnProb ?? 0) >= 0.38)) {
     level = "watch";
     label = `疑似${top.suitName}清`;
   } else if (impossibleSuits.size > 0 && top.prob < 0.20) {
@@ -171,7 +196,9 @@ function pureSuitStatus(seatId) {
   }
   return {
     seat: seatId, name: names[seatId], won: false,
-    suit: top.suit, suitName: top.suitName, prob: top.prob, secondProb: second, gap,
+    suit: top.suit, suitName: top.suitName, prob: top.prob,
+    nnProb: top.nnProb, ruleProb: top.ruleProb,
+    secondProb: second, gap,
     level, label, impossible: impossibleSuits.size > 0,
     expectedSuits: null, exact: false,
   };
@@ -229,11 +256,15 @@ function decisionForTable() {
 // Only the public snapshot feeds the classic floating panels.
 function tableHints() {
   if (view.phase!=="play") return null;
-  const rows=ctx.tile_location.map(r=>{
+  const nn=nnAdvisor();
+  const rows=ctx.tile_location.map((r,idx)=>{
     const slots=["next","across","previous"];
     const count=r.unresolved_count;
-    const winner=slots.reduce((s,k,i)=>s+(view.seats[i+1].won?r.probabilities[k]*count:0),0);
-    const wall=r.probabilities.wall*count;
+    const pLoc=(Array.isArray(nn?.tile_location) && nn.tile_location[idx] && count>0)
+      ? nn.tile_location[idx]
+      : r.probabilities;
+    const winner=slots.reduce((s,k,i)=>s+(view.seats[i+1].won?(pLoc[k]??0)*count:0),0);
+    const wall=(pLoc.wall??0)*count;
     return {code:r.tile,tile:tileName(r.tile),rank:Number(r.tile[0]),unseen:count,remaining:count,
       wall_expected:wall,winner_expected:winner,active_opp_expected:Math.max(0,count-wall-winner)};
   });
@@ -254,7 +285,9 @@ function tableHints() {
   });
   const opp_waits=ctx.opponent_wait.map(w=>{
     const s=view.seats[w.player_id];
-    return {seat:s.seat,name:s.name,hidden:s.hidden,n_melds:s.melds.length,tenpai_prob:w.tenpai_probability,
+    const nnTenpai=nn?.opp_tenpai?.[String(w.player_id)];
+    const tProb=typeof nnTenpai==="number"?nnTenpai:w.tenpai_probability;
+    return {seat:s.seat,name:s.name,hidden:s.hidden,n_melds:s.melds.length,tenpai_prob:tProb,
       waits:w.tile_probabilities.map((prob,i)=>({tile:rows[i].tile,prob})).filter(x=>x.prob>0)
         .sort((a,b)=>b.prob-a.prob).slice(0,4)};
   });

@@ -17,6 +17,7 @@ from decision_core import build_decision_snapshot
 from decision_core.opening_assist import compare_openings
 from decision_core.inference.own_hand import observed_hand
 from decision_core.types import DecisionSnapshot, PublicEvent
+from decision_review.neural_advisor import get_neural_advisor
 from decision_strategy import recommend
 from decision_strategy.endgame import enumerate_endgame
 from decision_strategy.projection import assistant_view
@@ -39,6 +40,7 @@ class Position:
     truth: dict
     enumeration: dict | None = None
     winner_beliefs: list[dict] | None = None
+    neural_advisor: dict | None = None
     chosen: dict | None = None
 
     def context(self) -> dict:
@@ -54,6 +56,7 @@ class Position:
             "strategy": self.strategy,
             "endgame_enumeration": self.enumeration,
             "winner_beliefs": self.winner_beliefs or [],
+            "neural_advisor": self.neural_advisor or {"available": False},
             "recommended_action_ids": self.strategy["recommended_action_ids"],
             **{key: snapshot["beliefs"][key] for key in (
                 "opponent_hand_structure", "opponent_hand_type", "opponent_wait", "tile_location"
@@ -452,8 +455,23 @@ class DecisionReviewSession:
                 seat_entry["settlement_pattern"] = _settlement_pattern(self.state, seat, session.game.config)
             view["seats"].append(seat_entry)
         strategy = recommend(snapshot, openings=opening, endgame=enumeration)
-        position = Position(view, snapshot.to_dict(), opening, strategy, session._ground_truth_snapshot(),
-                            enumeration=enumeration, winner_beliefs=winner_beliefs)
+        snap_dict = snapshot.to_dict()
+        known_by_seat = {
+            s["seat"]: list(s["known_tiles"]) for s in view["seats"] if s["seat"] != HUMAN
+        }
+        neural_adv = get_neural_advisor().evaluate(
+            self.state,
+            session.recorder,
+            HUMAN,
+            legal,
+            snapshot_dict=snap_dict,
+            strategy_dict=strategy,
+            enumeration=enumeration,
+            winner_beliefs=winner_beliefs,
+            known_tiles_by_seat=known_by_seat,
+        )
+        position = Position(view, snap_dict, opening, strategy, session._ground_truth_snapshot(),
+                            enumeration=enumeration, winner_beliefs=winner_beliefs, neural_advisor=neural_adv)
         self.positions[position_id] = position
         return position
 
