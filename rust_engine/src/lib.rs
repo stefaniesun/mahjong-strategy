@@ -1,6 +1,7 @@
 //! PyO3 Python bindings for `mahjong_rust`.
 
 mod encoder_v7;
+mod encoder_v8;
 mod game;
 mod types;
 mod win;
@@ -13,6 +14,9 @@ use pyo3::prelude::*;
 use crate::encoder_v7::{
     encode_v7, encode_v7_into, encode_v7_privileged, encode_v7_privileged_into, V7_GLOBAL_DIM,
     V7_PRIV_DIM, V7_SEQ_LEN, V7_SEQ_META_DIM, V7_TILE_DIM,
+};
+use crate::encoder_v8::{
+    encode_v8, encode_v8_into, V8_GLOBAL_DIM, V8_SEQ_LEN, V8_SEQ_META_DIM, V8_TILE_DIM,
 };
 use crate::game::{FastRng, GameEngine};
 use crate::types::{RuleConfig, SelfDrawMode, ACTION_SPACE_SIZE, NUM_TILES};
@@ -105,6 +109,22 @@ impl RustGame {
         ))
     }
 
+    /// Encode leak-free v8 full-action + multi-rule observation for `viewer`:
+    /// returns `(tile_obs[1134], global_obs[56], seq_tiles[128], seq_meta[1792], legal_mask[637])`.
+    fn encode_v8(&self, viewer: usize) -> PyResult<(Vec<f32>, Vec<f32>, Vec<u8>, Vec<f32>, Vec<bool>)> {
+        if viewer >= 4 {
+            return Err(PyValueError::new_err("viewer must be in 0..4"));
+        }
+        let enc = encode_v8(&self.inner, viewer);
+        Ok((
+            enc.tile_obs,
+            enc.global_obs,
+            enc.seq_tiles,
+            enc.seq_meta,
+            enc.legal_mask,
+        ))
+    }
+
     /// Encode training-only 144-dim privileged Critic vector for `viewer`.
     fn encode_v7_privileged(&self, viewer: usize) -> PyResult<Vec<f32>> {
         if viewer >= 4 {
@@ -168,6 +188,11 @@ impl RustGame {
         self.inner.discard_events.len()
     }
 
+    #[getter]
+    fn action_event_count(&self) -> usize {
+        self.inner.action_events.len()
+    }
+
     fn hand_counts(&self, player: usize) -> PyResult<Vec<u8>> {
         if player >= 4 {
             return Err(PyValueError::new_err("player must be in 0..4"));
@@ -214,6 +239,24 @@ impl RustVecEnv {
             return Err(PyValueError::new_err("dealer must be in 0..4"));
         }
         self.envs[env_idx].reset(seed, dealer);
+        Ok(())
+    }
+
+    #[pyo3(signature = (env_idx, base_score=1, max_fan=3, self_draw_mode="add_di", ming_gang_each=1, buji_gang_each=0))]
+    fn set_env_rule(
+        &mut self,
+        env_idx: usize,
+        base_score: i32,
+        max_fan: i32,
+        self_draw_mode: &str,
+        ming_gang_each: i32,
+        buji_gang_each: i32,
+    ) -> PyResult<()> {
+        if env_idx >= self.envs.len() {
+            return Err(PyValueError::new_err("env_idx out of range"));
+        }
+        let cfg = parse_rule_config(base_score, max_fan, self_draw_mode, ming_gang_each, buji_gang_each)?;
+        self.envs[env_idx].set_config(cfg);
         Ok(())
     }
 
@@ -311,6 +354,110 @@ impl RustVecEnv {
                     env_ids.push(i);
                     actors.push(actor);
                     encode_v7_into(
+                        env,
+                        actor,
+                        &mut tile_obs,
+                        &mut global_obs,
+                        &mut seq_tiles,
+                        &mut seq_meta,
+                        &mut legal_mask,
+                    );
+                    encode_v7_privileged_into(env, actor, &mut priv_obs);
+                }
+            }
+            (
+                env_ids,
+                actors,
+                tile_obs,
+                global_obs,
+                seq_tiles,
+                seq_meta,
+                legal_mask,
+                priv_obs,
+            )
+        })
+    }
+
+    /// Encode all active tables into leak-free v8 full-action + multi-rule arrays.
+    fn encode_active_v8(
+        &self,
+        py: Python<'_>,
+    ) -> (
+        Vec<usize>,
+        Vec<usize>,
+        Vec<f32>,
+        Vec<f32>,
+        Vec<u8>,
+        Vec<f32>,
+        Vec<bool>,
+    ) {
+        py.allow_threads(|| {
+            let n = self.envs.len();
+            let mut env_ids = Vec::with_capacity(n);
+            let mut actors = Vec::with_capacity(n);
+            let mut tile_obs = Vec::with_capacity(n * NUM_TILES * V8_TILE_DIM);
+            let mut global_obs = Vec::with_capacity(n * V8_GLOBAL_DIM);
+            let mut seq_tiles = Vec::with_capacity(n * V8_SEQ_LEN);
+            let mut seq_meta = Vec::with_capacity(n * V8_SEQ_LEN * V8_SEQ_META_DIM);
+            let mut legal_mask = Vec::with_capacity(n * ACTION_SPACE_SIZE);
+
+            for (i, env) in self.envs.iter().enumerate() {
+                if let Some(actor) = env.next_actor() {
+                    env_ids.push(i);
+                    actors.push(actor);
+                    encode_v8_into(
+                        env,
+                        actor,
+                        &mut tile_obs,
+                        &mut global_obs,
+                        &mut seq_tiles,
+                        &mut seq_meta,
+                        &mut legal_mask,
+                    );
+                }
+            }
+            (
+                env_ids,
+                actors,
+                tile_obs,
+                global_obs,
+                seq_tiles,
+                seq_meta,
+                legal_mask,
+            )
+        })
+    }
+
+    /// Encode all active tables with both leak-free v8 Actor tensors AND 144-dim privileged Critic vector.
+    fn encode_active_v8_privileged(
+        &self,
+        py: Python<'_>,
+    ) -> (
+        Vec<usize>,
+        Vec<usize>,
+        Vec<f32>,
+        Vec<f32>,
+        Vec<u8>,
+        Vec<f32>,
+        Vec<bool>,
+        Vec<f32>,
+    ) {
+        py.allow_threads(|| {
+            let n = self.envs.len();
+            let mut env_ids = Vec::with_capacity(n);
+            let mut actors = Vec::with_capacity(n);
+            let mut tile_obs = Vec::with_capacity(n * NUM_TILES * V8_TILE_DIM);
+            let mut global_obs = Vec::with_capacity(n * V8_GLOBAL_DIM);
+            let mut seq_tiles = Vec::with_capacity(n * V8_SEQ_LEN);
+            let mut seq_meta = Vec::with_capacity(n * V8_SEQ_LEN * V8_SEQ_META_DIM);
+            let mut legal_mask = Vec::with_capacity(n * ACTION_SPACE_SIZE);
+            let mut priv_obs = Vec::with_capacity(n * V7_PRIV_DIM);
+
+            for (i, env) in self.envs.iter().enumerate() {
+                if let Some(actor) = env.next_actor() {
+                    env_ids.push(i);
+                    actors.push(actor);
+                    encode_v8_into(
                         env,
                         actor,
                         &mut tile_obs,
@@ -491,6 +638,18 @@ fn v7_dims() -> (usize, usize, usize, usize, usize, usize) {
 }
 
 #[pyfunction]
+fn v8_dims() -> (usize, usize, usize, usize, usize, usize) {
+    (
+        NUM_TILES,
+        V8_TILE_DIM,
+        V8_GLOBAL_DIM,
+        V8_SEQ_LEN,
+        V8_SEQ_META_DIM,
+        ACTION_SPACE_SIZE,
+    )
+}
+
+#[pyfunction]
 fn v7_priv_dim() -> usize {
     V7_PRIV_DIM
 }
@@ -503,6 +662,7 @@ fn mahjong_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(benchmark_v7_encode, m)?)?;
     m.add_function(wrap_pyfunction!(action_space_size, m)?)?;
     m.add_function(wrap_pyfunction!(v7_dims, m)?)?;
+    m.add_function(wrap_pyfunction!(v8_dims, m)?)?;
     m.add_function(wrap_pyfunction!(v7_priv_dim, m)?)?;
     Ok(())
 }

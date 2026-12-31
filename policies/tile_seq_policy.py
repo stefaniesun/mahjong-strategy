@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from engine.actions import Action, ActionKind
+from engine.config import active_rule_config
 from engine.gang import GangKind
 from engine.meld import MeldKind
 from engine.tiles import SUITS, tile_to_str
@@ -24,6 +25,11 @@ from learning.models.tile_seq_net import (
     V7_SEQ_LEN,
     V7_SEQ_META_DIM,
     V7_TILE_DIM,
+    V8_GLOBAL_DIM,
+    V8_PAD_TILE,
+    V8_SEQ_LEN,
+    V8_SEQ_META_DIM,
+    V8_TILE_DIM,
     TileSeqNet,
     TileSeqNetConfig,
 )
@@ -313,8 +319,51 @@ def encode_v7_from_game(
     return tile_obs, global_obs, seq_tiles, seq_meta, legal_mask
 
 
+def encode_v8_from_game(
+    state,
+    recorder,
+    viewer: int,
+    legal_actions: Sequence[Action],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-Python 1:1 mirror of `rust_engine/src/encoder_v8.rs`.
+
+    100% leak-free: masks mid-hand win payouts, appends 8 room-rule features to `global_obs [56]`,
+    and encodes full public action timeline (`discard`, `pong`, `kong_*`, `win_*`) into
+    `seq_tiles [128]` + `seq_meta [128, 14]`.
+    """
+    tile_obs, glob48, _st7, _sm7, legal_mask = encode_v7_from_game(state, recorder, viewer, legal_actions)
+    global_obs = np.zeros((V8_GLOBAL_DIM,), dtype=np.float32)
+    global_obs[:V7_GLOBAL_DIM] = glob48
+
+    cfg = getattr(state, "rule_config", None) or active_rule_config()
+    max_fan = int(cfg.max_fan)
+    global_obs[48] = min(2.0, max(0.0, max_fan / 6.0))
+    global_obs[49] = 1.0 if max_fan == 3 else 0.0
+    global_obs[50] = 1.0 if max_fan == 4 else 0.0
+    global_obs[51] = 1.0 if max_fan >= 5 else 0.0
+    global_obs[52] = 1.0 if str(cfg.self_draw_mode) == "add_fan" else 0.0
+    global_obs[53] = min(2.0, max(0.0, float(cfg.ming_gang_each) * 0.5))
+    global_obs[54] = min(2.0, max(0.0, float(cfg.buji_gang_each) * 0.5))
+    global_obs[55] = min(2.0, max(0.0, float(cfg.base_score) / 10.0))
+
+    seq_tiles = np.full((V8_SEQ_LEN,), V8_PAD_TILE, dtype=np.int64)
+    seq_meta = np.zeros((V8_SEQ_LEN, V8_SEQ_META_DIM), dtype=np.float32)
+    act_evs = getattr(recorder, "action_events", None) or []
+    recent = act_evs[-V8_SEQ_LEN:]
+    for i, (ev_seat, ev_tile, ev_kind, ev_tsumo, ev_am, ev_seq) in enumerate(recent):
+        seq_tiles[i] = int(ev_tile)
+        rs = (int(ev_seat) + 4 - viewer) % 4
+        seq_meta[i, rs] = 1.0
+        seq_meta[i, 4 + min(6, max(0, int(ev_kind)))] = 1.0
+        seq_meta[i, 11] = 1.0 if ev_tsumo else 0.0
+        seq_meta[i, 12] = 1.0 if ev_am else 0.0
+        seq_meta[i, 13] = min(float(ev_seq) / 128.0, 1.5)
+
+    return tile_obs, global_obs, seq_tiles, seq_meta, legal_mask
+
+
 class TileSeqPolicy:
-    """Policy wrapper for `TileSeqNet` evaluated via lockstep `mahjong_rust.RustGame`."""
+    """Policy wrapper for `TileSeqNet` evaluated via lockstep `mahjong_rust.RustGame` (auto v7/v8)."""
 
     uses_rust_v7 = True
 
@@ -330,23 +379,29 @@ class TileSeqPolicy:
         self.stochastic = bool(stochastic)
         self.temperature = float(temperature)
         self.model, self.meta = load_tile_seq_model(self.checkpoint_path, self.device)
+        self.is_v8 = bool(self.model.config.is_v8)
 
     @torch.no_grad()
     def choose_index_from_rust(self, rs_game, actor: int) -> int:
         """Select a legal 637-action index directly from `mahjong_rust.RustGame`."""
-        tile_f, glob_f, seq_t, seq_m, mask_b = rs_game.encode_v7(actor)
+        if self.is_v8:
+            tile_f, glob_f, seq_t, seq_m, mask_b = rs_game.encode_v8(actor)
+            g_dim, s_len, s_meta = V8_GLOBAL_DIM, V8_SEQ_LEN, V8_SEQ_META_DIM
+        else:
+            tile_f, glob_f, seq_t, seq_m, mask_b = rs_game.encode_v7(actor)
+            g_dim, s_len, s_meta = V7_GLOBAL_DIM, V7_SEQ_LEN, V7_SEQ_META_DIM
 
         tile_obs = torch.from_numpy(
-            np.asarray(tile_f, dtype=np.float32).reshape(1, V7_NUM_TILES, V7_TILE_DIM)
+            np.asarray(tile_f, dtype=np.float32).reshape(1, V7_NUM_TILES, V8_TILE_DIM)
         ).to(self.device)
         global_obs = torch.from_numpy(
-            np.asarray(glob_f, dtype=np.float32).reshape(1, V7_GLOBAL_DIM)
+            np.asarray(glob_f, dtype=np.float32).reshape(1, g_dim)
         ).to(self.device)
         seq_tiles = torch.from_numpy(
-            np.asarray(seq_t, dtype=np.int64).reshape(1, V7_SEQ_LEN)
+            np.asarray(seq_t, dtype=np.int64).reshape(1, s_len)
         ).to(self.device)
         seq_meta = torch.from_numpy(
-            np.asarray(seq_m, dtype=np.float32).reshape(1, V7_SEQ_LEN, V7_SEQ_META_DIM)
+            np.asarray(seq_m, dtype=np.float32).reshape(1, s_len, s_meta)
         ).to(self.device)
         legal_mask = torch.from_numpy(
             np.asarray(mask_b, dtype=np.bool_).reshape(1, V7_ACTION_SIZE)
@@ -360,7 +415,7 @@ class TileSeqPolicy:
         return int(torch.argmax(logits).item())
 
     def choose_from_rust(self, rs_game, actor: int, legal_actions: Sequence[Action]) -> Action:
-        """Select a Python `Action` from `legal_actions` using `RustGame.encode_v7`."""
+        """Select a Python `Action` from `legal_actions` using `RustGame.encode_v7/v8`."""
         if len(legal_actions) == 1:
             return legal_actions[0]
         idx = self.choose_index_from_rust(rs_game, actor)
@@ -399,7 +454,8 @@ class TileSeqPolicy:
         """Select a Python `Action` directly from Python `GameState` + `PublicRecorder`."""
         if len(legal_actions) == 1:
             return legal_actions[0]
-        tensors = encode_v7_from_game(engine_state, recorder, actor, legal_actions)
+        enc_fn = encode_v8_from_game if self.is_v8 else encode_v7_from_game
+        tensors = enc_fn(engine_state, recorder, actor, legal_actions)
         logits, _val = self._infer_tensors(*tensors)
         if self.stochastic and self.temperature > 0.0:
             probs = torch.softmax(logits / self.temperature, dim=-1)
@@ -424,7 +480,8 @@ class TileSeqPolicy:
         """Return Top-K legal action probabilities + expected score (pts) for the advisor UI."""
         if not legal_actions:
             return {}
-        tensors = encode_v7_from_game(engine_state, recorder, actor, legal_actions)
+        enc_fn = encode_v8_from_game if self.is_v8 else encode_v7_from_game
+        tensors = enc_fn(engine_state, recorder, actor, legal_actions)
         logits, val_norm = self._infer_tensors(*tensors)
         probs = torch.softmax(logits, dim=-1).cpu().numpy()
 

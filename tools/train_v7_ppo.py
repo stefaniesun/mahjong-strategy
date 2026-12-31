@@ -35,7 +35,7 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from engine.config import active_rule_config
+from engine.config import RuleConfig, active_rule_config
 from learning.models.privileged_critic import (
     V7_PRIV_DIM,
     PrivilegedCritic,
@@ -48,10 +48,15 @@ from learning.models.tile_seq_net import (
     V7_SEQ_LEN,
     V7_SEQ_META_DIM,
     V7_TILE_DIM,
+    V8_GLOBAL_DIM,
+    V8_SEQ_LEN,
+    V8_SEQ_META_DIM,
+    V8_TILE_DIM,
     TileSeqNet,
     TileSeqNetConfig,
 )
 from policies.tile_seq_policy import load_tile_seq_model
+from tools.generate_v7_sl_data import _parse_rule_mix, _pick_rule_for_seed
 
 
 def _select_device(device_arg: str) -> torch.device:
@@ -68,20 +73,84 @@ def _amp_settings(device: torch.device, no_amp: bool) -> tuple[bool, torch.dtype
     return True, torch.float16
 
 
-def _unpack_v7_batch(
+def _unpack_batch(
     n: int,
     tile_f,
     glob_f,
     seq_t,
     seq_m,
     mask_b,
+    *,
+    is_v8: bool = False,
 ):
-    tile_np = np.asarray(tile_f, dtype=np.float32).reshape(n, V7_NUM_TILES, V7_TILE_DIM)
-    glob_np = np.asarray(glob_f, dtype=np.float32).reshape(n, V7_GLOBAL_DIM)
-    seq_t_np = np.asarray(seq_t, dtype=np.int64).reshape(n, V7_SEQ_LEN)
-    seq_m_np = np.asarray(seq_m, dtype=np.float32).reshape(n, V7_SEQ_LEN, V7_SEQ_META_DIM)
+    g_dim = V8_GLOBAL_DIM if is_v8 else V7_GLOBAL_DIM
+    s_len = V8_SEQ_LEN if is_v8 else V7_SEQ_LEN
+    s_meta = V8_SEQ_META_DIM if is_v8 else V7_SEQ_META_DIM
+    t_dim = V8_TILE_DIM if is_v8 else V7_TILE_DIM
+    tile_np = np.asarray(tile_f, dtype=np.float32).reshape(n, V7_NUM_TILES, t_dim)
+    glob_np = np.asarray(glob_f, dtype=np.float32).reshape(n, g_dim)
+    seq_t_np = np.asarray(seq_t, dtype=np.int64).reshape(n, s_len)
+    seq_m_np = np.asarray(seq_m, dtype=np.float32).reshape(n, s_len, s_meta)
     mask_np = np.asarray(mask_b, dtype=np.bool_).reshape(n, V7_ACTION_SIZE)
     return tile_np, glob_np, seq_t_np, seq_m_np, mask_np
+
+
+def _unpack_v7_batch(n: int, tile_f, glob_f, seq_t, seq_m, mask_b):
+    return _unpack_batch(n, tile_f, glob_f, seq_t, seq_m, mask_b, is_v8=False)
+
+
+def _encode_active_pair(
+    vec_env,
+    learner: TileSeqNet,
+    opponent: TileSeqNet | None,
+    *,
+    want_priv: bool = False,
+):
+    """Encode active tables for learner (v7 or v8) and optional cross-version opponent."""
+    l_v8 = bool(learner.config.is_v8)
+    o_v8 = bool(opponent.config.is_v8) if opponent is not None else l_v8
+
+    if l_v8:
+        if want_priv:
+            env_ids, actors, tf, gf, st, sm, mb, pf = vec_env.encode_active_v8_privileged()
+        else:
+            env_ids, actors, tf, gf, st, sm, mb = vec_env.encode_active_v8()
+            pf = None
+    else:
+        if want_priv:
+            env_ids, actors, tf, gf, st, sm, mb, pf = vec_env.encode_active_v7_privileged()
+        else:
+            env_ids, actors, tf, gf, st, sm, mb = vec_env.encode_active_v7()
+            pf = None
+
+    n_act = len(env_ids)
+    if n_act == 0:
+        return env_ids, actors, None, None, None
+    l_pack = _unpack_batch(n_act, tf, gf, st, sm, mb, is_v8=l_v8)
+    priv_np = np.asarray(pf, dtype=np.float32).reshape(n_act, V7_PRIV_DIM) if pf is not None else None
+
+    if opponent is not None and o_v8 != l_v8:
+        _, _, otf, ogf, ost, osm, omb = (
+            vec_env.encode_active_v8() if o_v8 else vec_env.encode_active_v7()
+        )
+        o_pack = _unpack_batch(n_act, otf, ogf, ost, osm, omb, is_v8=o_v8)
+    else:
+        o_pack = l_pack
+    return env_ids, actors, l_pack, o_pack, priv_np
+
+
+def _apply_env_rule(vec_env, env_idx: int, rule_mix: list[tuple[RuleConfig, float]] | None, seed: int) -> None:
+    if not rule_mix or len(rule_mix) <= 1 or not hasattr(vec_env, "set_env_rule"):
+        return
+    rcfg = _pick_rule_for_seed(rule_mix, seed)
+    vec_env.set_env_rule(
+        env_idx,
+        rcfg.base_score,
+        rcfg.max_fan,
+        rcfg.self_draw_mode,
+        rcfg.ming_gang_each,
+        rcfg.buji_gang_each,
+    )
 
 
 @torch.no_grad()
@@ -281,6 +350,7 @@ def _collect_paired_rollout_games(
     amp_dtype: torch.dtype | None,
     priv_critic: PrivilegedCritic | None = None,
     collect_priv: bool = False,
+    rule_mix: list[tuple[RuleConfig, float]] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict, int]:
     """Mirrored same-deal paired rollouts in `RustVecEnv` for sharp variance-reduced PPO gradients."""
     learner.eval()
@@ -321,6 +391,7 @@ def _collect_paired_rollout_games(
         if e < active_envs:
             d, seed, dealer, r_idx = schedule[cursor]
             cursor += 1
+            _apply_env_rule(vec_env, e, rule_mix, seed)
             vec_env.reset_one(e, seed, dealer)
             env_meta[e] = (d, r_idx)
             seat_is_learner[e, :] = rot_patterns[r_idx]
@@ -398,21 +469,17 @@ def _collect_paired_rollout_games(
         deal_buf[d_idx] = []
 
     while completed_games < total_target:
-        if want_priv:
-            env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b, priv_f = vec_env.encode_active_v7_privileged()
-        else:
-            env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b = vec_env.encode_active_v7()
-            priv_f = None
+        env_ids, actors, l_pack, o_pack, priv_np = _encode_active_pair(
+            vec_env, learner, opponent, want_priv=want_priv
+        )
         n_act = len(env_ids)
-        if n_act == 0:
+        if n_act == 0 or l_pack is None or o_pack is None:
             break
         valid_pos = [i for i, e in enumerate(env_ids) if env_meta[e] is not None]
         if not valid_pos:
             break
-        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = _unpack_v7_batch(
-            n_act, tile_f, glob_f, seq_t, seq_m, mask_b
-        )
-        priv_np = np.asarray(priv_f, dtype=np.float32).reshape(n_act, V7_PRIV_DIM) if priv_f is not None else None
+        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = l_pack
+        o_tile_np, o_glob_np, o_seq_t_np, o_seq_m_np, o_mask_np = o_pack
         if len(valid_pos) < n_act:
             vp = np.asarray(valid_pos, dtype=np.int64)
             env_ids = [env_ids[i] for i in valid_pos]
@@ -422,6 +489,11 @@ def _collect_paired_rollout_games(
             seq_t_np = seq_t_np[vp]
             seq_m_np = seq_m_np[vp]
             mask_np = mask_np[vp]
+            o_tile_np = o_tile_np[vp]
+            o_glob_np = o_glob_np[vp]
+            o_seq_t_np = o_seq_t_np[vp]
+            o_seq_m_np = o_seq_m_np[vp]
+            o_mask_np = o_mask_np[vp]
             if priv_np is not None:
                 priv_np = priv_np[vp]
             n_act = len(env_ids)
@@ -466,11 +538,11 @@ def _collect_paired_rollout_games(
         if len(o_idx) > 0:
             o_act, _, _ = _batch_infer(
                 opponent,
-                tile_np[o_idx],
-                glob_np[o_idx],
-                seq_t_np[o_idx],
-                seq_m_np[o_idx],
-                mask_np[o_idx],
+                o_tile_np[o_idx],
+                o_glob_np[o_idx],
+                o_seq_t_np[o_idx],
+                o_seq_m_np[o_idx],
+                o_mask_np[o_idx],
                 device,
                 use_amp,
                 amp_dtype,
@@ -520,6 +592,7 @@ def _collect_paired_rollout_games(
                 if cursor < total_target:
                     nd, nseed, ndealer, nr_idx = schedule[cursor]
                     cursor += 1
+                    _apply_env_rule(vec_env, e, rule_mix, nseed)
                     vec_env.reset_one(e, nseed, ndealer)
                     env_meta[e] = (nd, nr_idx)
                     seat_is_learner[e, :] = rot_patterns[nr_idx]
@@ -592,6 +665,7 @@ def _collect_rollout_games(
     rng: random.Random,
     priv_critic: PrivilegedCritic | None = None,
     collect_priv: bool = False,
+    rule_mix: list[tuple[RuleConfig, float]] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict, int]:
     """Run vectorized Rust games until `target_games` complete; return flat PPO batch."""
     learner.eval()
@@ -606,6 +680,7 @@ def _collect_rollout_games(
     env_seeds = [0] * num_envs
     for e in range(num_envs):
         env_seeds[e] = seed_cursor
+        _apply_env_rule(vec_env, e, rule_mix, seed_cursor)
         vec_env.reset_one(e, seed_cursor, seed_cursor % 4)
         seed_cursor += 1
         if opponent is None or learner_seats_per_table >= 4:
@@ -642,18 +717,14 @@ def _collect_rollout_games(
     total_decisions = 0
 
     while completed_games < target_games:
-        if want_priv:
-            env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b, priv_f = vec_env.encode_active_v7_privileged()
-        else:
-            env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b = vec_env.encode_active_v7()
-            priv_f = None
-        n_act = len(env_ids)
-        if n_act == 0:
-            break
-        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = _unpack_v7_batch(
-            n_act, tile_f, glob_f, seq_t, seq_m, mask_b
+        env_ids, actors, l_pack, o_pack, priv_np = _encode_active_pair(
+            vec_env, learner, opponent, want_priv=want_priv
         )
-        priv_np = np.asarray(priv_f, dtype=np.float32).reshape(n_act, V7_PRIV_DIM) if priv_f is not None else None
+        n_act = len(env_ids)
+        if n_act == 0 or l_pack is None or o_pack is None:
+            break
+        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = l_pack
+        o_tile_np, o_glob_np, o_seq_t_np, o_seq_m_np, o_mask_np = o_pack
 
         # Split active steps into learner batch and opponent batch (at most 2 GPU calls)
         is_l = np.array([seat_is_learner[e, a] for e, a in zip(env_ids, actors)], dtype=np.bool_)
@@ -698,11 +769,11 @@ def _collect_rollout_games(
             assert opponent is not None
             o_act, _, _ = _batch_infer(
                 opponent,
-                tile_np[o_idx],
-                glob_np[o_idx],
-                seq_t_np[o_idx],
-                seq_m_np[o_idx],
-                mask_np[o_idx],
+                o_tile_np[o_idx],
+                o_glob_np[o_idx],
+                o_seq_t_np[o_idx],
+                o_seq_m_np[o_idx],
+                o_mask_np[o_idx],
                 device,
                 use_amp,
                 amp_dtype,
@@ -751,6 +822,7 @@ def _collect_rollout_games(
                 completed_games += 1
                 if completed_games < target_games:
                     env_seeds[e] = seed_cursor
+                    _apply_env_rule(vec_env, e, rule_mix, seed_cursor)
                     vec_env.reset_one(e, seed_cursor, seed_cursor % 4)
                     seed_cursor += 1
                     if opponent is not None and learner_seats_per_table < 4:
@@ -819,13 +891,14 @@ def _evaluate_paired_vs_anchor(
     t0 = time.time()
 
     while finished_count < len(schedule):
-        env_ids, actors, tile_f, glob_f, seq_t, seq_m, mask_b = vec.encode_active_v7()
-        n_act = len(env_ids)
-        if n_act == 0:
-            break
-        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = _unpack_v7_batch(
-            n_act, tile_f, glob_f, seq_t, seq_m, mask_b
+        env_ids, actors, l_pack, o_pack, _ = _encode_active_pair(
+            vec, learner, anchor, want_priv=False
         )
+        n_act = len(env_ids)
+        if n_act == 0 or l_pack is None or o_pack is None:
+            break
+        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = l_pack
+        o_tile_np, o_glob_np, o_seq_t_np, o_seq_m_np, o_mask_np = o_pack
         is_l = np.array(
             [active_meta[e] is not None and active_meta[e][2] == a for e, a in zip(env_ids, actors)],
             dtype=np.bool_,
@@ -850,11 +923,11 @@ def _evaluate_paired_vs_anchor(
         if len(o_idx) > 0:
             o_act, _, _ = _batch_infer(
                 anchor,
-                tile_np[o_idx],
-                glob_np[o_idx],
-                seq_t_np[o_idx],
-                seq_m_np[o_idx],
-                mask_np[o_idx],
+                o_tile_np[o_idx],
+                o_glob_np[o_idx],
+                o_seq_t_np[o_idx],
+                o_seq_m_np[o_idx],
+                o_mask_np[o_idx],
                 device,
                 use_amp,
                 amp_dtype,
@@ -897,10 +970,11 @@ def _evaluate_paired_vs_anchor(
 
 def _save_policy_ckpt(path: Path, model: TileSeqNet, update: int, eval_metrics: dict | None) -> None:
     tmp = path.with_suffix(".tmp.pt")
+    enc_ver = "rust.encoder.v8" if model.config.is_v8 else "rust.encoder.v7"
     torch.save(
         {
             "architecture": "tile_seq_v7",
-            "encoder_version": "rust.encoder.v7",
+            "encoder_version": enc_ver,
             "model_config": model.config.to_dict(),
             "model_state_dict": model.state_dict(),
             "update": update,
@@ -1025,6 +1099,12 @@ def main() -> None:
         default=0.0,
         help="Online 4-head Oracle belief calibration loss weight during PPO (e.g. 0.15; keeps belief heads calibrated across RL)",
     )
+    parser.add_argument(
+        "--rule-mix",
+        type=str,
+        default="",
+        help="Optional mixed room rules during V8 PPO rollouts (e.g. '3:add_di:0.70,4:add_di:0.20,3:add_fan:0.10')",
+    )
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--resume", action="store_true")
@@ -1146,6 +1226,11 @@ def main() -> None:
     need_priv = (priv_critic is not None) or use_ppo_aux
 
     vec_env = _make_rust_vec_env(args.num_envs, cfg)
+    rule_mix = _parse_rule_mix(args.rule_mix, cfg) if args.rule_mix.strip() else None
+    if learner.config.is_v8 and not hasattr(vec_env, "encode_active_v8"):
+        raise RuntimeError(
+            "V8 checkpoint requires mahjong_rust built with encoder_v8. Rebuild with maturin build --release."
+        )
     if need_priv and not hasattr(vec_env, "encode_active_v7_privileged"):
         raise RuntimeError(
             "--asymmetric-critic / --ppo-aux-coef requires mahjong_rust with RustVecEnv.encode_active_v7_privileged(). "
@@ -1213,6 +1298,7 @@ def main() -> None:
                 amp_dtype=amp_dtype,
                 priv_critic=priv_critic,
                 collect_priv=use_ppo_aux,
+                rule_mix=rule_mix,
             )
         else:
             batch, r_stats, seed_cursor = _collect_rollout_games(
@@ -1231,6 +1317,7 @@ def main() -> None:
                 rng=rng,
                 priv_critic=priv_critic,
                 collect_priv=use_ppo_aux,
+                rule_mix=rule_mix,
             )
         t_roll = time.time() - t0
         total_games_done += r_stats["games"]

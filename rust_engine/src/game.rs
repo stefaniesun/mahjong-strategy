@@ -65,6 +65,14 @@ pub enum WinKind {
     RobKong,
 }
 
+pub const EV_DISCARD: u8 = 0;
+pub const EV_PONG: u8 = 1;
+pub const EV_KONG_EXPOSED: u8 = 2;
+pub const EV_KONG_CONCEALED: u8 = 3;
+pub const EV_KONG_ADDED: u8 = 4;
+pub const EV_WIN_DISCARD_OR_ROB: u8 = 5;
+pub const EV_WIN_SELF_DRAW: u8 = 6;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiscardEvent {
     pub player: u8,
@@ -72,6 +80,16 @@ pub struct DiscardEvent {
     pub tsumogiri: bool,
     pub after_meld: bool,
     pub turn_index: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActionEvent {
+    pub player: u8,
+    pub tile: u8,
+    pub kind: u8,
+    pub tsumogiri: bool,
+    pub after_meld: bool,
+    pub seq_index: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +115,7 @@ pub struct GameEngine {
     pub last_drawn: [Option<u8>; 4],
     pub rivers: [Vec<u8>; 4],
     pub discard_events: Vec<DiscardEvent>,
+    pub action_events: Vec<ActionEvent>,
     pub after_meld_turn: [bool; 4],
     pub swap_choices: [Option<[u8; 3]>; 4],
     pub swap_received: [Option<[u8; 3]>; 4],
@@ -138,6 +157,7 @@ impl GameEngine {
             last_drawn: [None; 4],
             rivers: Default::default(),
             discard_events: Vec::with_capacity(80),
+            action_events: Vec::with_capacity(140),
             after_meld_turn: [false; 4],
             swap_choices: [None; 4],
             swap_received: [None; 4],
@@ -221,6 +241,7 @@ impl GameEngine {
             r.clear();
         }
         self.discard_events.clear();
+        self.action_events.clear();
         self.after_meld_turn = [false; 4];
         self.swap_choices = [None; 4];
         self.swap_received = [None; 4];
@@ -393,6 +414,30 @@ impl GameEngine {
         }
     }
 
+    pub fn set_config(&mut self, config: RuleConfig) {
+        self.config = config;
+    }
+
+    #[inline]
+    fn push_action_event(
+        &mut self,
+        player: usize,
+        tile: u8,
+        kind: u8,
+        tsumogiri: bool,
+        after_meld: bool,
+    ) {
+        let seq_index = self.action_events.len().min(u16::MAX as usize) as u16;
+        self.action_events.push(ActionEvent {
+            player: player as u8,
+            tile,
+            kind,
+            tsumogiri,
+            after_meld,
+            seq_index,
+        });
+    }
+
     #[inline]
     fn can_self_win_turn(&self, player: usize) -> bool {
         if self.last_drawn[player].is_some() {
@@ -508,6 +553,7 @@ impl GameEngine {
                     after_meld,
                     turn_index: turn_idx,
                 });
+                self.push_action_event(player, tile, EV_DISCARD, tsumogiri, after_meld);
                 self.after_meld_turn[player] = false;
                 self.last_drawn[player] = None;
                 self.pending_discard_after_kong = self.current_draw_after_kong;
@@ -546,6 +592,7 @@ impl GameEngine {
                     kind: WinKind::Discard,
                     from_player: Some(pending.discarder),
                 });
+                self.push_action_event(player, pending.tile, EV_WIN_DISCARD_OR_ROB, false, false);
                 self.mark_winner(player);
                 self.pending_winners.retain(|&p| p != player);
                 if self.pending_winners.is_empty() {
@@ -595,6 +642,7 @@ impl GameEngine {
         });
         self.remove_last_river_tile(pending.discarder, tile)?;
         self.clear_pending_discard();
+        self.push_action_event(player, tile, EV_PONG, false, false);
         self.current_player = player;
         self.after_meld_turn[player] = true;
         self.last_drawn[player] = None;
@@ -620,6 +668,7 @@ impl GameEngine {
         });
         self.remove_last_river_tile(pending.discarder, tile)?;
         let gang_id = self.record_kong_payment(player, GangKind::Exposed, Some(pending.discarder), false);
+        self.push_action_event(player, tile, EV_KONG_EXPOSED, false, false);
         self.clear_pending_discard();
         self.current_player = player;
         self.draw_replacement_after_kong(player, Some(gang_id))
@@ -649,6 +698,7 @@ impl GameEngine {
                     from_player: None,
                 });
                 let gang_id = self.record_kong_payment(player, GangKind::Concealed, None, false);
+                self.push_action_event(player, tile, EV_KONG_CONCEALED, false, false);
                 self.draw_replacement_after_kong(player, Some(gang_id))
             }
             GangKind::Added => {
@@ -658,6 +708,7 @@ impl GameEngine {
                 self.find_pong_meld_index(player, tile)
                     .ok_or("added kong requires an existing pong meld")?;
                 let immediate = self.last_drawn[player] == Some(tile);
+                self.push_action_event(player, tile, EV_KONG_ADDED, false, false);
                 let robbers = self.rob_kong_winners(player, tile);
                 if !robbers.is_empty() {
                     self.pending_rob_kong = Some(PendingRobKong {
@@ -726,6 +777,7 @@ impl GameEngine {
                     kind: WinKind::RobKong,
                     from_player: Some(kong_player),
                 });
+                self.push_action_event(player, tile, EV_WIN_DISCARD_OR_ROB, false, false);
                 self.mark_winner(player);
                 pending.winners.retain(|&p| p != player);
                 pending.robbers.push(player);
@@ -835,6 +887,13 @@ impl GameEngine {
             kind: WinKind::SelfDraw,
             from_player: None,
         });
+        self.push_action_event(
+            player,
+            self.last_drawn[player].unwrap_or(27),
+            EV_WIN_SELF_DRAW,
+            false,
+            false,
+        );
         self.mark_winner(player);
         if !self.finished {
             self.advance_after_resolved_discard(player);

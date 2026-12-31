@@ -34,7 +34,7 @@ from assistant.recorder import PublicRecorder
 from decision_core.build import build_decision_snapshot
 from decision_core.types import PublicEvent
 from decision_strategy import recommend as ds_recommend
-from engine.config import active_rule_config
+from engine.config import RuleConfig, active_rule_config
 from engine.fan_calc import WinContext, calculate_fan
 from engine.game import Game
 from engine.hand import Hand
@@ -46,6 +46,10 @@ from learning.models.tile_seq_net import (
     V7_SEQ_LEN,
     V7_SEQ_META_DIM,
     V7_TILE_DIM,
+    V8_GLOBAL_DIM,
+    V8_SEQ_LEN,
+    V8_SEQ_META_DIM,
+    V8_TILE_DIM,
 )
 from play.session import action_to_dict, next_actor
 from policies.decision_boundary import choose_policy_action
@@ -317,9 +321,89 @@ def _phase_id(rs_game) -> int:
     return 2
 
 
+def _parse_rule_mix(spec: str, base_cfg: RuleConfig) -> list[tuple[RuleConfig, float]]:
+    """Parse `--rule-mix` like '3:add_di:0.70,4:add_di:0.20,3:add_fan:0.10'."""
+    if not spec.strip():
+        return [(base_cfg, 1.0)]
+    items: list[tuple[RuleConfig, float]] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        toks = part.split(":")
+        if len(toks) != 3:
+            raise ValueError(f"Invalid --rule-mix entry {part!r}; expected 'max_fan:self_draw_mode:weight'")
+        mf = int(toks[0])
+        sdm = toks[1].strip()
+        w = float(toks[2])
+        if w <= 0.0:
+            continue
+        items.append(
+            (
+                RuleConfig(
+                    base_score=base_cfg.base_score,
+                    ming_gang_each=base_cfg.ming_gang_each,
+                    buji_gang_each=base_cfg.buji_gang_each,
+                    max_fan=mf,
+                    self_draw_mode=sdm,
+                ),
+                w,
+            )
+        )
+    if not items:
+        return [(base_cfg, 1.0)]
+    tot = sum(w for _, w in items)
+    return [(c, w / tot) for c, w in items]
+
+
+def _pick_rule_for_seed(rule_mix: list[tuple[RuleConfig, float]], seed: int) -> RuleConfig:
+    if len(rule_mix) == 1:
+        return rule_mix[0][0]
+    u = random.Random(seed * 2654435761 + 17).random()
+    acc = 0.0
+    for c, w in rule_mix:
+        acc += w
+        if u <= acc:
+            return c
+    return rule_mix[-1][0]
+
+
+def _next_opp_event_label(action_events: list[tuple], start_ev_idx: int, actor: int) -> int:
+    """Return 0..26 (opp discard), 27..53 (opp pong/kong), 54 (opp win), or -1 if none."""
+    for ev in action_events[start_ev_idx:]:
+        ev_seat, ev_tile, ev_kind = int(ev[0]), int(ev[1]), int(ev[2])
+        if ev_seat == actor:
+            continue
+        if ev_kind == 0 and 0 <= ev_tile < 27:
+            return ev_tile
+        if ev_kind in (1, 2, 3, 4) and 0 <= ev_tile < 27:
+            return 27 + ev_tile
+        if ev_kind in (5, 6):
+            return 54
+    return -1
+
+
 def _generate_shard(args: tuple) -> dict:
-    shard_idx, seed_start, num_games, teacher_names, record_names, keep_forced, with_oracle, with_gen4_oracle, out_dir_str = args
+    (
+        shard_idx,
+        seed_start,
+        num_games,
+        teacher_names,
+        record_names,
+        keep_forced,
+        with_oracle,
+        with_gen4_oracle,
+        encoder_version,
+        rule_mix_spec,
+        record_all_aux,
+        out_dir_str,
+    ) = args
     import mahjong_rust
+
+    is_v8 = encoder_version == "v8"
+    g_dim = V8_GLOBAL_DIM if is_v8 else V7_GLOBAL_DIM
+    s_len = V8_SEQ_LEN if is_v8 else V7_SEQ_LEN
+    s_meta = V8_SEQ_META_DIM if is_v8 else V7_SEQ_META_DIM
 
     record_set = set(record_names) if record_names else None
     record_sorted = sorted(record_set) if record_set else []
@@ -327,7 +411,8 @@ def _generate_shard(args: tuple) -> dict:
     out_dir = Path(out_dir_str)
     shard_path = out_dir / f"shard_{shard_idx:04d}.npz"
     tmp_path = out_dir / f"shard_{shard_idx:04d}.tmp.npz"
-    cfg = _WORKER_CFG
+    base_cfg = _WORKER_CFG
+    rule_mix = _parse_rule_mix(rule_mix_spec, base_cfg)
 
     t0 = time.time()
     rng = random.Random(seed_start * 10007 + shard_idx * 97 + 13)
@@ -340,6 +425,7 @@ def _generate_shard(args: tuple) -> dict:
     act_list: list[int] = []
     score_list: list[float] = []
     phase_list: list[int] = []
+    policy_mask_list: list[int] = []
     oracle_dealin_list: list[np.ndarray] = []
     oracle_loc_list: list[np.ndarray] = []
     oracle_tenpai_list: list[np.ndarray] = []
@@ -347,26 +433,35 @@ def _generate_shard(args: tuple) -> dict:
     oracle_active_list: list[np.ndarray] = []
     oracle_pong_trap_list: list[np.ndarray] = []
     oracle_big_dealin_list: list[np.ndarray] = []
+    oracle_next_opp_list: list[int] = []
 
-    try:
-        rs_game = mahjong_rust.RustGame(
-            base_score=cfg.base_score,
-            max_fan=cfg.max_fan,
-            self_draw_mode=cfg.self_draw_mode,
-            ming_gang_each=cfg.ming_gang_each,
-            buji_gang_each=cfg.buji_gang_each,
-        )
-    except TypeError:
-        rs_game = mahjong_rust.RustGame(
-            base_score=cfg.base_score,
-            max_fan=cfg.max_fan,
-            self_draw_mode=cfg.self_draw_mode,
-        )
+    rs_cache: dict[tuple, object] = {}
+
+    def _get_rs_game(gcfg: RuleConfig):
+        key = (gcfg.base_score, gcfg.max_fan, gcfg.self_draw_mode, gcfg.ming_gang_each, gcfg.buji_gang_each)
+        if key not in rs_cache:
+            try:
+                rs_cache[key] = mahjong_rust.RustGame(
+                    base_score=gcfg.base_score,
+                    max_fan=gcfg.max_fan,
+                    self_draw_mode=gcfg.self_draw_mode,
+                    ming_gang_each=gcfg.ming_gang_each,
+                    buji_gang_each=gcfg.buji_gang_each,
+                )
+            except TypeError:
+                rs_cache[key] = mahjong_rust.RustGame(
+                    base_score=gcfg.base_score,
+                    max_fan=gcfg.max_fan,
+                    self_draw_mode=gcfg.self_draw_mode,
+                )
+        return rs_cache[key]
 
     total_steps = 0
     for g in range(num_games):
         seed = seed_start + g
         dealer = seed % 4
+        cfg = _pick_rule_for_seed(rule_mix, seed)
+        rs_game = _get_rs_game(cfg)
         lineup = [rng.choice(teacher_names) for _ in range(4)]
         if record_set and not any(t in record_set for t in lineup):
             lineup[rng.randrange(4)] = rng.choice(record_sorted)
@@ -385,6 +480,7 @@ def _generate_shard(args: tuple) -> dict:
 
         game_sample_start = len(act_list)
         game_actors: list[int] = []
+        game_ev_markers: list[tuple[int, int, int]] = []  # (actor, ev_len_before, phase_id)
 
         steps = 0
         while not py_game.state.finished and steps < 1000:
@@ -402,20 +498,25 @@ def _generate_shard(args: tuple) -> dict:
                 act = choose_policy_action(py_game.state, actor, pol).action
 
             act_idx = engine_action_to_index(act)
-            should_record = (record_set is None or t_name in record_set) and (keep_forced or len(legal) > 1)
+            is_rec_teacher = (record_set is None or t_name in record_set)
+            is_nontrivial = (keep_forced or len(legal) > 1)
+            should_record = is_nontrivial and (is_rec_teacher or (record_all_aux and py_game.state.phase == "play"))
 
             if should_record:
-                tile_f, glob_f, seq_t, seq_m, mask_b = rs_game.encode_v7(actor)
+                tile_f, glob_f, seq_t, seq_m, mask_b = (
+                    rs_game.encode_v8(actor) if is_v8 else rs_game.encode_v7(actor)
+                )
                 if not mask_b[act_idx]:
                     raise RuntimeError(
                         f"Lockstep legality mismatch at seed={seed} step={steps} actor={actor} act_idx={act_idx}"
                     )
-                tile_list.append(np.asarray(tile_f, dtype=np.float16).reshape(V7_NUM_TILES, V7_TILE_DIM))
+                tile_list.append(np.asarray(tile_f, dtype=np.float16).reshape(V7_NUM_TILES, V8_TILE_DIM))
                 glob_list.append(np.asarray(glob_f, dtype=np.float16))
                 seq_t_list.append(np.asarray(seq_t, dtype=np.uint8))
-                seq_m_list.append(np.asarray(seq_m, dtype=np.float16).reshape(V7_SEQ_LEN, V7_SEQ_META_DIM))
+                seq_m_list.append(np.asarray(seq_m, dtype=np.float16).reshape(s_len, s_meta))
                 mask_list.append(np.asarray(mask_b, dtype=np.bool_))
                 act_list.append(act_idx)
+                policy_mask_list.append(1 if is_rec_teacher else 0)
                 game_actors.append(actor)
 
                 # Phase tag for per-phase accuracy diagnostics
@@ -428,6 +529,7 @@ def _generate_shard(args: tuple) -> dict:
                 else:
                     ph = 3  # play_response / rob_kong
                 phase_list.append(ph)
+                game_ev_markers.append((actor, len(rec.action_events), ph))
                 if with_oracle:
                     o_deal, o_loc, o_tp, o_pure, o_act = extract_oracle_labels(py_game.state, actor)
                     oracle_dealin_list.append(o_deal)
@@ -448,19 +550,27 @@ def _generate_shard(args: tuple) -> dict:
         final_scores = py_game.state.scores
         for a in game_actors:
             score_list.append(float(final_scores[a]))
+        if is_v8 and with_oracle:
+            for a, ev_pos, ph in game_ev_markers:
+                if ph >= 2:
+                    oracle_next_opp_list.append(_next_opp_event_label(rec.action_events, ev_pos, a))
+                else:
+                    oracle_next_opp_list.append(-1)
         assert len(score_list) == len(act_list) and len(score_list) - game_sample_start == len(game_actors)
 
     n = len(act_list)
     arrays: dict[str, np.ndarray] = {
-        "tile_obs": np.stack(tile_list, axis=0) if n else np.zeros((0, V7_NUM_TILES, V7_TILE_DIM), dtype=np.float16),
-        "global_obs": np.stack(glob_list, axis=0) if n else np.zeros((0, V7_GLOBAL_DIM), dtype=np.float16),
-        "seq_tiles": np.stack(seq_t_list, axis=0) if n else np.zeros((0, V7_SEQ_LEN), dtype=np.uint8),
-        "seq_meta": np.stack(seq_m_list, axis=0) if n else np.zeros((0, V7_SEQ_LEN, V7_SEQ_META_DIM), dtype=np.float16),
+        "tile_obs": np.stack(tile_list, axis=0) if n else np.zeros((0, V7_NUM_TILES, V8_TILE_DIM), dtype=np.float16),
+        "global_obs": np.stack(glob_list, axis=0) if n else np.zeros((0, g_dim), dtype=np.float16),
+        "seq_tiles": np.stack(seq_t_list, axis=0) if n else np.zeros((0, s_len), dtype=np.uint8),
+        "seq_meta": np.stack(seq_m_list, axis=0) if n else np.zeros((0, s_len, s_meta), dtype=np.float16),
         "legal_mask": np.stack(mask_list, axis=0) if n else np.zeros((0, V7_ACTION_SIZE), dtype=np.bool_),
         "action_idx": np.asarray(act_list, dtype=np.int16),
         "final_score": np.asarray(score_list, dtype=np.float32),
         "phase_id": np.asarray(phase_list, dtype=np.uint8),
     }
+    if record_all_aux:
+        arrays["policy_mask"] = np.asarray(policy_mask_list, dtype=np.uint8)
     if with_oracle:
         arrays["oracle_dealin"] = np.stack(oracle_dealin_list, axis=0) if n else np.zeros((0, V7_NUM_TILES), dtype=np.uint8)
         arrays["oracle_tile_loc"] = np.stack(oracle_loc_list, axis=0) if n else np.zeros((0, V7_NUM_TILES, 4), dtype=np.uint8)
@@ -470,6 +580,8 @@ def _generate_shard(args: tuple) -> dict:
         if with_gen4_oracle:
             arrays["oracle_pong_trap"] = np.stack(oracle_pong_trap_list, axis=0) if n else np.zeros((0, V7_NUM_TILES), dtype=np.uint8)
             arrays["oracle_big_dealin"] = np.stack(oracle_big_dealin_list, axis=0) if n else np.zeros((0, V7_NUM_TILES), dtype=np.uint8)
+        if is_v8:
+            arrays["oracle_next_opp_act"] = np.asarray(oracle_next_opp_list, dtype=np.int16)
     np.savez_compressed(tmp_path, **arrays)
     os.replace(tmp_path, shard_path)
     _release_caches()
@@ -516,6 +628,24 @@ def main() -> None:
         help="Also save Gen4 Oracle risk labels (oracle_pong_trap, oracle_big_dealin) in shards",
     )
     parser.add_argument(
+        "--encoder-version",
+        type=str,
+        default="v7",
+        choices=("v7", "v8"),
+        help="Observation schema: v7 (discard-only 72x7) or v8 (full-action 128x14 + multi-rule 56 + next-opp GPT label)",
+    )
+    parser.add_argument(
+        "--rule-mix",
+        type=str,
+        default="",
+        help="Optional mixed room rules (e.g. '3:add_di:0.70,4:add_di:0.20,3:add_fan:0.10')",
+    )
+    parser.add_argument(
+        "--record-all-aux",
+        action="store_true",
+        help="Record opponent seats' play steps with policy_mask=0 to supervise auxiliary heads on 100%% of turns",
+    )
+    parser.add_argument(
         "--keep-forced",
         action="store_true",
         help="Also record trivial single-legal-action steps (default: skip them)",
@@ -528,14 +658,24 @@ def main() -> None:
     # Verify mahjong_rust is importable before launching workers
     import mahjong_rust
 
-    assert mahjong_rust.v7_dims() == (
-        V7_NUM_TILES,
-        V7_TILE_DIM,
-        V7_GLOBAL_DIM,
-        V7_SEQ_LEN,
-        V7_SEQ_META_DIM,
-        V7_ACTION_SIZE,
-    )
+    if args.encoder_version == "v8":
+        assert mahjong_rust.v8_dims() == (
+            V7_NUM_TILES,
+            V8_TILE_DIM,
+            V8_GLOBAL_DIM,
+            V8_SEQ_LEN,
+            V8_SEQ_META_DIM,
+            V7_ACTION_SIZE,
+        )
+    else:
+        assert mahjong_rust.v7_dims() == (
+            V7_NUM_TILES,
+            V7_TILE_DIM,
+            V7_GLOBAL_DIM,
+            V7_SEQ_LEN,
+            V7_SEQ_META_DIM,
+            V7_ACTION_SIZE,
+        )
 
     teacher_names = [x.strip() for x in args.teachers.split(",") if x.strip()]
     record_names = [x.strip() for x in args.record_teachers.split(",") if x.strip()]
@@ -562,10 +702,27 @@ def main() -> None:
             continue
         s_seed = args.seed_start + s_idx * args.shard_games
         s_games = min(args.shard_games, args.games - s_idx * args.shard_games)
-        tasks.append((s_idx, s_seed, s_games, teacher_names, record_names, args.keep_forced, with_oracle, with_gen4_oracle, str(args.out)))
+        tasks.append(
+            (
+                s_idx,
+                s_seed,
+                s_games,
+                teacher_names,
+                record_names,
+                args.keep_forced,
+                with_oracle,
+                with_gen4_oracle,
+                args.encoder_version,
+                args.rule_mix,
+                args.record_all_aux,
+                str(args.out),
+            )
+        )
 
     print(
-        f"v7 SL data gen: teachers={teacher_names} record={record_names or 'ALL'} | oracle_aux={with_oracle} gen4_aux={with_gen4_oracle} | total_games={args.games} ({num_shards} shards) | "
+        f"{args.encoder_version} SL data gen: teachers={teacher_names} record={record_names or 'ALL'} "
+        f"all_aux={args.record_all_aux} | rule_mix={args.rule_mix or 'default'} | "
+        f"oracle_aux={with_oracle} gen4_aux={with_gen4_oracle} | total_games={args.games} ({num_shards} shards) | "
         f"resumed={len(existing)} | pending={len(tasks)} | workers={args.workers}",
         flush=True,
     )
@@ -576,16 +733,21 @@ def main() -> None:
     def _save_manifest() -> None:
         shards_sorted = [completed[k] for k in sorted(completed.keys())]
         payload = {
-            "version": "v7_sl_npz_v3" if with_gen4_oracle else ("v7_sl_npz_v2" if with_oracle else "v7_sl_npz_v1"),
+            "version": f"{args.encoder_version}_sl_npz_v4" if args.encoder_version == "v8" else (
+                "v7_sl_npz_v3" if with_gen4_oracle else ("v7_sl_npz_v2" if with_oracle else "v7_sl_npz_v1")
+            ),
+            "encoder_version": f"rust.encoder.{args.encoder_version}",
+            "rule_mix": args.rule_mix or "default",
             "teachers": teacher_names,
             "record_teachers": record_names or teacher_names,
+            "record_all_aux": args.record_all_aux,
             "with_oracle": with_oracle,
             "with_gen4_oracle": with_gen4_oracle,
             "seed_start": args.seed_start,
             "total_games": sum(s["games"] for s in shards_sorted),
             "total_samples": sum(s["samples"] for s in shards_sorted),
             "total_size_mb": round(sum(s["size_mb"] for s in shards_sorted), 2),
-            "v7_dims": list(mahjong_rust.v7_dims()),
+            "dims": list(mahjong_rust.v8_dims() if args.encoder_version == "v8" else mahjong_rust.v7_dims()),
             "shards": shards_sorted,
         }
         tmp = manifest_path.with_suffix(".tmp.json")

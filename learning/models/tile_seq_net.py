@@ -33,6 +33,14 @@ V7_SEQ_META_DIM = 7
 V7_PAD_TILE = 27
 V7_ACTION_SIZE = 637
 
+# Encoder v8: full-action script (discard/pong/kong/win) + room rule conditioning + GPT next-opp head
+V8_TILE_DIM = V7_TILE_DIM
+V8_GLOBAL_DIM = 56
+V8_SEQ_LEN = 128
+V8_SEQ_META_DIM = 14
+V8_PAD_TILE = 27
+V8_NEXT_OPP_CLASSES = 55  # 0..26 opp discard, 27..53 opp pong/kong, 54 opp win
+
 
 class TileSeqOutput(NamedTuple):
     policy_logits: torch.Tensor
@@ -48,6 +56,7 @@ class TileSeqAuxOutput(NamedTuple):
     opp_pure_logits: torch.Tensor | None
     pong_trap_logits: torch.Tensor | None = None
     big_dealin_logits: torch.Tensor | None = None
+    next_opp_logits: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +77,11 @@ class TileSeqNetConfig:
     enable_aux_heads: bool = False
     enable_cross_attn: bool = False
     enable_gen4_aux_heads: bool = False
+    enable_next_opp_head: bool = False
+
+    @property
+    def is_v8(self) -> bool:
+        return self.global_dim == V8_GLOBAL_DIM and self.seq_meta_dim == V8_SEQ_META_DIM
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -240,6 +254,14 @@ class TileSeqNet(nn.Module):
             else:
                 self.aux_pong_trap_head = None
                 self.aux_big_dealin_head = None
+            if c.enable_next_opp_head:
+                self.aux_next_opp_discard_head = nn.Linear(c.d_model, 1)  # [B, 27]
+                self.aux_next_opp_claim_head = nn.Linear(c.d_model, 1)    # [B, 27]
+                self.aux_next_opp_win_head = nn.Linear(c.d_model * 2, 1)  # [B, 1]
+            else:
+                self.aux_next_opp_discard_head = None
+                self.aux_next_opp_claim_head = None
+                self.aux_next_opp_win_head = None
         else:
             self.aux_dealin_head = None
             self.aux_tile_loc_head = None
@@ -247,6 +269,9 @@ class TileSeqNet(nn.Module):
             self.aux_opp_pure_head = None
             self.aux_pong_trap_head = None
             self.aux_big_dealin_head = None
+            self.aux_next_opp_discard_head = None
+            self.aux_next_opp_claim_head = None
+            self.aux_next_opp_win_head = None
 
     def _encode_sequence_full(
         self, seq_tiles: torch.Tensor, seq_meta: torch.Tensor
@@ -388,6 +413,18 @@ class TileSeqNet(nn.Module):
         bsz = h.shape[0]
         pong_trap_logits = self.aux_pong_trap_head(h).squeeze(-1) if self.aux_pong_trap_head is not None else None
         big_dealin_logits = self.aux_big_dealin_head(h).squeeze(-1) if self.aux_big_dealin_head is not None else None
+        next_opp_logits = (
+            torch.cat(
+                [
+                    self.aux_next_opp_discard_head(h).squeeze(-1),
+                    self.aux_next_opp_claim_head(h).squeeze(-1),
+                    self.aux_next_opp_win_head(g),
+                ],
+                dim=-1,
+            )
+            if self.aux_next_opp_discard_head is not None
+            else None
+        )
         return (
             TileSeqAuxOutput(
                 policy_logits=policy_logits,
@@ -398,6 +435,7 @@ class TileSeqNet(nn.Module):
                 opp_pure_logits=self.aux_opp_pure_head(g).view(bsz, 3, 3),
                 pong_trap_logits=pong_trap_logits,
                 big_dealin_logits=big_dealin_logits,
+                next_opp_logits=next_opp_logits,
             ),
             g,
         )
@@ -421,6 +459,18 @@ class TileSeqNet(nn.Module):
         opp_pure_logits = self.aux_opp_pure_head(g).view(bsz, 3, 3)            # [B, 3, 3]
         pong_trap_logits = self.aux_pong_trap_head(h).squeeze(-1) if self.aux_pong_trap_head is not None else None
         big_dealin_logits = self.aux_big_dealin_head(h).squeeze(-1) if self.aux_big_dealin_head is not None else None
+        next_opp_logits = (
+            torch.cat(
+                [
+                    self.aux_next_opp_discard_head(h).squeeze(-1),
+                    self.aux_next_opp_claim_head(h).squeeze(-1),
+                    self.aux_next_opp_win_head(g),
+                ],
+                dim=-1,
+            )
+            if self.aux_next_opp_discard_head is not None
+            else None
+        )
         return TileSeqAuxOutput(
             policy_logits=policy_logits,
             value=value,
@@ -430,6 +480,7 @@ class TileSeqNet(nn.Module):
             opp_pure_logits=opp_pure_logits,
             pong_trap_logits=pong_trap_logits,
             big_dealin_logits=big_dealin_logits,
+            next_opp_logits=next_opp_logits,
         )
 
     @torch.no_grad()
@@ -454,4 +505,82 @@ class TileSeqNet(nn.Module):
             res["pong_trap_prob"] = torch.sigmoid(out.pong_trap_logits)
         if out.big_dealin_logits is not None:
             res["big_dealin_prob"] = torch.sigmoid(out.big_dealin_logits)
+        if out.next_opp_logits is not None:
+            res["next_opp_prob"] = torch.softmax(out.next_opp_logits, dim=-1)
         return res
+
+
+def transplant_weights_into_model(
+    model: TileSeqNet,
+    src_sd: dict[str, torch.Tensor],
+) -> dict[str, int]:
+    """Transplant matching weights from a prior v7/v8 checkpoint into `model`.
+
+    Supports both exact same-schema transplantation (Gen2->Gen3, Gen3->Gen4) AND
+    zero-expanded input-column transplantation (`encoder.v7 -> encoder.v8`):
+    - `ctx_proj.0.weight`: copies 48 global + d_seq columns, zero-inits 8 new room-rule columns.
+    - `seq_in.0.weight`:   copies 64 tile-emb + 4 seat + 3 tail columns, zero-inits 7 new event-kind columns.
+    - `seq_pos_emb`:       copies 0..72 positions, keeps small init on 72..128.
+    """
+    dst_sd = model.state_dict()
+    copied = 0
+    expanded = 0
+    new_keys = 0
+    for k, dst_t in dst_sd.items():
+        src_t = src_sd.get(k)
+        if src_t is None:
+            new_keys += 1
+            continue
+        if src_t.shape == dst_t.shape:
+            dst_sd[k] = src_t.to(dtype=dst_t.dtype, device=dst_t.device).clone()
+            copied += 1
+            continue
+        # Zero-column expansion for v7 -> v8 input projections
+        if (
+            k == "ctx_proj.0.weight"
+            and src_t.ndim == 2
+            and dst_t.ndim == 2
+            and src_t.shape[0] == dst_t.shape[0]
+            and src_t.shape[1] == V7_GLOBAL_DIM + model.config.d_seq
+            and dst_t.shape[1] == V8_GLOBAL_DIM + model.config.d_seq
+        ):
+            w = torch.zeros_like(dst_t)
+            st = src_t.to(dtype=dst_t.dtype, device=dst_t.device)
+            w[:, :V7_GLOBAL_DIM] = st[:, :V7_GLOBAL_DIM]
+            w[:, V8_GLOBAL_DIM:] = st[:, V7_GLOBAL_DIM:]
+            dst_sd[k] = w
+            expanded += 1
+            continue
+        if (
+            k == "seq_in.0.weight"
+            and src_t.ndim == 2
+            and dst_t.ndim == 2
+            and src_t.shape[0] == dst_t.shape[0]
+            and src_t.shape[1] == 64 + V7_SEQ_META_DIM
+            and dst_t.shape[1] == 64 + V8_SEQ_META_DIM
+        ):
+            w = torch.zeros_like(dst_t)
+            st = src_t.to(dtype=dst_t.dtype, device=dst_t.device)
+            w[:, :68] = st[:, :68]       # 64 tile emb + 4 relative seat
+            w[:, 75:78] = st[:, 68:71]   # tsumogiri + after_meld + norm_turn
+            dst_sd[k] = w
+            expanded += 1
+            continue
+        if (
+            k == "seq_pos_emb"
+            and src_t.ndim == 3
+            and dst_t.ndim == 3
+            and src_t.shape[2] == dst_t.shape[2]
+            and src_t.shape[1] < dst_t.shape[1]
+        ):
+            w = dst_t.clone()
+            w[:, : src_t.shape[1], :] = src_t.to(dtype=dst_t.dtype, device=dst_t.device)
+            dst_sd[k] = w
+            expanded += 1
+            continue
+        raise RuntimeError(
+            f"Incompatible tensor shape for key '{k}': src={tuple(src_t.shape)} vs dst={tuple(dst_t.shape)}"
+        )
+
+    model.load_state_dict(dst_sd, strict=True)
+    return {"copied": copied, "expanded": expanded, "new_keys": new_keys}

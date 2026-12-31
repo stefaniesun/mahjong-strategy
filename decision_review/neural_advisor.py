@@ -17,7 +17,8 @@ from engine.actions import Action
 from engine.tiles import SUITS
 from play.ai import DEFAULT_V7_PPO
 from policies.tile_seq_policy import (
-     encode_v7_from_game,
+    encode_v7_from_game,
+    encode_v8_from_game,
     engine_action_to_index,
     load_tile_seq_model,
 )
@@ -91,9 +92,11 @@ class NeuralGen2Advisor:
         if not self.available or engine_state.finished:
             return {"available": False}
 
-        # Encode strictly public + viewer-own-hand V7 features
+        # Encode strictly public + viewer-own-hand V7/V8 features matching checkpoint schema
         enc_actions = list(legal_actions)
-        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = encode_v7_from_game(
+        is_v8 = bool(self.ppo_model is not None and self.ppo_model.config.is_v8)
+        enc_fn = encode_v8_from_game if is_v8 else encode_v7_from_game
+        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = enc_fn(
             engine_state, recorder, viewer, enc_actions
         )
         tile_obs = torch.from_numpy(tile_np).unsqueeze(0).to(self.device)

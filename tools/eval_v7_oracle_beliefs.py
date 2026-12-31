@@ -34,7 +34,7 @@ from decision_core.types import PublicEvent
 from engine.config import active_rule_config
 from engine.game import Game
 from play.session import next_actor
-from policies.tile_seq_policy import encode_v7_from_game, load_tile_seq_model
+from policies.tile_seq_policy import encode_v7_from_game, encode_v8_from_game, load_tile_seq_model
 from tools.generate_v7_sl_data import extract_gen4_oracle_labels, extract_oracle_labels
 
 
@@ -133,8 +133,9 @@ def evaluate_beliefs(
                 o_dealin, o_loc, o_tenpai, o_pure, o_active = extract_oracle_labels(st, actor)
                 o_pt, o_bd = extract_gen4_oracle_labels(st, actor, cfg) if has_gen4 else (None, None)
 
-                # 1) Neural predictions (pure public v7 tensors)
-                t_o, g_o, st_o, sm_o, _ = encode_v7_from_game(st, rec, actor, legal)
+                # 1) Neural predictions (pure public v7/v8 tensors matching checkpoint schema)
+                enc_fn = encode_v8_from_game if model.config.is_v8 else encode_v7_from_game
+                t_o, g_o, st_o, sm_o, _ = enc_fn(st, rec, actor, legal)
                 bel = model.predict_beliefs(
                     torch.from_numpy(t_o).unsqueeze(0).to(device),
                     torch.from_numpy(g_o).unsqueeze(0).to(device),

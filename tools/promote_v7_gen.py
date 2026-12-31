@@ -831,6 +831,16 @@ def _cmd_neural(args: argparse.Namespace) -> None:
     device = _select_device(args.device)
     use_amp, amp_dtype = _amp_settings(device, args.no_amp)
     cfg = active_rule_config()
+    if args.max_fan is not None or args.self_draw_mode is not None:
+        if args.registry and args.gen_id:
+            raise ValueError("Custom --max-fan/--self-draw-mode is analysis-only and cannot write formal registry entries")
+        from dataclasses import replace
+
+        cfg = replace(
+            cfg,
+            max_fan=args.max_fan if args.max_fan is not None else cfg.max_fan,
+            self_draw_mode=args.self_draw_mode if args.self_draw_mode is not None else cfg.self_draw_mode,
+        )
 
     cand_sha = file_sha256(args.candidate)
     champ_sha = file_sha256(args.champion)
@@ -1280,6 +1290,8 @@ def main() -> None:
     p_neu.add_argument("--min-lcb", type=float, default=0.0, help="Require score - ci95 > min_lcb")
     p_neu.add_argument("--device", type=str, default="auto")
     p_neu.add_argument("--no-amp", action="store_true")
+    p_neu.add_argument("--max-fan", type=int, default=None, help="Optional analysis-only max_fan override (e.g. 4)")
+    p_neu.add_argument("--self-draw-mode", type=str, choices=["add_di", "add_fan"], default=None)
     p_neu.add_argument("--gen-id", type=str, default=None)
     p_neu.add_argument("--registry", type=Path, default=None)
     p_neu.add_argument(

@@ -32,7 +32,11 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from learning.models.tile_seq_net import TileSeqNet, TileSeqNetConfig
+from learning.models.tile_seq_net import (
+    TileSeqNet,
+    TileSeqNetConfig,
+    transplant_weights_into_model,
+)
 
 PHASE_NAMES = ("swap", "void", "discard", "response")
 
@@ -77,6 +81,7 @@ def _load_shard(path: Path) -> dict[str, np.ndarray]:
             "action_idx": data["action_idx"],
             "final_score": data["final_score"],
             "phase_id": data["phase_id"] if "phase_id" in data.files else np.full(len(data["action_idx"]), 2, dtype=np.uint8),
+            "policy_mask": data["policy_mask"] if "policy_mask" in data.files else np.ones(len(data["action_idx"]), dtype=np.uint8),
         }
         if "oracle_dealin" in data.files:
             out["oracle_dealin"] = data["oracle_dealin"]
@@ -87,17 +92,29 @@ def _load_shard(path: Path) -> dict[str, np.ndarray]:
             if "oracle_pong_trap" in data.files and "oracle_big_dealin" in data.files:
                 out["oracle_pong_trap"] = data["oracle_pong_trap"]
                 out["oracle_big_dealin"] = data["oracle_big_dealin"]
+            if "oracle_next_opp_act" in data.files:
+                out["oracle_next_opp_act"] = data["oracle_next_opp_act"]
         return out
 
 
-def _shard_has_oracle(path: Path) -> bool:
+def _shard_schema(path: Path) -> dict:
     with np.load(path) as data:
-        return "oracle_dealin" in data.files
+        return {
+            "global_dim": int(data["global_obs"].shape[-1]),
+            "seq_len": int(data["seq_tiles"].shape[-1]),
+            "seq_meta_dim": int(data["seq_meta"].shape[-1]),
+            "has_oracle": "oracle_dealin" in data.files,
+            "has_gen4_oracle": "oracle_pong_trap" in data.files and "oracle_big_dealin" in data.files,
+            "has_next_opp": "oracle_next_opp_act" in data.files,
+        }
+
+
+def _shard_has_oracle(path: Path) -> bool:
+    return bool(_shard_schema(path)["has_oracle"])
 
 
 def _shard_has_gen4_oracle(path: Path) -> bool:
-    with np.load(path) as data:
-        return "oracle_pong_trap" in data.files and "oracle_big_dealin" in data.files
+    return bool(_shard_schema(path)["has_gen4_oracle"])
 
 
 def _iter_shard_batches(
@@ -125,6 +142,11 @@ def _iter_shard_batches(
             if "oracle_pong_trap" in shard and "oracle_big_dealin" in shard:
                 items.append(torch.from_numpy(shard["oracle_pong_trap"][sl].astype(np.float32)))
                 items.append(torch.from_numpy(shard["oracle_big_dealin"][sl].astype(np.float32)))
+            else:
+                items.append(torch.zeros((len(sl), 27), dtype=torch.float32))
+                items.append(torch.zeros((len(sl), 27), dtype=torch.float32))
+            if "oracle_next_opp_act" in shard:
+                items.append(torch.from_numpy(shard["oracle_next_opp_act"][sl].astype(np.int64)))
             oracle_batch = tuple(items)
         yield (
             torch.from_numpy(shard["tile_obs"][sl].astype(np.float32)),
@@ -135,6 +157,7 @@ def _iter_shard_batches(
             torch.from_numpy(shard["action_idx"][sl].astype(np.int64)),
             torch.from_numpy(shard["final_score"][sl].astype(np.float32) / 10.0),
             shard["phase_id"][sl],
+            torch.from_numpy(shard["policy_mask"][sl].astype(np.bool_)),
             oracle_batch,
         )
 
@@ -150,9 +173,11 @@ def _compute_aux_loss(
     w_pure: float,
     w_pong_trap: float = 0.0,
     w_big_dealin: float = 0.0,
+    w_next_opp: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     o_dealin, o_loc, o_tenpai, o_pure, o_active = oracle_tensors[:5]
     has_gen4 = len(oracle_tensors) >= 7
+    has_next_opp = len(oracle_tensors) >= 8
     zero = out.policy_logits.new_zeros(())
     play_mask = ph_t >= 2
     discard_mask = ph_t == 2
@@ -217,6 +242,16 @@ def _compute_aux_loss(
         )
         aux_total = aux_total + w_big_dealin * l_bd
         parts["big_dealin"] = float(l_bd.item())
+    if has_next_opp and getattr(out, "next_opp_logits", None) is not None and w_next_opp > 0.0:
+        o_no = oracle_tensors[7].long()
+        valid_no = play_mask & (o_no >= 0)
+        l_no = (
+            F.cross_entropy(out.next_opp_logits[valid_no], o_no[valid_no])
+            if valid_no.any()
+            else zero
+        )
+        aux_total = aux_total + w_next_opp * l_no
+        parts["next_opp"] = float(l_no.item())
 
     return aux_total, parts
 
@@ -237,6 +272,7 @@ def _evaluate(
     w_pure: float = 0.5,
     w_pong_trap: float = 0.0,
     w_big_dealin: float = 0.0,
+    w_next_opp: float = 0.0,
 ) -> dict:
     model.eval()
     rng = np.random.default_rng(0)
@@ -265,11 +301,13 @@ def _evaluate(
     pong_trap_brier = 0.0
     big_dealin_n = 0
     big_dealin_brier = 0.0
+    next_opp_n = 0
+    next_opp_correct = 0
     use_aux = bool(model.config.enable_aux_heads and aux_weight > 0.0)
 
     for sp in val_shards:
         shard = _load_shard(sp)
-        for tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, oracle_b in _iter_shard_batches(
+        for tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, pol_m, oracle_b in _iter_shard_batches(
             shard, batch_size, shuffle=False, rng=rng
         ):
             tile_obs = tile_obs.to(device, non_blocking=True)
@@ -279,43 +317,46 @@ def _evaluate(
             mask = mask.to(device, non_blocking=True)
             act = act.to(device, non_blocking=True)
             val_t = val_t.to(device, non_blocking=True)
+            pol_m = pol_m.to(device, non_blocking=True)
             ph_t = torch.from_numpy(ph.astype(np.int64)).to(device, non_blocking=True)
             oracle_t = tuple(x.to(device, non_blocking=True) for x in oracle_b) if (use_aux and oracle_b is not None) else None
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 if use_aux and oracle_t is not None:
                     out = model.forward_with_aux(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
-                    ploss = F.cross_entropy(out.policy_logits, act)
-                    vloss = F.smooth_l1_loss(out.value, val_t)
+                    ploss = F.cross_entropy(out.policy_logits[pol_m], act[pol_m]) if pol_m.any() else out.policy_logits.new_zeros(())
+                    vloss = F.smooth_l1_loss(out.value[pol_m], val_t[pol_m]) if pol_m.any() else out.value.new_zeros(())
                     auxloss, _ = _compute_aux_loss(
                         out, ph_t, oracle_t,
                         w_dealin=w_dealin, w_loc=w_loc, w_tenpai=w_tenpai, w_pure=w_pure,
-                        w_pong_trap=w_pong_trap, w_big_dealin=w_big_dealin,
+                        w_pong_trap=w_pong_trap, w_big_dealin=w_big_dealin, w_next_opp=w_next_opp,
                     )
                     loss = ploss + value_weight * vloss + aux_weight * auxloss
                 else:
                     out = model(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
-                    ploss = F.cross_entropy(out.policy_logits, act)
-                    vloss = F.smooth_l1_loss(out.value, val_t)
+                    ploss = F.cross_entropy(out.policy_logits[pol_m], act[pol_m]) if pol_m.any() else out.policy_logits.new_zeros(())
+                    vloss = F.smooth_l1_loss(out.value[pol_m], val_t[pol_m]) if pol_m.any() else out.value.new_zeros(())
                     auxloss = ploss.new_zeros(())
                     loss = ploss + value_weight * vloss
 
-            bsz = act.shape[0]
-            preds = out.policy_logits.argmax(dim=-1)
-            corr = (preds == act).cpu().numpy()
-            total_n += bsz
-            total_loss += float(loss.item()) * bsz
-            total_ploss += float(ploss.item()) * bsz
-            total_vloss += float(vloss.item()) * bsz
-            total_auxloss += float(auxloss.item()) * bsz
-            total_vmae += float((out.value - val_t).abs().sum().item())
-            total_correct += int(corr.sum())
-            for p_id in range(4):
-                m_ph = ph == p_id
-                cnt = int(m_ph.sum())
-                if cnt:
-                    phase_total[p_id] += cnt
-                    phase_correct[p_id] += int(corr[m_ph].sum())
+            bsz = int(pol_m.sum().item())
+            if bsz > 0:
+                preds = out.policy_logits[pol_m].argmax(dim=-1)
+                corr = (preds == act[pol_m]).cpu().numpy()
+                ph_pol = ph[pol_m.cpu().numpy()]
+                total_n += bsz
+                total_loss += float(loss.item()) * bsz
+                total_ploss += float(ploss.item()) * bsz
+                total_vloss += float(vloss.item()) * bsz
+                total_auxloss += float(auxloss.item()) * bsz
+                total_vmae += float((out.value[pol_m] - val_t[pol_m]).abs().sum().item())
+                total_correct += int(corr.sum())
+                for p_id in range(4):
+                    m_ph = ph_pol == p_id
+                    cnt = int(m_ph.sum())
+                    if cnt:
+                        phase_total[p_id] += cnt
+                        phase_correct[p_id] += int(corr[m_ph].sum())
 
             if use_aux and oracle_t is not None:
                 o_dealin, o_loc, o_tenpai, o_pure, o_active = oracle_t[:5]
@@ -332,11 +373,18 @@ def _evaluate(
                         ypt = oracle_t[5][discard_mask].float()
                         pong_trap_n += int(ypt.numel())
                         pong_trap_brier += float(((ppt - ypt) ** 2).sum().item())
-                    if len(oracle_t) >= 7 and out.big_dealin_logits is not None:
+                    if len(oracle_t) >= 7 and out.big_dealin_logits is not None and w_big_dealin > 0.0:
                         pbd = torch.sigmoid(out.big_dealin_logits[discard_mask].float())
                         ybd = oracle_t[6][discard_mask].float()
                         big_dealin_n += int(ybd.numel())
                         big_dealin_brier += float(((pbd - ybd) ** 2).sum().item())
+                if len(oracle_t) >= 8 and out.next_opp_logits is not None and w_next_opp > 0.0:
+                    yno = oracle_t[7].long()
+                    vno = play_mask & (yno >= 0)
+                    if vno.any():
+                        pno = out.next_opp_logits[vno].argmax(dim=-1)
+                        next_opp_n += int(vno.sum().item())
+                        next_opp_correct += int((pno == yno[vno]).sum().item())
                 unseen_sum = o_loc.sum(dim=-1)
                 loc_mask = play_mask.unsqueeze(-1) & (unseen_sum > 0.5)
                 if loc_mask.any():
@@ -382,16 +430,18 @@ def _evaluate(
             "pure_brier": round(pure_brier / max(1, pure_n), 5) if pure_n else None,
             "pong_trap_brier": round(pong_trap_brier / max(1, pong_trap_n), 5) if pong_trap_n else None,
             "big_dealin_brier": round(big_dealin_brier / max(1, big_dealin_n), 5) if big_dealin_n else None,
+            "next_opp_acc": round(next_opp_correct / max(1, next_opp_n), 4) if next_opp_n else None,
         }
     return res
 
 
 def _save_model_checkpoint(path: Path, model: TileSeqNet, epoch: int, val_metrics: dict, extra: dict) -> None:
     tmp = path.with_suffix(".tmp.pt")
+    enc_ver = "rust.encoder.v8" if model.config.is_v8 else "rust.encoder.v7"
     torch.save(
         {
             "architecture": "tile_seq_v7",
-            "encoder_version": "rust.encoder.v7",
+            "encoder_version": enc_ver,
             "model_config": model.config.to_dict(),
             "model_state_dict": model.state_dict(),
             "epoch": epoch,
@@ -420,10 +470,16 @@ def main() -> None:
     parser.add_argument("--w-pure", type=float, default=0.5)
     parser.add_argument("--w-pong-trap", type=float, default=0.5)
     parser.add_argument("--w-big-dealin", type=float, default=0.8)
+    parser.add_argument("--w-next-opp", type=float, default=0.35)
     parser.add_argument(
         "--enable-gen4-aux",
         action="store_true",
         help="Enable Gen4 Oracle auxiliary heads (pong_trap + big_dealin); requires shards built with --with-gen4-oracle",
+    )
+    parser.add_argument(
+        "--enable-next-opp",
+        action="store_true",
+        help="Enable V8 GPT-style next-opponent-action prediction head (55 classes); requires v8 shards",
     )
     parser.add_argument("--label-smoothing", type=float, default=0.0)
     parser.add_argument("--grad-clip", type=float, default=1.0)
@@ -475,12 +531,19 @@ def main() -> None:
     state_path = args.out / "latest_v7_sl_trainstate.pt"
     hist_path = args.out / "reports" / "v7_sl_history.json"
 
-    has_oracle = _shard_has_oracle(shards[0])
+    schema = _shard_schema(shards[0])
+    has_oracle = bool(schema["has_oracle"])
     enable_aux = bool(has_oracle and args.aux_weight > 0.0)
     enable_gen4_aux = bool(enable_aux and args.enable_gen4_aux)
-    if enable_gen4_aux and not _shard_has_gen4_oracle(shards[0]):
+    enable_next_opp = bool(enable_aux and args.enable_next_opp)
+    if enable_gen4_aux and not schema["has_gen4_oracle"]:
         raise ValueError("--enable-gen4-aux requires shards generated with --with-gen4-oracle")
+    if enable_next_opp and not schema["has_next_opp"]:
+        raise ValueError("--enable-next-opp requires v8 shards containing oracle_next_opp_act")
     cfg = TileSeqNetConfig(
+        global_dim=schema["global_dim"],
+        seq_len=schema["seq_len"],
+        seq_meta_dim=schema["seq_meta_dim"],
         d_model=args.d_model,
         d_seq=args.d_seq,
         conv_blocks=args.conv_blocks,
@@ -490,22 +553,16 @@ def main() -> None:
         enable_aux_heads=enable_aux,
         enable_cross_attn=args.enable_cross_attn,
         enable_gen4_aux_heads=enable_gen4_aux,
+        enable_next_opp_head=enable_next_opp,
     )
     model = TileSeqNet(cfg).to(device)
     if args.init_weights is not None and not (args.resume and state_path.is_file()):
         ck = torch.load(args.init_weights, map_location="cpu", weights_only=False)
         sd = ck["model_state_dict"]
-        incompat = model.load_state_dict(sd, strict=False)
-        allowed_prefixes = ("cross_history.", "aux_")
-        bad_miss = [k for k in incompat.missing_keys if not k.startswith(allowed_prefixes)]
-        bad_unexp = [k for k in incompat.unexpected_keys if not k.startswith(allowed_prefixes)]
-        if bad_miss or bad_unexp:
-            raise RuntimeError(
-                f"Incompatible --init-weights {args.init_weights}: missing={bad_miss}, unexpected={bad_unexp}"
-            )
+        stats = transplant_weights_into_model(model, sd)
         print(
             f"Transplanted weights from {args.init_weights} "
-            f"(new_layers={len(incompat.missing_keys)}, dropped={len(incompat.unexpected_keys)})",
+            f"(copied={stats['copied']}, expanded_v7_to_v8={stats['expanded']}, new_layers={stats['new_keys']})",
             flush=True,
         )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -559,7 +616,7 @@ def main() -> None:
 
         for sp in order:
             shard = _load_shard(sp)
-            for tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, oracle_b in _iter_shard_batches(
+            for tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, pol_m, oracle_b in _iter_shard_batches(
                 shard, args.batch_size, shuffle=True, rng=rng
             ):
                 tile_obs = tile_obs.to(device, non_blocking=True)
@@ -569,6 +626,7 @@ def main() -> None:
                 mask = mask.to(device, non_blocking=True)
                 act = act.to(device, non_blocking=True)
                 val_t = val_t.to(device, non_blocking=True)
+                pol_m = pol_m.to(device, non_blocking=True)
                 ph_t = torch.from_numpy(ph.astype(np.int64)).to(device, non_blocking=True)
                 oracle_t = (
                     tuple(x.to(device, non_blocking=True) for x in oracle_b)
@@ -580,19 +638,36 @@ def main() -> None:
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     if enable_aux and oracle_t is not None:
                         out = model.forward_with_aux(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
-                        ploss = F.cross_entropy(out.policy_logits, act, label_smoothing=args.label_smoothing)
-                        vloss = F.smooth_l1_loss(out.value, val_t)
+                        ploss = (
+                            F.cross_entropy(out.policy_logits[pol_m], act[pol_m], label_smoothing=args.label_smoothing)
+                            if pol_m.any()
+                            else out.policy_logits.new_zeros(())
+                        )
+                        vloss = (
+                            F.smooth_l1_loss(out.value[pol_m], val_t[pol_m])
+                            if pol_m.any()
+                            else out.value.new_zeros(())
+                        )
                         auxloss, _ = _compute_aux_loss(
                             out, ph_t, oracle_t,
                             w_dealin=args.w_dealin, w_loc=args.w_loc, w_tenpai=args.w_tenpai, w_pure=args.w_pure,
                             w_pong_trap=args.w_pong_trap if enable_gen4_aux else 0.0,
                             w_big_dealin=args.w_big_dealin if enable_gen4_aux else 0.0,
+                            w_next_opp=args.w_next_opp if enable_next_opp else 0.0,
                         )
                         loss = ploss + args.value_weight * vloss + args.aux_weight * auxloss
                     else:
                         out = model(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
-                        ploss = F.cross_entropy(out.policy_logits, act, label_smoothing=args.label_smoothing)
-                        vloss = F.smooth_l1_loss(out.value, val_t)
+                        ploss = (
+                            F.cross_entropy(out.policy_logits[pol_m], act[pol_m], label_smoothing=args.label_smoothing)
+                            if pol_m.any()
+                            else out.policy_logits.new_zeros(())
+                        )
+                        vloss = (
+                            F.smooth_l1_loss(out.value[pol_m], val_t[pol_m])
+                            if pol_m.any()
+                            else out.value.new_zeros(())
+                        )
                         auxloss = ploss.new_zeros(())
                         loss = ploss + args.value_weight * vloss
 
@@ -602,13 +677,14 @@ def main() -> None:
                 scaler.step(optimizer)
                 scaler.update()
 
-                bsz = act.shape[0]
-                tr_n += bsz
-                tr_loss += float(loss.item()) * bsz
-                tr_ploss += float(ploss.item()) * bsz
-                tr_vloss += float(vloss.item()) * bsz
-                tr_auxloss += float(auxloss.item()) * bsz
-                tr_correct += int((out.policy_logits.argmax(dim=-1) == act).sum().item())
+                bsz = int(pol_m.sum().item())
+                if bsz > 0:
+                    tr_n += bsz
+                    tr_loss += float(loss.item()) * bsz
+                    tr_ploss += float(ploss.item()) * bsz
+                    tr_vloss += float(vloss.item()) * bsz
+                    tr_auxloss += float(auxloss.item()) * bsz
+                    tr_correct += int((out.policy_logits[pol_m].argmax(dim=-1) == act[pol_m]).sum().item())
 
         val_m = _evaluate(
             model,
@@ -625,6 +701,7 @@ def main() -> None:
             w_pure=args.w_pure,
             w_pong_trap=args.w_pong_trap if enable_gen4_aux else 0.0,
             w_big_dealin=args.w_big_dealin if enable_gen4_aux else 0.0,
+            w_next_opp=args.w_next_opp if enable_next_opp else 0.0,
         )
         elapsed = time.time() - t0
         tr_acc = tr_correct / max(1, tr_n)
@@ -676,7 +753,9 @@ def main() -> None:
             om = val_m["oracle"]
             g4_str = ""
             if om.get("pong_trap_brier") is not None and om.get("big_dealin_brier") is not None:
-                g4_str = f" ptBr={om['pong_trap_brier']:.4f} bdBr={om['big_dealin_brier']:.4f}"
+                g4_str += f" ptBr={om['pong_trap_brier']:.4f} bdBr={om['big_dealin_brier']:.4f}"
+            if om.get("next_opp_acc") is not None:
+                g4_str += f" noAcc={om['next_opp_acc']:.3f}"
             aux_str = (
                 f" | aux(dBr={om['dealin_brier']:.4f} wBr={om['wall_brier']:.4f} "
                 f"tpAcc={om['tenpai_acc']:.3f} pBr={om['pure_brier']:.4f}{g4_str})"

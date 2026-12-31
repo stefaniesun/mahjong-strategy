@@ -30,6 +30,18 @@ class PublicRecorder:
         self.events: list[dict] = []
         self.after_meld_turn: list[bool] = [False] * 4
         self.discard_events: list[tuple[int, int, bool, bool, int]] = []  # (seat, tile_idx, tsumogiri, after_meld, turn_idx)
+        # Full public action script for encoder.v8: (seat, tile_idx_or_27, kind_id, tsumogiri, after_meld, seq_idx)
+        self.action_events: list[tuple[int, int, int, bool, bool, int]] = []
+
+    def _push_action_event(
+        self,
+        seat: int,
+        tile_idx: int,
+        kind_id: int,
+        tsumogiri: bool = False,
+        after_meld: bool = False,
+    ) -> None:
+        self.action_events.append((seat, tile_idx, kind_id, tsumogiri, after_meld, len(self.action_events)))
 
     def step(self, player: int, action: Action) -> None:
         state = self.game.state
@@ -62,7 +74,9 @@ class PublicRecorder:
         if kind is ActionKind.DISCARD and action.tile is not None:
             t_str = tile_to_str(action.tile)
             turn_idx = min(len(self.discard_events), 255)
-            self.discard_events.append((player, action.tile.index, was_tsumogiri, self.after_meld_turn[player], turn_idx))
+            was_after_meld = self.after_meld_turn[player]
+            self.discard_events.append((player, action.tile.index, was_tsumogiri, was_after_meld, turn_idx))
+            self._push_action_event(player, action.tile.index, 0, was_tsumogiri, was_after_meld)
             self.after_meld_turn[player] = False
             self.discards[player].append(t_str)
             self.discard_tsumogiri[player].append(was_tsumogiri)
@@ -84,22 +98,33 @@ class PublicRecorder:
             self.after_meld_turn[player] = True
             self.passed_since_tedashi[player].clear()
             self.cannot_win_since_tedashi[player].clear()
+            self._push_action_event(player, action.tile.index, 1)
             self.events.append({"type": "pong", "seat": player, "tile": tile_to_str(action.tile)})
         elif kind is ActionKind.KONG and action.tile is not None:
             self.passed_since_tedashi[player].clear()
             self.cannot_win_since_tedashi[player].clear()
+            k_id = (
+                2 if action.kong_kind is GangKind.EXPOSED
+                else (3 if action.kong_kind is GangKind.CONCEALED else 4)
+            )
+            self._push_action_event(player, action.tile.index, k_id)
             self.events.append(
                 {"type": "kong", "seat": player, "tile": tile_to_str(action.tile), "kong_kind": action.kong_kind.value if action.kong_kind else None}
             )
         elif kind is ActionKind.WIN and pending is not None:
             self.wins.append(WinRecord(player, tile_to_str(pending.tile), False, pending.discarder))
+            self._push_action_event(player, pending.tile.index, 5)
             self.events.append({"type": "win", "seat": player, "tile": tile_to_str(pending.tile), "from": pending.discarder})
         elif kind is ActionKind.ROB_KONG_WIN and rob is not None:
             self.wins.append(WinRecord(player, tile_to_str(rob.tile), False, rob.kong_player, robbing_kong=True))
+            self._push_action_event(player, rob.tile.index, 5)
             self.events.append({"type": "rob_kong_win", "seat": player, "tile": tile_to_str(rob.tile), "from": rob.kong_player})
         elif kind is ActionKind.SELF_WIN:
             tile = self.last_drawn[player] if self.drew_since_meld[player] else None
             self.wins.append(WinRecord(player, tile, True, None))
+            win_rec = state.win_records[player]
+            t_idx = win_rec.tile.index if (win_rec is not None and win_rec.tile is not None) else 27
+            self._push_action_event(player, t_idx, 6)
             self.events.append({"type": "self_win", "seat": player, "tile": tile})
 
         if wall_top is not None and len(state.wall) == wall_before - 1:
