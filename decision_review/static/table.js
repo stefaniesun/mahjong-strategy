@@ -200,9 +200,8 @@ function safetyForCandidate(c) {
       prob = 0;
       source = "全员未听";
     } else if (nnProb !== null) {
-      const blended = 0.65 * nnProb + 0.35 * ruleProb;
-      prob = Math.max(blended, 0.82 * Math.max(nnProb, ruleProb));
-      source = "NN+规则校准";
+      prob = nnProb;
+      source = `${nn?.gen_tag || "Gen3"} 读牌网`;
     }
   }
   prob = Math.max(0, Math.min(1, Number(prob) || 0));
@@ -346,8 +345,19 @@ async function request(url, payload) {
   if (!res.ok) throw Error(typeof data.detail==="string"?data.detail:"请求未成功，请重新同步");
   return data;
 }
+let adviceMode = "nn";
+try {
+  const savedMode = localStorage.getItem("mj.advice_mode.v1");
+  if (savedMode === "nn" || savedMode === "rule") adviceMode = savedMode;
+} catch {}
 const byId = id => candidates.find(c=>c.action_id===id);
-const topPick = () => byId(ctx.recommended_action_ids[0]);
+const ruleTopPick = () => byId(ctx.recommended_action_ids[0]);
+const nnTopPick = () => {
+  const id = nnAdvisor()?.recommended_action_id;
+  return id != null ? byId(id) : null;
+};
+const usingNNPrimary = () => adviceMode === "nn" && Boolean(nnTopPick());
+const topPick = () => (usingNNPrimary() ? nnTopPick() : ruleTopPick()) || ruleTopPick();
 const sameTiles = (a,b) => [...a].sort().join() === [...b].sort().join();
 function chosenCandidate() {
   const codes=selected.map(codeAt);

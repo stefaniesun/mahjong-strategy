@@ -44,8 +44,8 @@ function safetyPill(c, withPrefix=false) {
 function safetyMeter(c) {
   const s = safetyForCandidate(c);
   if (!s) return "";
-  const sub = typeof s.nnProb === "number" && s.source === "NN+规则校准"
-    ? `NN ${pct(s.nnProb,1)} · 规则 ${pct(s.ruleProb,1)}`
+  const sub = typeof s.nnProb === "number" && s.source !== "尾局精确" && s.source !== "全员未听"
+    ? `${s.source} ${pct(s.nnProb,1)} · 规则参考 ${pct(s.ruleProb,1)}`
     : `${s.source} ${pct(s.prob,1)}`;
   return `<div class="safe-meter">
     <div class="safe-meter-head"><span>点炮风险 <small>${esc(sub)}</small></span><strong style="color:${s.colors.text}">${s.score} / 100 · ${s.label}</strong></div>
@@ -154,7 +154,13 @@ function actionTable() {
     return title("候选对比",swap && !replay?"点牌面预选":"按开局规则排序")+
       grid(head,rows.slice(0,4))+(rows.length>4?`<details><summary>其余 ${rows.length-4} 种选择</summary>${grid(head,rows.slice(4))}</details>`:"");
   }
-  const ranked=ctx.recommended_action_ids.filter(id=>byId(id)?.action.kind==="discard");
+  const rankedRaw=ctx.recommended_action_ids.filter(id=>byId(id)?.action.kind==="discard");
+  const tp=topPick();
+  const ranked=(tp?.action.kind==="discard" && !rankedRaw.includes(tp.action_id))
+    ? [tp.action_id, ...rankedRaw]
+    : (tp?.action.kind==="discard" && rankedRaw[0]!==tp.action_id)
+      ? [tp.action_id, ...rankedRaw.filter(id=>id!==tp.action_id)]
+      : rankedRaw;
   const discards=candidates.filter(c=>c.action.kind==="discard");
   if (!discards.length) return "";
   const first=ranked.map(byId);
@@ -191,16 +197,54 @@ function actionTable() {
     (others.length?`<details><summary>${ranked.length?"其余":"全部"} ${others.length} 种弃牌 · ${scored?"按战术分顺序":"按牌序"}</summary>${grid(head,others.map(row),"scores")}</details>`:"");
 }
 function adviceHero() {
-  const a=topPick()?.action;
+  const pick=topPick();
+  const a=pick?.action;
   const swap=view.phase==="swap_three";
   const special=candidates.filter(c=>!["discard","declare_void","swap_three"].includes(c.action.kind));
-  let heading,body,reason,select=false;
-  if (ctx.strategy && a) {
+  const nn=nnAdvisor();
+  const nnPick=nnTopPick();
+  const rulePick=ruleTopPick();
+  const nnPrimary=usingNNPrimary();
+  const gTag=esc(nn?.gen_tag || "Gen3");
+  const modeSwitch=nnPick
+    ? `<div class="advice-switch" role="group" aria-label="主推荐引擎">
+        <button type="button" data-advice-mode="nn" class="${nnPrimary?"on":""}">${gTag} 冠军${nnPrimary?" ✓":""}</button>
+        <button type="button" data-advice-mode="rule" class="${!nnPrimary?"on":""}">规则底座${!nnPrimary?" ✓":""}</button>
+      </div>`
+    : "";
+  let heading,body,reason,select=false,crossNote="";
+  if (nnPrimary && a) {
+    const discard=a.kind==="discard";
+    const nnTopProb=nn?.top_actions?.[0]?.prob;
+    const valTxt=typeof nn?.value_pts==="number"?` · 局面期望 ${signed(nn.value_pts.toFixed(2))} 分`:"";
+    heading=`${gTag} 冠军 · ${swap?"建议换出":a.kind==="declare_void"?"建议定缺":discard?"建议打出":"建议操作"}`;
+    body=swap?tiles(a.tiles):discard?tile(a.tile)+tileName(a.tile):label(a);
+    const probTxt=typeof nnTopProb==="number"?`冠军首选置信度 ${pct(nnTopProb,1)}${valTxt}。`:"";
+    if (discard) {
+      const sInfo=safetyForCandidate(pick);
+      const riskTxt=sInfo?`${sInfo.source}点炮 ${pct(sInfo.prob,1)}` : `点炮风险 ${pct(pick.defense.multi_ron_probability,2)}`;
+      const deadTxt=pick.hand_shape.post_shanten===0 && pick.hand_shape.useful_live_count===0?"（绝张死听，需靠后续换听）":"";
+      reason=`${probTxt}打出后 ${shanten(pick.hand_shape.post_shanten)}${deadTxt}，未见进张 ${pick.hand_shape.useful_live_count} 张，${riskTxt}。`;
+    } else if (ctx.strategy) {
+      reason=`${probTxt}${strategyReason(pick)}`;
+    } else {
+      reason=probTxt||"由神经网络冠军综合全桌信息直接推荐。";
+    }
+    select=swap||discard;
+    if (rulePick && rulePick.action_id!==pick.action_id) {
+      crossNote=`<div class="hero-cross diff">⚡ 与规则底座分歧：规则首选 <b>${label(rulePick.action)}</b>（可点右上角切换对照）</div>`;
+    } else if (rulePick) {
+      crossNote=`<div class="hero-cross ok">✓ 双核共识：${gTag} 冠军与规则底座一致首选 <b>${label(pick.action)}</b></div>`;
+    }
+  } else if (ctx.strategy && a) {
     const discard=a.kind==="discard";
     heading=swap?"建议换出":a.kind==="declare_void"?"建议定缺":discard?"建议打出":"建议操作";
     body=swap?tiles(a.tiles):discard?tile(a.tile)+tileName(a.tile):label(a);
-    reason=strategyReason(topPick());
+    reason=strategyReason(pick);
     select=swap||discard;
+    if (nnPick && nnPick.action_id!==pick.action_id) {
+      crossNote=`<div class="hero-cross diff">⚡ ${gTag} 冠军首选 <b>${label(nnPick.action)}</b>（${pct(nn?.top_actions?.[0]?.prob,1)}），点右上角可切回冠军优先</div>`;
+    }
   } else if (ctx.opening.length) {
     const alt=ctx.opening[0];
     heading=swap?"建议换出":"建议定缺";
@@ -217,13 +261,13 @@ function adviceHero() {
     const h=ctx.own_hand_structure;
     const clear=b.reasons.includes("clear_void_first");
     const priority=clear?`优先清缺。手里还有 ${h.void_tile_count} 张${suits[h.void_suit]}，${h.void_tile_count===1?"打出即可清完":"清完才能胡牌"}。`:route+"。";
-    reason=`${priority}打出后 ${shanten(topPick().hand_shape.post_shanten)}，未见进张 ${topPick().hand_shape.useful_live_count} 张，估计点炮风险 ${pct(topPick().defense.multi_ron_probability,2)}。`;
+    reason=`${priority}打出后 ${shanten(pick.hand_shape.post_shanten)}，未见进张 ${pick.hand_shape.useful_live_count} 张，估计点炮风险 ${pct(pick.defense.multi_ron_probability,2)}。`;
   } else {
     heading="待你判断";
     body=special.map(c=>label(c.action)).join(" / ");
     reason="底座目前只列出响应后果，尚未给出优先顺序。";
   }
-  const previewBtn=select&&!replay?`<button class="btn" data-preview="${topPick().action_id}">选中建议</button>`:"";
+  const previewBtn=select&&!replay?`<button class="btn" data-preview="${pick.action_id}">选中建议</button>`:"";
   const all=ctx.big_hand_assist.routes;
   const fast=all.find(x=>x.route==="ordinary_fast_win");
   const big=all.filter(x=>x!==fast).sort((x,y)=>y.score_value-x.score_value)[0];
@@ -233,8 +277,8 @@ function adviceHero() {
     const note=ext.terminal?"胡牌后离场":ext.pass_hu_lock?"过胡将受限":ext.requires_replacement_draw?"杠后补摸一张":c.action.kind==="pong"?"亮出一组，随后出牌":"放弃本次响应";
     return `<div class="line"><b>${label(c.action)}</b>${note}</div>`;
   }).join("");
-  const heroSafe=a?.kind==="discard"?safetyPill(topPick(),true):"";
-  return `<div class="hero"><b>${heading}</b><div class="line"><strong>${body}</strong>${heroSafe}${previewBtn}</div><p>${reason}</p>
+  const heroSafe=a?.kind==="discard"?safetyPill(pick,true):"";
+  return `<div class="hero ${nnPrimary?"nn-primary":""}"><div class="hero-top"><b>${heading}</b>${modeSwitch}</div><div class="line"><strong>${body}</strong>${heroSafe}${previewBtn}</div><p>${reason}</p>${crossNote}
     ${consequences?`<div class="extra">${consequences}</div>`:""}${routeLink}</div>
     <div id="comparison">${compareSelection()}</div>
     ${reviewChecks().slice(0,1).map(([tag,text])=>tag==="missing_feature"?"":`<button class="check" data-check="0">${text}${icon("flag")}</button>`).join("")}`;
@@ -260,6 +304,7 @@ function remainingPanel() {
   const own=[...view.hand,view.drawn];
   const rivers=view.seats.flatMap(s=>s.river);
   const melds=view.seats.flatMap(s=>s.melds.flatMap(m=>m.tiles));
+  const lockByTile=Object.fromEntries((nnAdvisor()?.wall_locks || []).map(x=>[x.tile,x]));
   const cells=ctx.tile_location.map(r=>{
     const count=tiles=>tiles.filter(code=>code===r.tile).length;
     const unseen=r.tile===added?0:r.unresolved_count;
@@ -267,6 +312,7 @@ function remainingPanel() {
     const heldInf=Math.min(unseen-heldSwap,count(allInferred));
     const held=heldSwap+heldInf;
     const left=unseen-held;
+    const lock=left>0 ? lockByTile[r.tile] : null;
     const tip=[tileName(r.tile)+" · 余 "+left+" 张"];
     const hand=count(own),river=count(rivers),meld=count(melds);
     const shown=4-unseen-hand-river-meld;
@@ -279,9 +325,11 @@ function remainingPanel() {
       const n=count(s.inferred_tiles);
       if (n) tip.push("反推已胡"+s.name+"必持 "+n+" 张");
     }
-    const state=left===0?"zero":left===1?"last":"";
+    if (lock) tip.push((lock.level==="exact"?"必在牌墙 100%：":"锁在牌墙 "+pct(lock.wall_prob,0)+"：")+lock.reason);
+    const state=left===0?"zero":lock?"wall-lock":left===1?"last":"";
+    const lockTag=lock?`<em class="rem-wall-tag" title="${esc(lock.reason)}">墙</em>`:"";
     return `<div class="rem-cell ${state}" data-remaining="${r.tile}" title="${esc(tip.join(" · "))}">
-      ${tile(r.tile)}<b>${left===0?(held?"锁绝":"绝"):left}</b></div>`;
+      ${lockTag}${tile(r.tile)}<b>${left===0?(held?"锁绝":"绝"):left}</b></div>`;
   });
   return title("已知余牌","含对手未知手牌 · 悬停看明细")+
     `<div class="rem-grid">${cells.join("")}</div>`;
@@ -298,6 +346,24 @@ function greedBannerHtml() {
 function haidiBanner() {
   if (view.phase!=="play" || view.finished || view.wall!==0) return "";
   return `<div class="haidi-banner"><div><span class="badge-haidi">海底最后一打</span> <b>牌墙已空（0 张）</b></div><p>本步点炮计海底捞月 <b>+1 番翻倍</b>，后续无摸牌进张，仅计保叫 / 查叫与避炮收益。</p></div>`;
+}
+function wallLockBanner() {
+  if (view.phase!=="play" || view.finished) return "";
+  const locks=nnAdvisor()?.wall_locks || [];
+  if (!locks.length) return "";
+  const rows=locks.map(x=>{
+    const tag=x.level==="exact"?"100% 必在墙":`${x.dead_isolated?"死孤在墙":"锁墙"} ${pct(x.wall_prob,0)}`;
+    const cls=x.level==="exact"?"exact":"near";
+    return `<div class="wall-lock-row">
+      <span class="wall-lock-tile">${tile(x.tile)}<b>${tileName(x.tile)}</b></span>
+      <span class="wall-lock-badge ${cls}">${tag}</span>
+      <small>${esc(x.reason)}</small>
+    </div>`;
+  }).join("");
+  return `<div class="wall-lock-banner">
+    <div class="wall-lock-head"><b>🔒 牌墙锁定推断</b><small>基于绝边死孤 / 已胡排除 / 定缺约束</small></div>
+    ${rows}
+  </div>`;
 }
 function unreadyBanner() {
   const e=ctx.endgame_enumeration;
@@ -573,7 +639,7 @@ function advicePanel() {
   if (view.automatic) {
     const note=view.seats[0].won?"你已胡牌，可以继续看牌或快进到结束。":"轮到你操作时，这里会显示本步建议。";
     return `<div class="hero"><b>${names[view.current]||"牌桌"} · ${phases[view.phase]}</b><p>${note}</p></div>`+
-      tenpaiMonitorPanel()+pureSuitMonitorPanel()+remainingPanel()+(view.phase==="play"?pressure()+routePanel():"");
+      tenpaiMonitorPanel()+pureSuitMonitorPanel()+wallLockBanner()+remainingPanel()+(view.phase==="play"?pressure()+routePanel():"");
   }
   if (view.finished) return `<div class="hero"><b>本局结算</b><div class="line"><strong>${signed(view.seats[0].score)} 分</strong></div>选择牌局记录中的任一步，可回看当时的手牌和建议。</div>`+
     title("四家得分")+grid(["玩家","牌型 / 胡牌","本局","累计"],view.seats.map(s=>[
@@ -586,7 +652,7 @@ function advicePanel() {
   const shape=title("我的牌型",h.tile_count+" 张暗牌")+metrics([["当前牌型",shanten(h.shanten)],["对子",h.pair_count+" 组"],["刻子",h.triplet_count+" 组"],["万 / 条 / 筒",h.suit_counts.join(" / ")]])+
     (h.ting_tiles.length?hint("听牌　"+list(h.ting_tiles)):"");
   const strategy=title("攻守判断",modes[s.recommended_mode])+metrics([["胡牌估计",pct(s.own_win_probability)],["进攻值",fixed(s.own_attack_value)],["对手威胁",fixed(s.opponent_threat_score)],["局面风险",pct(s.deal_in_risk)]]);
-  return adviceHero()+greedBannerHtml()+haidiBanner()+tenpaiMonitorPanel()+pureSuitMonitorPanel()+unreadyBanner()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
+  return adviceHero()+greedBannerHtml()+haidiBanner()+tenpaiMonitorPanel()+pureSuitMonitorPanel()+wallLockBanner()+unreadyBanner()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
     (ctx.opening.length?strategy:"");
 }
 function pressure() {
@@ -716,14 +782,17 @@ function wallPanel() {
         <button type="button" data-wall-mode="rule" class="${mode==="rule"?"on":""}">规则底座</button>
       </div>`
     : "";
+  const lockByTile=Object.fromEntries((nn?.wall_locks || []).map(x=>[x.tile,x]));
   return title("牌张去向",hasNNLoc?"盲测 Brier -23%":"共 27 种")+switcher+hint(known+"每张未见牌落在牌墙或另外三家的概率。悬停牌墙数字可对比 NN 与规则原值。")+
     grid(["牌","未见","牌墙","下家","对家","上家","点炮"],ctx.tile_location.map((r,idx)=>{
       const rp=r.probabilities;
       const np=hasNNLoc?nn.tile_location[idx]:null;
       const pick=k=>mode==="nn"&&np?np[k]:mode==="blend"&&np?(0.65*np[k]+0.35*rp[k]):rp[k];
       const dead=r.unresolved_count>0 && (r.evidence || []).includes("dead_isolated_wall_prior");
-      const tip=np&&r.unresolved_count?` title="${esc(`NN 墙 ${pct(np.wall,1)} · 规则墙 ${pct(rp.wall,1)}`)}"`:"";
-      const wallCell=r.unresolved_count?(`<span${tip}>${pct(pick("wall"),0)}</span>`+(dead?'<em class="dead-tag" title="余1张且邻张已绝，无法成对成顺">死孤</em>':"")):"—";
+      const lock=r.unresolved_count>0 ? lockByTile[r.tile] : null;
+      const tip=np&&r.unresolved_count?` title="${esc(`NN 墙 ${pct(np.wall,1)} · 规则墙 ${pct(rp.wall,1)}${lock?" · "+lock.reason:""}`)}"`:"";
+      const lockBadge=lock?`<em class="wall-lock-tag" title="${esc(lock.reason)}">${lock.level==="exact"?"必在墙":"锁墙"}</em>`:"";
+      const wallCell=r.unresolved_count?(`<span${tip}>${pct(pick("wall"),0)}</span>`+(lockBadge||(dead?'<em class="dead-tag" title="余1张且邻张已绝，无法成对成顺">死孤</em>':""))):"—";
       const nnRisk=Array.isArray(nn?.dealin_prob)?nn.dealin_prob[idx]:null;
       const riskVal=mode!=="rule"&&typeof nnRisk==="number"?nnRisk:e.risk_by_tile_named[r.tile];
       return [tile(r.tile),r.unresolved_count,wallCell,...["next","across","previous"].map(k=>r.unresolved_count?pct(pick(k),0):"—"),pct(riskVal,1)];
@@ -756,6 +825,13 @@ $("tabs").onclick=e=>{
   if (btn) {tab=btn.dataset.tab;renderAnalysis();}
 };
 $("analysis").onclick=e=>{
+  const am=e.target.closest("[data-advice-mode]");
+  if (am) {
+    adviceMode=am.dataset.adviceMode;
+    try { localStorage.setItem("mj.advice_mode.v1", adviceMode); } catch {}
+    renderAnalysis();
+    return;
+  }
   const wm=e.target.closest("[data-wall-mode]");
   if (wm) { wallMode=wm.dataset.wallMode; renderAnalysis(); return; }
   if (e.target.closest("[data-routes]")) return $("routeTable").scrollIntoView({block:"nearest"});

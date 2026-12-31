@@ -93,6 +93,22 @@ def load_ai(kind: str, checkpoint: Path | None = None, s4_policy: Path = S4_POLI
         upd = pol.meta.get("update")
         tag = f"v7 PPO 随 ({upd}轮)" if upd else f"v7 PPO 随 ({path.stem})"
         return pol, tag
+    if kind == "human_league":
+        from policies.human_archetypes import HumanArchetypeLeaguePool
+
+        path = checkpoint or DEFAULT_V7_PPO
+        if not path.is_file():
+            raise FileNotFoundError(f"未找到底座神经权重文件: {path}")
+        pool = HumanArchetypeLeaguePool(path, device="cpu", include_champion=True)
+        return pool, "拟人麻将馆 (冠军/清一色/七对/贪牌/碰碰 随机组桌)"
+    if kind in ("human_flush", "human_qidu", "human_greed", "human_pong"):
+        from policies.human_archetypes import HumanArchetypePolicy, PERSONA_CATALOG
+
+        path = checkpoint or DEFAULT_V7_PPO
+        if not path.is_file():
+            raise FileNotFoundError(f"未找到底座神经权重文件: {path}")
+        pol = HumanArchetypePolicy(kind, checkpoint_path=path, device="cpu")
+        return pol, f"拟人 · {PERSONA_CATALOG[kind].label}"
     if kind == "top_mix":
         return TopMixOpponentPool(), "顶级混编 (v6/v5/v4/v3 每局随机)"
     if kind == "rule":

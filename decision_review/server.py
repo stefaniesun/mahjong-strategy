@@ -115,7 +115,7 @@ def main() -> None:
     parser.add_argument(
         "--ai",
         default="v7_ppo" if DEFAULT_V7_PPO.is_file() else "rule",
-        help="v7_ppo (默认 Gen2 总冠军) / top_mix / assistant / rule_plus / rule",
+        help="v7_ppo (Gen3 总冠军) / human_league (拟人麻将馆多风格混编) / human_flush / human_qidu / human_greed / human_pong / top_mix / assistant / rule_plus / rule",
     )
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--port", type=int, default=8790)

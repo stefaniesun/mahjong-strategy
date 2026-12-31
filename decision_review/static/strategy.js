@@ -44,7 +44,7 @@ function nnPanelHtml(current) {
 function modelPanel() {
   const s=ctx.strategy;
   if (!s) return "";
-  const current=topPick(), reference=byId(s.legacy_action_id), simple=byId(s.simple_action_id);
+  const current=ruleTopPick(), reference=byId(s.legacy_action_id), simple=byId(s.simple_action_id);
   const nn=nnAdvisor();
   const nnPick=nn?.recommended_action_id!=null?byId(nn.recommended_action_id):null;
   const simplified=simple ? label(simple.action) : "未排序";

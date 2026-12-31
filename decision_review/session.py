@@ -235,6 +235,7 @@ def _winner_beliefs(snapshot: DecisionSnapshot) -> list[dict]:
             pure.append(round(max(0.0, min(0.98, est)), 4))
         certain_tiles: list[str] = []
         high_tiles: list[dict] = []
+        impossible_tiles: list[str] = []
         for ti in range(27):
             c_cnt = int(wi.certain[ti]) if ti < len(wi.certain) else 0
             code = f"{ti % 9 + 1}{suit_codes[ti // 9]}"
@@ -244,6 +245,8 @@ def _winner_beliefs(snapshot: DecisionSnapshot) -> list[dict]:
                 prob = float(wi.hold_prob[ti]) if wi.hold_prob is not None else min(1.0, float(wi.expected[ti]))
                 if prob >= 0.70:
                     high_tiles.append({"tile": code, "prob": round(prob, 2)})
+                elif wi.complete and wi.candidates.shape[0] > 0 and float(wi.expected[ti]) <= 1e-9:
+                    impossible_tiles.append(code)
         high_tiles.sort(key=lambda item: (-item["prob"], item["tile"]))
         out.append({
             "player_id": wi.seat,
@@ -252,6 +255,7 @@ def _winner_beliefs(snapshot: DecisionSnapshot) -> list[dict]:
             "expected_suit_counts": exp_suits,
             "certain_tiles": certain_tiles,
             "high_tiles": high_tiles[:6],
+            "impossible_tiles": impossible_tiles,
             "status": wi.status,
             "exact_candidates": int(wi.candidates.shape[0]) if wi.complete else None,
         })

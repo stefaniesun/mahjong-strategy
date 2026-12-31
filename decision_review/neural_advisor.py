@@ -304,41 +304,132 @@ def _apply_public_conservation_guards(
         else:
             dealin_out.append(round(float(np.clip(dealin_raw[ti], 0.0, 1.0)), 4))
 
-    # Tile location probabilities [27] -> {wall, next, across, previous}
+    # Tile location probabilities [27] -> {wall, next, across, previous} + exact wall-lock deductions
     wall_empty = len(engine_state.wall) == 0
     snap_locs = snapshot_dict.get("beliefs", {}).get("tile_location") or []
+    unres_by_idx = [
+        int(snap_locs[ti]["unresolved_count"]) if ti < len(snap_locs) else 1
+        for ti in range(27)
+    ]
+    certain_wall_set = set((enumeration or {}).get("certain_wall") or [])
+    wb_impossible: dict[int, set[str]] = {
+        int(r["player_id"]): set(r.get("impossible_tiles") or [])
+        for r in winner_beliefs
+    }
+    suit_cn = {"W": "万", "T": "条", "B": "筒"}
+    seat_cn = {1: "下家", 2: "对家", 3: "上家"}
+
     loc_out: list[dict[str, float]] = []
+    wall_locks: list[dict[str, Any]] = []
     for ti in range(27):
-        unres = int(snap_locs[ti]["unresolved_count"]) if ti < len(snap_locs) else 1
+        unres = unres_by_idx[ti]
+        s_idx, rank = ti // 9, (ti % 9) + 1
+        s_code = SUIT_CODES[s_idx]
+        code = f"{rank}{s_code}"
         if unres <= 0:
             loc_out.append({"wall": 0.0, "next": 0.0, "across": 0.0, "previous": 0.0})
             continue
+
+        # Mathematical dead-isolated check: 1 unseen copy AND immediate neighbor(s) 4/4 visible
+        left_dead = (rank == 1) or (unres_by_idx[ti - 1] <= 0)
+        right_dead = (rank == 9) or (unres_by_idx[ti + 1] <= 0)
+        is_dead_isolated = (unres == 1) and left_dead and right_dead
+
         vec = np.maximum(0.0, loc_raw[ti].astype(np.float64)).copy()
         if wall_empty:
             vec[0] = 0.0
+
+        exact_zero_opps: list[int] = []
+        won_excluded_names: list[str] = []
+        active_void_names: list[str] = []
+        active_other_names: list[str] = []
+        held_by_swap = False
+
         for off in (1, 2, 3):
             seat = (viewer + off) % 4
+            won = bool(engine_state.won[seat])
+            vs = engine_state.void_suits[seat]
+            vs_code = vs.value if vs is not None else None
+            rel_name = seat_cn[off]
+
+            if code in (known_tiles_by_seat.get(seat) or ()):
+                held_by_swap = True
+                active_other_names.append(rel_name)
+                continue
             if engine_state.hands[seat].size <= 0:
                 vec[off] = 0.0
+                exact_zero_opps.append(off)
+                continue
+            if won and (vs_code == s_code or is_dead_isolated or code in wb_impossible.get(seat, ())):
+                vec[off] = 0.0
+                exact_zero_opps.append(off)
+                won_excluded_names.append(rel_name)
+                continue
+            if not won and vs_code == s_code:
+                active_void_names.append(rel_name)
+            elif not won:
+                active_other_names.append(rel_name)
+
+        if code in certain_wall_set and not wall_empty and not held_by_swap:
+            vec[0] = 1.0
+            vec[1] = vec[2] = vec[3] = 0.0
+            exact_zero_opps = [1, 2, 3]
+
         tot = float(vec.sum())
         if tot <= 1e-9:
-            # Fallback to decision_core location probabilities if all zeroed
-            dc_p = snap_locs[ti]["probabilities"] if ti < len(snap_locs) else {"wall": 0.25, "next": 0.25, "across": 0.25, "previous": 0.25}
-            loc_out.append({k: round(float(dc_p[k]), 4) for k in ("wall", "next", "across", "previous")})
+            if not wall_empty and not held_by_swap and len(exact_zero_opps) == 3:
+                loc_row = {"wall": 1.0, "next": 0.0, "across": 0.0, "previous": 0.0}
+            else:
+                dc_p = snap_locs[ti]["probabilities"] if ti < len(snap_locs) else {"wall": 0.25, "next": 0.25, "across": 0.25, "previous": 0.25}
+                loc_row = {k: round(float(dc_p[k]), 4) for k in ("wall", "next", "across", "previous")}
         else:
             vec /= tot
-            loc_out.append({
+            loc_row = {
                 "wall": round(float(vec[0]), 4),
                 "next": round(float(vec[1]), 4),
                 "across": round(float(vec[2]), 4),
                 "previous": round(float(vec[3]), 4),
-            })
+            }
+        loc_out.append(loc_row)
+
+        if not wall_empty and not held_by_swap:
+            is_exact_wall = (code in certain_wall_set) or (len(exact_zero_opps) == 3)
+            is_near_wall = (
+                not is_exact_wall
+                and is_dead_isolated
+                and loc_row["wall"] >= 0.90
+                and not active_other_names
+            )
+            if is_exact_wall or is_near_wall:
+                parts: list[str] = []
+                if is_dead_isolated:
+                    nbrs = []
+                    if rank > 1:
+                        nbrs.append(f"{rank - 1}{suit_cn[s_code]}")
+                    if rank < 9:
+                        nbrs.append(f"{rank + 1}{suit_cn[s_code]}")
+                    parts.append(f"{'/'.join(nbrs)}全绝成死孤")
+                if won_excluded_names:
+                    parts.append(f"已胡{'、'.join(won_excluded_names)} 0% 不可能持有")
+                if active_void_names:
+                    parts.append(f"{'、'.join(active_void_names)}缺{suit_cn[s_code]}")
+                if code in certain_wall_set and not parts:
+                    parts.append("尾局牌池枚举确定必在牌墙")
+                wall_locks.append({
+                    "tile": code,
+                    "unseen": unres,
+                    "wall_prob": loc_row["wall"],
+                    "level": "exact" if is_exact_wall else "near_certain",
+                    "dead_isolated": is_dead_isolated,
+                    "reason": "，".join(parts),
+                })
 
     return {
         "dealin_prob": dealin_out,
         "tile_location": loc_out,
         "opp_tenpai": opp_tenpai_out,
         "opp_pure_suit": opp_pure_out,
+        "wall_locks": wall_locks,
     }
 
 

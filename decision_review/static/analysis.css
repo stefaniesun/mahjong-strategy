@@ -190,6 +190,15 @@ tr:has(.focus) { background:#fff4d6 }
 .wall-switch { display:inline-flex; gap:4px; padding:3px; border-radius:8px; background:#edf3f0; margin-bottom:6px }
 .wall-switch button { padding:4px 9px; border-radius:6px; font-size:12px; color:#526b61; font-weight:600 }
 .wall-switch button.on { background:#fff; color:var(--green); box-shadow:0 1px 3px rgba(0,0,0,.1) }
+.hero.nn-primary { background:linear-gradient(135deg,#eefaf4,#f7fcf9); border-color:#a7d9c2 }
+.hero.nn-primary .hero-top b { color:#0f6853 }
+.hero-top { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:2px }
+.advice-switch { display:inline-flex; gap:2px; padding:2px; border-radius:7px; background:#e5efe9; border:1px solid #cce0d5 }
+.advice-switch button { padding:2px 8px; border-radius:5px; font-size:11px; color:#4f6a60; font-weight:600; line-height:1.45 }
+.advice-switch button.on { background:#fff; color:#0f6853; box-shadow:0 1px 2px rgba(0,0,0,.1) }
+.hero-cross { margin-top:7px; padding:5px 8px; border-radius:6px; font-size:12px; line-height:1.45 }
+.hero-cross.ok { background:#dff3e9; color:#115d4a; border:1px solid #b3dbc6 }
+.hero-cross.diff { background:#fff2d8; color:#864b10; border:1px solid #ebd094 }
 .evidence { margin:7px 0; font-size:12px; color:#526d61; line-height:1.7 }
 .evidence b { color:var(--ink) }
 .reason { display:block; padding:8px 11px; margin-top:7px; background:#fff6e5; border-radius:8px; color:#815422; font-size:12px }
@@ -198,7 +207,22 @@ tr:has(.focus) { background:#fff4d6 }
 .scores .option .tile { width:19px }
 .scores .option b { margin-left:1px }
 .rem-grid { display:grid; grid-template-columns:repeat(9,minmax(0,1fr)); gap:6px 3px; text-align:center }
-.rem-cell { min-width:0; border-radius:5px; line-height:1.2 }
+.rem-cell { position:relative; min-width:0; border-radius:5px; line-height:1.2 }
+.rem-cell.wall-lock { background:#e6f6ef; box-shadow:inset 0 0 0 1px #8bcbb0 }
+.rem-cell.wall-lock b { color:#0d6a50 }
+.rem-wall-tag { position:absolute; top:-3px; right:-1px; font-style:normal; font-size:9px; line-height:12px; padding:0 3px; border-radius:4px; background:#0f766e; color:#fff; font-weight:700; pointer-events:none; z-index:1 }
+.wall-lock-banner { margin-top:10px; padding:9px 11px; border-radius:10px; border:1px solid #9fd4be; background:linear-gradient(135deg,#eefaf4,#f7fcf9) }
+.wall-lock-head { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:6px; font-size:12px; color:#0f6853 }
+.wall-lock-head small { color:#557369; font-size:11px }
+.wall-lock-row { display:flex; flex-wrap:wrap; align-items:center; gap:5px 7px; padding:4px 0; border-top:1px solid #dceee5; font-size:12px }
+.wall-lock-row:first-of-type { border-top:0; padding-top:2px }
+.wall-lock-tile { display:inline-flex; align-items:center; gap:4px; color:#15382f }
+.wall-lock-tile .tile { width:19px }
+.wall-lock-badge { padding:1px 6px; border-radius:5px; font-size:11px; font-weight:700 }
+.wall-lock-badge.exact { background:#0f766e; color:#fff }
+.wall-lock-badge.near { background:#d6f2e5; color:#0d5f49; border:1px solid #9bd1ba }
+.wall-lock-row small { color:#456157; font-size:11px; line-height:1.45 }
+.wall-lock-tag { display:inline-block; margin-left:3px; padding:0 4px; border-radius:4px; background:#0f766e; color:#fff; font-style:normal; font-size:10px; font-weight:700; vertical-align:1px }
 #analysis .rem-cell .tile { display:block; width:min(100%,29px); margin:0 auto 5px; pointer-events:none }
 .rem-cell b { display:block; font-size:15px; line-height:18px }
 .rem-cell.last b { color:#c43e26 }

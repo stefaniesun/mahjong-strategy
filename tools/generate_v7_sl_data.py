@@ -270,25 +270,37 @@ def _init_worker(teacher_names: list[str]) -> None:
     from assistant.bot import AssistantPolicy
     from assistant.zoo import load_version, parse_zoo_spec
     from play.ai import DEFAULT_V7_PPO
+    from policies.human_archetypes import HumanArchetypePolicy, PERSONA_CATALOG
     from policies.rule_policy import RulePolicy
     from policies.rule_policy_plus import PlusConfig, RulePlusPolicy
     from policies.tile_seq_policy import TileSeqPolicy
 
     if any(
-        n in ("v7_ppo", "v7_ppo_rand", "gen1_ppo") or n.startswith("v7_ppo:")
+        n in ("v7_ppo", "v7_ppo_rand", "gen1_ppo", "human_flush", "human_qidu", "human_greed", "human_pong")
+        or n.startswith("v7_ppo:")
         for n in teacher_names
     ):
         import torch
 
         torch.set_num_threads(1)
 
+    shared_base_v7: TileSeqPolicy | None = None
+
+    def _get_shared_v7() -> TileSeqPolicy:
+        nonlocal shared_base_v7
+        if shared_base_v7 is None:
+            shared_base_v7 = TileSeqPolicy(DEFAULT_V7_PPO, device="cpu", stochastic=False)
+        return shared_base_v7
+
     for name in set(teacher_names):
         if name == "teacher_v1":
             _WORKER_TEACHERS[name] = _TeacherV1Policy()
         elif name == "v7_ppo":
-            _WORKER_TEACHERS[name] = TileSeqPolicy(DEFAULT_V7_PPO, device="cpu", stochastic=False)
+            _WORKER_TEACHERS[name] = _get_shared_v7()
         elif name == "v7_ppo_rand":
             _WORKER_TEACHERS[name] = TileSeqPolicy(DEFAULT_V7_PPO, device="cpu", stochastic=True, temperature=0.45)
+        elif name in ("human_flush", "human_qidu", "human_greed", "human_pong"):
+            _WORKER_TEACHERS[name] = HumanArchetypePolicy(name, base_policy=_get_shared_v7(), seed=hash(name) & 0xFFFF)
         elif name == "gen1_ppo":
             gen1_p = ROOT / "training_artifacts" / "v7_rust_run1" / "best_v7_ppo_v020_500upd.pt"
             _WORKER_TEACHERS[name] = TileSeqPolicy(gen1_p, device="cpu", stochastic=False)
