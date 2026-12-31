@@ -1,0 +1,176 @@
+{
+  "candidate": "v7_ppo",
+  "baseline": "v7_sl",
+  "deals": 995,
+  "has_score_breakdown": true,
+  "metrics": {
+    "score": {
+      "candidate": 0.296,
+      "baseline": 0.1922,
+      "diff": 0.1038,
+      "ci95": 0.2261,
+      "z": 0.9,
+      "significant": false
+    },
+    "won": {
+      "candidate": 0.717,
+      "baseline": 0.7211,
+      "diff": -0.0041,
+      "ci95": 0.0192,
+      "z": -0.42,
+      "significant": false
+    },
+    "self_draw": {
+      "candidate": 0.3131,
+      "baseline": 0.3147,
+      "diff": -0.0017,
+      "ci95": 0.0186,
+      "z": -0.18,
+      "significant": false
+    },
+    "flush": {
+      "candidate": 0.0911,
+      "baseline": 0.0927,
+      "diff": -0.0016,
+      "ci95": 0.0086,
+      "z": -0.36,
+      "significant": false
+    },
+    "big_win": {
+      "candidate": 0.1775,
+      "baseline": 0.1766,
+      "diff": 0.0009,
+      "ci95": 0.0135,
+      "z": 0.13,
+      "significant": false
+    },
+    "dealt_in": {
+      "candidate": 0.4314,
+      "baseline": 0.4244,
+      "diff": 0.007,
+      "ci95": 0.0277,
+      "z": 0.49,
+      "significant": false
+    },
+    "dealt_in_to_flush": {
+      "candidate": 0.0528,
+      "baseline": 0.0501,
+      "diff": 0.0027,
+      "ci95": 0.0086,
+      "z": 0.61,
+      "significant": false
+    },
+    "blowup": {
+      "candidate": 0.1399,
+      "baseline": 0.1441,
+      "diff": -0.0041,
+      "ci95": 0.0134,
+      "z": -0.6,
+      "significant": false
+    },
+    "unready_end": {
+      "candidate": 0.0088,
+      "baseline": 0.0089,
+      "diff": -0.0001,
+      "ci95": 0.0034,
+      "z": -0.07,
+      "significant": false
+    },
+    "kongs": {
+      "candidate": 0.2848,
+      "baseline": 0.2654,
+      "diff": 0.0194,
+      "ci95": 0.0158,
+      "z": 2.41,
+      "significant": true
+    }
+  },
+  "breakdown": {
+    "win_gain": {
+      "candidate": 2.7286,
+      "baseline": 2.7158,
+      "diff": 0.0129,
+      "ci95": 0.1223,
+      "z": 0.21,
+      "significant": false,
+      "label": "胡牌得分"
+    },
+    "dealin_normal": {
+      "candidate": -0.6048,
+      "baseline": -0.6106,
+      "diff": 0.0058,
+      "ci95": 0.0506,
+      "z": 0.23,
+      "significant": false,
+      "label": "普通点炮失分"
+    },
+    "dealin_flush": {
+      "candidate": -0.3245,
+      "baseline": -0.3129,
+      "diff": -0.0116,
+      "ci95": 0.0579,
+      "z": -0.39,
+      "significant": false,
+      "label": "清一色点炮失分"
+    },
+    "opp_selfdraw": {
+      "candidate": -1.6288,
+      "baseline": -1.6405,
+      "diff": 0.0117,
+      "ci95": 0.0837,
+      "z": 0.27,
+      "significant": false,
+      "label": "对手自摸失分"
+    },
+    "kong": {
+      "candidate": 0.1008,
+      "baseline": 0.0391,
+      "diff": 0.0616,
+      "ci95": 0.0622,
+      "z": 1.94,
+      "significant": false,
+      "label": "杠钱净得失"
+    },
+    "chajiao": {
+      "candidate": 0.021,
+      "baseline": 0.0003,
+      "diff": 0.0207,
+      "ci95": 0.0285,
+      "z": 1.42,
+      "significant": false,
+      "label": "流局查叫净得失"
+    },
+    "tax_refund": {
+      "candidate": 0.0036,
+      "baseline": 0.001,
+      "diff": 0.0026,
+      "ci95": 0.0073,
+      "z": 0.71,
+      "significant": false,
+      "label": "流局无叫退税"
+    }
+  },
+  "gen_next_focus": [
+    {
+      "area": "opp_selfdraw",
+      "label": "对手自摸失分",
+      "candidate_pts_per_game": -1.6288,
+      "diff_vs_baseline": 0.0117,
+      "z": 0.27
+    },
+    {
+      "area": "dealin_normal",
+      "label": "普通点炮失分",
+      "candidate_pts_per_game": -0.6048,
+      "diff_vs_baseline": 0.0058,
+      "z": 0.23
+    },
+    {
+      "area": "dealin_flush",
+      "label": "清一色点炮失分",
+      "candidate_pts_per_game": -0.3245,
+      "diff_vs_baseline": -0.0116,
+      "z": -0.39
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 {
   "schema_version": "v7_league_registry_v1",
-  "current_champion": "gen2_oracle_asym",
+  "current_champion": "gen3_cross_attn_asym",
   "generations": [
     {
       "gen_id": "gen0_sl_mix30k",
@@ -135,6 +135,83 @@
         "PASS assistant_det guardrail: +0.8298 ±0.2436",
         "PASS v9 anchor guardrail: +0.9143 ±0.2394",
         "PASS defense guardrail: blowup delta -0.0256 <= +0.0100"
+      ]
+    },
+    {
+      "gen_id": "gen3_cross_attn_asym",
+      "timestamp": "2026-12-31 06:12:52",
+      "checkpoint": "training_artifacts\\v7_gen3_cross_attn\\best_v7_ppo.pt",
+      "candidate_sha256": "29c1a897abcb53ce5efef1806a4234e0962a544c2fd6cb74db7d342d7581419a",
+      "parent_champion": "training_artifacts/v7_gen2_oracle/best_v7_ppo.pt",
+      "parent_champion_id": "gen2_oracle_asym",
+      "champion_sha256": "c48b0d4b98b046a9e1e60e460dfdffe283a540cd72ea87e8991c6e3eb13a0cd2",
+      "checkpoint_update": 825,
+      "neural_seed_start": 3100000,
+      "neural_seed_range": [
+        3100000,
+        3102499
+      ],
+      "neural_min_lcb": 0.0,
+      "neural_gate": {
+        "deals": 2500,
+        "games": 10000,
+        "score_vs_sl": 0.0877,
+        "ci95": 0.0783,
+        "elapsed_sec": 289.43
+      },
+      "neural_passed": true,
+      "neural_gate_reasons": [
+        "PASS neural gate: +0.0877 ±0.0783 (LCB=+0.0094 > +0.0000)"
+      ],
+      "promoted": true,
+      "lineage": "Gen2-distilled 15k SL (ep11, 27x72 Flamingo Cross-Attn + 4-head Oracle) + 1500upd Paired PPO w/ Asymmetric Privileged Critic & online aux=0.15 (peak upd 825)",
+      "arena_timestamp": "2026-12-31 14:27:38",
+      "arena_json": "outputs\\arena_gen3_4800g.json",
+      "arena_games": 4800,
+      "arena_deals": 1200,
+      "arena_seed_start": 4100000,
+      "arena_seed_range": [
+        4100000,
+        4101199
+      ],
+      "candidate_stats": {
+        "n": 4788,
+        "deals": 1087,
+        "net_score": 0.297,
+        "ci95": 0.1346,
+        "hu_rate": 0.7155,
+        "self_draw_rate": 0.3147,
+        "dealin_per_game": 0.4296,
+        "big_win_rate": 0.1794,
+        "flush_rate": 0.0925,
+        "blowup_rate": 0.1429,
+        "unready_end_rate": 0.0084,
+        "kongs_per_game": 0.2826
+      },
+      "paired_vs_champion": {
+        "deals": 995,
+        "diff": 0.1038,
+        "ci95": 0.2261,
+        "significant": false
+      },
+      "paired_vs_assistant_det": {
+        "deals": 1003,
+        "diff": 0.4804,
+        "ci95": 0.2439,
+        "significant": true
+      },
+      "paired_vs_v9": {
+        "deals": 995,
+        "diff": 0.6431,
+        "ci95": 0.2429,
+        "significant": true
+      },
+      "gate_reasons": [
+        "PASS neural gate: +0.0877 ±0.0783 (LCB=+0.0094 > +0.0000)",
+        "PASS arena non-regression vs champ: +0.1038 ±0.2261 (>= -0.02)",
+        "PASS assistant_det guardrail: +0.4804 ±0.2439",
+        "PASS v9 anchor guardrail: +0.6431 ±0.2429",
+        "PASS defense guardrail: blowup delta -0.0025 <= +0.0100"
       ]
     }
   ]

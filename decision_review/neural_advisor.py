@@ -25,33 +25,50 @@ from state.action_space import action_to_index
 from play.session import action_to_dict
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_V7_SL_BELIEF = ROOT / "training_artifacts" / "v7_gen2_oracle" / "best_v7_sl.pt"
+DEFAULT_V7_SL_BELIEF = ROOT / "training_artifacts" / "v7_gen3_cross_attn" / "best_v7_sl.pt"
 SUIT_CODES = ("W", "T", "B")
 
 
 class NeuralGen2Advisor:
-    """Dual-checkpoint CPU advisor (<3 ms/step):
-    - `ppo_model` (`gen2_oracle_asym`, upd 1325): action probabilities & expected net score (`value_pts`).
-    - `sl_model`  (`gen2_oracle_sl`, ep 11): calibrated 4-head Oracle beliefs (dealin, wall/location, tenpai, pure).
+    """CPU Neural Advisor (<2 ms/step in unified Gen3+ single-pass mode):
+    - Gen3+ (`enable_cross_attn=True, enable_aux_heads=True`): single unified `best_v7_ppo.pt`
+      forward pass produces BOTH policy/value AND online-calibrated 4-head Oracle beliefs!
+    - Legacy Gen2 fallback (`enable_cross_attn=False`): pairs `best_v7_ppo.pt` (policy/value)
+      with separate `sl_path` (`best_v7_sl.pt`) for calibrated 4-head beliefs.
     """
 
     def __init__(
         self,
         ppo_path: Path = DEFAULT_V7_PPO,
-        sl_path: Path = DEFAULT_V7_SL_BELIEF,
+        sl_path: Path | None = None,
     ) -> None:
         self.device = torch.device("cpu")
         self.ppo_model = None
         self.ppo_meta: dict[str, Any] = {}
         self.sl_model = None
         self.sl_meta: dict[str, Any] = {}
+        self.unified_beliefs: bool = False
 
         if ppo_path.is_file():
             self.ppo_model, self.ppo_meta = load_tile_seq_model(ppo_path, self.device)
-        if sl_path.is_file():
+            cfg = self.ppo_model.config
+            # Gen3+ trained with online --ppo-aux-coef keeps all 4 belief heads sharper than SL
+            if getattr(cfg, "enable_aux_heads", False) and getattr(cfg, "enable_cross_attn", False):
+                self.unified_beliefs = True
+
+        if not self.unified_beliefs:
+            fallback_sl = sl_path if sl_path is not None else DEFAULT_V7_SL_BELIEF
+            if fallback_sl is not None and fallback_sl.is_file():
+                self.sl_model, self.sl_meta = load_tile_seq_model(fallback_sl, self.device)
+                if not getattr(self.sl_model.config, "enable_aux_heads", False):
+                    self.sl_model = None
+        elif sl_path is not None and sl_path.is_file():
+            # Explicit sl_path override still honored if caller requests it
             self.sl_model, self.sl_meta = load_tile_seq_model(sl_path, self.device)
             if not getattr(self.sl_model.config, "enable_aux_heads", False):
                 self.sl_model = None
+            else:
+                self.unified_beliefs = False
 
     @property
     def available(self) -> bool:
@@ -91,10 +108,27 @@ class NeuralGen2Advisor:
 
         upd = self.ppo_meta.get("update")
         ep = self.sl_meta.get("epoch")
+        ppo_cfg = self.ppo_model.config if self.ppo_model is not None else None
+        if ppo_cfg is not None and getattr(ppo_cfg, "enable_gen4_aux_heads", False):
+            gen_tag = "Gen4"
+            arch_note = "Cross-Attn·6头"
+        elif ppo_cfg is not None and getattr(ppo_cfg, "enable_cross_attn", False):
+            gen_tag = "Gen3"
+            arch_note = "Cross-Attn"
+        else:
+            gen_tag = "Gen2"
+            arch_note = "v7 PPO"
+
         out: dict[str, Any] = {
             "available": True,
-            "ppo_label": f"Gen2 冠军 (v7 PPO · {upd}轮)" if upd else "Gen2 冠军 (v7 PPO)",
-            "sl_label": f"Oracle 读牌网 (ep{ep})" if ep else "Oracle 读牌网",
+            "gen_tag": gen_tag,
+            "unified_beliefs": self.unified_beliefs,
+            "ppo_label": f"{gen_tag} 冠军 ({arch_note} · {upd}轮)" if upd else f"{gen_tag} 冠军 ({arch_note})",
+            "sl_label": (
+                f"{gen_tag} 单权重读牌头 ({upd}轮)"
+                if self.unified_beliefs and upd
+                else (f"Oracle 读牌网 (ep{ep})" if ep else "Oracle 读牌网")
+            ),
             "value_pts": None,
             "recommended_action_id": None,
             "agrees_with_strategy": None,
@@ -106,9 +140,16 @@ class NeuralGen2Advisor:
             "opp_pure_suit": None,
         }
 
-        # 1. Gen2 PPO action probabilities & state value
+        # 1. Policy/Value + unified single-pass 4-head Oracle beliefs when enabled
+        unified_aux = None
         if self.ppo_model is not None and enc_actions and legal_mask is not None:
-            ppo_out = self.ppo_model(tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask)
+            if self.unified_beliefs and engine_state.phase == "play":
+                ppo_out = self.ppo_model.forward_with_aux(
+                    tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask
+                )
+                unified_aux = ppo_out
+            else:
+                ppo_out = self.ppo_model(tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask)
             val_pts = round(float(ppo_out.value[0].item()) * 10.0, 2)
             probs = torch.softmax(ppo_out.policy_logits[0], dim=-1).cpu().numpy()
 
@@ -133,37 +174,43 @@ class NeuralGen2Advisor:
             out["value_pts"] = val_pts
 
         # 2. Calibrated 4-head Oracle Beliefs (only active during play phase)
-        belief_model = self.sl_model
-        if (
-            belief_model is None
-            and self.ppo_model is not None
-            and getattr(self.ppo_model.config, "enable_aux_heads", False)
-        ):
-            belief_model = self.ppo_model
+        if engine_state.phase == "play":
+            dealin_raw = loc_raw = tenpai_raw = pure_raw = None
+            if unified_aux is not None and unified_aux.dealin_logits is not None:
+                dealin_raw = torch.sigmoid(unified_aux.dealin_logits)[0].cpu().numpy()
+                loc_raw = torch.softmax(unified_aux.tile_loc_logits, dim=-1)[0].cpu().numpy()
+                tenpai_raw = torch.sigmoid(unified_aux.opp_tenpai_logits)[0].cpu().numpy()
+                pure_raw = torch.sigmoid(unified_aux.opp_pure_logits)[0].cpu().numpy()
+            else:
+                belief_model = self.sl_model
+                if (
+                    belief_model is None
+                    and self.ppo_model is not None
+                    and getattr(self.ppo_model.config, "enable_aux_heads", False)
+                ):
+                    belief_model = self.ppo_model
+                if belief_model is not None:
+                    raw = belief_model.predict_beliefs(tile_obs, global_obs, seq_tiles, seq_meta)
+                    dealin_raw = raw["dealin_prob"][0].cpu().numpy()         # [27]
+                    loc_raw = raw["tile_loc_prob"][0].cpu().numpy()          # [27, 4]
+                    tenpai_raw = raw["opp_tenpai_prob"][0].cpu().numpy()     # [3]
+                    pure_raw = raw["opp_pure_prob"][0].cpu().numpy()         # [3, 3]
 
-        if belief_model is not None and engine_state.phase == "play":
-            raw = belief_model.predict_beliefs(
-                tile_obs, global_obs, seq_tiles, seq_meta
-            )
-            dealin_raw = raw["dealin_prob"][0].cpu().numpy()         # [27]
-            loc_raw = raw["tile_loc_prob"][0].cpu().numpy()          # [27, 4]
-            tenpai_raw = raw["opp_tenpai_prob"][0].cpu().numpy()     # [3]
-            pure_raw = raw["opp_pure_prob"][0].cpu().numpy()         # [3, 3]
-
-            out.update(
-                _apply_public_conservation_guards(
-                    engine_state=engine_state,
-                    viewer=viewer,
-                    dealin_raw=dealin_raw,
-                    loc_raw=loc_raw,
-                    tenpai_raw=tenpai_raw,
-                    pure_raw=pure_raw,
-                    snapshot_dict=snapshot_dict,
-                    enumeration=enumeration,
-                    winner_beliefs=winner_beliefs or [],
-                    known_tiles_by_seat=known_tiles_by_seat or {},
+            if dealin_raw is not None:
+                out.update(
+                    _apply_public_conservation_guards(
+                        engine_state=engine_state,
+                        viewer=viewer,
+                        dealin_raw=dealin_raw,
+                        loc_raw=loc_raw,
+                        tenpai_raw=tenpai_raw,
+                        pure_raw=pure_raw,
+                        snapshot_dict=snapshot_dict,
+                        enumeration=enumeration,
+                        winner_beliefs=winner_beliefs or [],
+                        known_tiles_by_seat=known_tiles_by_seat or {},
+                    )
                 )
-            )
 
         return out
 

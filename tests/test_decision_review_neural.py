@@ -48,6 +48,8 @@ def test_gen2_neural_advisor_public_only_and_conservation_guards(tmp_path: Path)
 
     nn_play = play["review_context"]["neural_advisor"]
     assert nn_play["available"] is True
+    assert nn_play["gen_tag"] == "Gen3"
+    assert nn_play["unified_beliefs"] is True
     assert len(nn_play["dealin_prob"]) == 27
     assert len(nn_play["tile_location"]) == 27
     assert set(nn_play["opp_tenpai"].keys()) == {"1", "2", "3"}

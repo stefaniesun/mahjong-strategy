@@ -20,7 +20,8 @@ let wallMode = "nn";
 function renderAnalysis() {
   const t=ctx.inference_trace;
   const source=view.automatic?"行牌中":ctx.strategy?strategyNames[ctx.strategy.source]:"简化版";
-  const nnTag=nnAdvisor()?"Gen2 双核 · ":"";
+  const nn=nnAdvisor();
+  const nnTag=nn?`${nn.gen_tag || "Gen3"}${nn.unified_beliefs?" 全能":" 双核"} · `:"";
   $("source").textContent=`${nnTag}${source} · ${({fast:"快速", standard:"标准",deep:"深入"})[t.budget]}推断 ${t.depth} 层`;
   $("step").innerHTML=replay?`回看 · 实选 ${label(view.actual_action)}`:
     `第 ${view.hand_no} 局 · 第 ${view.step} 步 ${ctx.decision_importance.critical?'<b>关键决策</b>':""}`;

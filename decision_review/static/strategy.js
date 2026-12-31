@@ -27,12 +27,13 @@ function nnPanelHtml(current) {
       <strong class="nn-pct">${pct(p,1)}</strong>
     </button>`;
   }).join("");
+  const gTag=esc(nn.gen_tag || "Gen3");
   const consensus=agree
-    ? `<div class="nn-consensus ok">✓ 双核共识：Gen2 总冠军与规则新策略均首选 <b>${label(nnPick.action)}</b></div>`
-    : `<div class="nn-consensus warn">⚡ 冠军分歧：Gen2 首选 <b>${label(nnPick.action)}</b>（${pct(nn.top_actions?.[0]?.prob,1)}），规则首选 <b>${current?label(current.action):"—"}</b></div>`;
+    ? `<div class="nn-consensus ok">✓ 双核共识：${gTag} 总冠军与规则新策略均首选 <b>${label(nnPick.action)}</b></div>`
+    : `<div class="nn-consensus warn">⚡ 冠军分歧：${gTag} 首选 <b>${label(nnPick.action)}</b>（${pct(nn.top_actions?.[0]?.prob,1)}），规则首选 <b>${current?label(current.action):"—"}</b></div>`;
   return `<div class="nn-card ${agree?"agree":"diff"}">
     <div class="nn-head">
-      <span><b class="nn-badge">Gen2 AI</b> ${esc(nn.ppo_label || "v7 PPO")}</span>
+      <span><b class="nn-badge">${gTag} AI</b> ${esc(nn.ppo_label || "v7 PPO")}</span>
       <span class="nn-val" title="冠军价值网络评估当前局面期望净得分">局面期望 <b>${valTxt}</b></span>
     </div>
     ${consensus}
@@ -49,8 +50,9 @@ function modelPanel() {
   const simplified=simple ? label(simple.action) : "未排序";
   const different=s.disagreement || (simple && simple!==current) || (nnPick && nnPick!==current);
   const cell=(name,text,marked)=>`<div class="${marked?"changed":""}">${name}<strong>${text}</strong></div>`;
+  const gTag=esc(nn?.gen_tag || "Gen3");
   const cols=nnPick
-    ? `${cell("Gen2 冠军",label(nnPick.action),nnPick!==current)}${cell("规则新策略",label(current.action))}${cell("战术基线",label(reference.action),s.disagreement)}`
+    ? `${cell(`${gTag} 冠军`,label(nnPick.action),nnPick!==current)}${cell("规则新策略",label(current.action))}${cell("战术基线",label(reference.action),s.disagreement)}`
     : `${cell("新策略",label(current.action))}${cell("战术基线",label(reference.action),s.disagreement)}${cell("简化版",simplified,simple&&simple!==current)}`;
   const compare=nnPanelHtml(current)+title("同局对照",nnPick&&nnPick!==current?"冠军与规则首选不同":s.disagreement?"新策略调整了首选":different?"简化版选择不同":"双核与基线一致")+
     `<div class="metrics models">${cols}</div>`;
@@ -219,7 +221,11 @@ function strategyTrace() {
     win_or_pass:"自摸和抢杠胡直接胡。点炮胡仅在零番、可过、余牌至少 24 张且仍有至少两家对手时，评估过胡搏大。",
     discard_v2:"战术基线综合进张、牌型、听口质量、大番潜力、早晚切/换牌邻张防守及海底规则，保留清缺顺序与清一色专项判断。"
   };
-  return hint(`${esc(s.version)} · ${strategyNames[s.source]}。Gen2 双核架构：同台展示 Gen2 总冠军（v7 PPO 1325轮策略与价值估计）与 Oracle 校准读牌网（点炮/牌墙/听牌/清一色 4 路预测），主推荐保留规则新策略与尾局精确守恒仲裁供对照。`)+
+  const nn=nnAdvisor();
+  const genDesc=nn?.unified_beliefs
+    ? `${esc(nn.gen_tag || "Gen3")} 单权重全能架构：同台展示 ${esc(nn.ppo_label || "v7 PPO")} 的策略/价值与在线校准 4 路读牌头（点炮/牌墙/听牌/清一色），主推荐保留规则新策略与尾局精确守恒仲裁供对照。`
+    : `${esc(nn?.gen_tag || "Gen2")} 双核架构：同台展示总冠军策略/价值与 Oracle 校准 4 路读牌网（点炮/牌墙/听牌/清一色），主推荐保留规则新策略与尾局精确守恒仲裁供对照。`;
+  return hint(`${esc(s.version)} · ${strategyNames[s.source]}。${genDesc}`)+
     hint(rules[s.source]||"先评估杠牌，再考虑碰牌后的弃牌、进张与风险。未通过判断时过牌或出牌。")+
     (a?hint(`基线前两名评分差不超过 ${fixed(a.max_gap)} 时进一步比较新底座；尾局命中精确防炮/防喂碰条件时直接仲裁。${why[a.reason]}`):"")+
     hint("路线表与攻守判断来自新底座。战术基线另算进张和风险，两个估计可能不同。公开过牌只作参考，不使用对手是否能胡的内部数据。")+
