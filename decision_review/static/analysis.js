@@ -541,11 +541,38 @@ function pureSuitMonitorPanel() {
     <div class="flush-monitor-head"><b>各家清一色监控</b><small>≥45% 警戒 · ≥65% 高危</small></div>
     ${alertLine}<div class="flush-grid">${cells}</div></div>`;
 }
+function tenpaiMonitorPanel() {
+  if (view.phase!=="play" || view.finished || typeof tenpaiStatus!=="function") return "";
+  const items=[1,2,3].map(tenpaiStatus).filter(Boolean);
+  if (!items.length) return "";
+  const wall=Number(view.wall ?? 99);
+  const unreadyList=items.filter(x=>!x.won && (x.level==="unready_exact" || x.level==="unready"));
+  const dangerList=items.filter(x=>!x.won && x.level==="danger");
+  const endgameTip=(wall<=16 && unreadyList.length)
+    ? `<div class="tp-endgame-bar"><b>尾局查叫/防喂碰</b>：${unreadyList.map(x=>`${x.name} ${Math.round(x.prob*100)}%`).join("、")} 疑似未听 —— 尾张少打对手未弃生张防喂碰进听；我方听牌若无摸胡机会，可优先换听高番安全口查大叫。</div>`
+    : "";
+  const cells=items.map(x=>{
+    const pPct=Math.round(x.prob*100);
+    const pctStr=x.won?"—":`${pPct}%`;
+    const cls=x.won?"won":x.level;
+    const sub=(!x.won && typeof x.nnProb==="number" && typeof x.ruleProb==="number")
+      ? `NN ${pct(x.nnProb,0)} / 规 ${pct(x.ruleProb,0)}`
+      : (x.won?"已离场":"规则估");
+    return `<div class="tp-cell ${cls}" title="${esc(`${x.name} ${x.won?"已胡离场":`听牌概率 ${pctStr}（${sub}）`} · ≥72% 高危已听 · 尾局 <35% 疑未听防喂碰`)}">
+      <span>${x.name}${x.won?' <em class="won-mini">已胡</em>':""}</span><strong>${pctStr}</strong>
+      <div class="tp-bar"><i style="width:${x.won?0:pPct}%"></i></div>
+      <small>${x.label}</small></div>`;
+  }).join("");
+  const boxCls=unreadyList.length&&wall<=16?"has-unready":dangerList.length?"has-danger":"";
+  return `<div class="tenpai-monitor ${boxCls}">
+    <div class="flush-monitor-head"><b>各家听牌率监控</b><small>${nnAdvisor()?"NN Oracle 校准":"规则底座"} · 尾局防喂碰/查叫</small></div>
+    ${endgameTip}<div class="flush-grid">${cells}</div></div>`;
+}
 function advicePanel() {
   if (view.automatic) {
     const note=view.seats[0].won?"你已胡牌，可以继续看牌或快进到结束。":"轮到你操作时，这里会显示本步建议。";
     return `<div class="hero"><b>${names[view.current]||"牌桌"} · ${phases[view.phase]}</b><p>${note}</p></div>`+
-      pureSuitMonitorPanel()+remainingPanel()+(view.phase==="play"?pressure()+routePanel():"");
+      tenpaiMonitorPanel()+pureSuitMonitorPanel()+remainingPanel()+(view.phase==="play"?pressure()+routePanel():"");
   }
   if (view.finished) return `<div class="hero"><b>本局结算</b><div class="line"><strong>${signed(view.seats[0].score)} 分</strong></div>选择牌局记录中的任一步，可回看当时的手牌和建议。</div>`+
     title("四家得分")+grid(["玩家","牌型 / 胡牌","本局","累计"],view.seats.map(s=>[
@@ -558,7 +585,7 @@ function advicePanel() {
   const shape=title("我的牌型",h.tile_count+" 张暗牌")+metrics([["当前牌型",shanten(h.shanten)],["对子",h.pair_count+" 组"],["刻子",h.triplet_count+" 组"],["万 / 条 / 筒",h.suit_counts.join(" / ")]])+
     (h.ting_tiles.length?hint("听牌　"+list(h.ting_tiles)):"");
   const strategy=title("攻守判断",modes[s.recommended_mode])+metrics([["胡牌估计",pct(s.own_win_probability)],["进攻值",fixed(s.own_attack_value)],["对手威胁",fixed(s.opponent_threat_score)],["局面风险",pct(s.deal_in_risk)]]);
-  return adviceHero()+greedBannerHtml()+haidiBanner()+pureSuitMonitorPanel()+unreadyBanner()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
+  return adviceHero()+greedBannerHtml()+haidiBanner()+tenpaiMonitorPanel()+pureSuitMonitorPanel()+unreadyBanner()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
     (ctx.opening.length?strategy:"");
 }
 function pressure() {

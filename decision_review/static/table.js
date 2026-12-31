@@ -28,7 +28,52 @@ const tiles = codes => codes.map(c=>tile(c)).join("");
 const tileIdxOf = code => code ? ["W","T","B"].indexOf(code[1])*9 + (+code[0]-1) : -1;
 const PURE_SUIT_WATCH = 0.45;
 const PURE_SUIT_DANGER = 0.65;
+const TENPAI_WATCH = 0.45;
+const TENPAI_DANGER = 0.72;
+const TENPAI_ENDGAME_UNREADY = 0.35;
 const nnAdvisor = () => ctx?.neural_advisor?.available ? ctx.neural_advisor : null;
+function tenpaiStatus(seatId) {
+  const s = view?.seats?.[seatId];
+  if (!s) return null;
+  if (s.won) {
+    return { seat: seatId, name: names[seatId], won: true, prob: 0, nnProb: null, ruleProb: null, level: "won", label: "已胡", exactUnready: false };
+  }
+  const e = ctx?.endgame_enumeration;
+  const isProvenUnready = Array.isArray(e?.proven_unready_seats) && e.proven_unready_seats.includes(seatId);
+  const holdsKnownVoid = Boolean(s.void && (s.known_tiles || []).some(t => t.endsWith(s.void)));
+  const w = ctx?.opponent_wait?.find(r => r.player_id === seatId);
+  const ruleProb = typeof w?.tenpai_probability === "number" ? Math.max(0, Math.min(1, w.tenpai_probability)) : null;
+  const nnRaw = nnAdvisor()?.opp_tenpai?.[String(seatId)];
+  const nnProb = typeof nnRaw === "number" ? Math.max(0, Math.min(1, nnRaw)) : null;
+  if (isProvenUnready || holdsKnownVoid) {
+    return {
+      seat: seatId, name: names[seatId], won: false,
+      prob: 0, nnProb: 0, ruleProb,
+      level: "unready_exact",
+      label: holdsKnownVoid ? "握缺·0%听" : "明确未听",
+      exactUnready: true,
+    };
+  }
+  const prob = nnProb !== null ? nnProb : (ruleProb ?? 0);
+  const wall = Number(view?.wall ?? 99);
+  let level = "low";
+  let label = "低听";
+  if (prob >= TENPAI_DANGER) {
+    level = "danger";
+    label = "高危已听";
+  } else if (prob >= TENPAI_WATCH) {
+    level = "watch";
+    label = "疑听牌";
+  } else if (wall <= 18 && prob < TENPAI_ENDGAME_UNREADY) {
+    level = "unready";
+    label = "疑未听·防喂碰";
+  }
+  return {
+    seat: seatId, name: names[seatId], won: false,
+    prob, nnProb, ruleProb,
+    level, label, exactUnready: false,
+  };
+}
 function winGreedVerdict() {
   if (!Array.isArray(candidates) || !view || view.finished) return null;
   const winCand = candidates.find(c => c.action.kind === "win");
@@ -360,10 +405,11 @@ function tableHints() {
   });
   const opp_waits=ctx.opponent_wait.map(w=>{
     const s=view.seats[w.player_id];
-    const nnTenpai=nn?.opp_tenpai?.[String(w.player_id)];
-    const tProb=typeof nnTenpai==="number"?nnTenpai:w.tenpai_probability;
+    const ts=tenpaiStatus(w.player_id);
+    const tProb=ts?ts.prob:w.tenpai_probability;
     return {seat:s.seat,name:s.name,hidden:s.hidden,n_melds:s.melds.length,tenpai_prob:tProb,
-      waits:w.tile_probabilities.map((prob,i)=>({tile:rows[i].tile,prob})).filter(x=>x.prob>0)
+      unready_exact:Boolean(ts?.exactUnready),unready_likely:ts?.level==="unready",
+      waits:ts?.exactUnready?[]:w.tile_probabilities.map((prob,i)=>({tile:rows[i].tile,prob})).filter(x=>x.prob>0)
         .sort((a,b)=>b.prob-a.prob).slice(0,4)};
   });
   return {opp_waits,suit_inference,own_info:{

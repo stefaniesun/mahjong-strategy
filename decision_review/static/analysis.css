@@ -111,6 +111,26 @@ aside footer { border-top:1px solid var(--line); background:#fbfcfa; padding:13p
 .flush-bar i { display:block; height:100%; border-radius:999px; background:#2e8b69 }
 .flush-cell.watch .flush-bar i,.opp-flush-row.watch .flush-bar i { background:#d97706 }
 .flush-cell.danger .flush-bar i,.opp-flush-row.danger .flush-bar i { background:#dc2626 }
+.tenpai-monitor { margin-top:8px; padding:9px 11px; border-radius:10px; border:1px solid #d7e2dc; background:#f8fbf9 }
+.tenpai-monitor.has-unready { border-color:#9cd4be; background:#eef9f4 }
+.tenpai-monitor.has-danger { border-color:#ecc4ba; background:#fdf6f4 }
+.tp-endgame-bar { padding:5px 8px; border-radius:6px; font-size:11.5px; margin-bottom:7px; line-height:1.55; background:#def3ea; color:#115342; border:1px solid #a9d9c5 }
+.tp-cell { padding:6px 7px; border-radius:7px; background:#fff; border:1px solid #e2ebe6; text-align:center; font-size:11px }
+.tp-cell span { display:block; color:#687c74 }
+.tp-cell strong { display:block; font-size:13px; margin:2px 0 4px; color:#223e35; font-variant-numeric:tabular-nums }
+.tp-cell small { display:block; margin-top:3px; font-size:10px; font-weight:600; color:#6d8078 }
+.tp-cell.unready_exact,.tp-cell.unready { border-color:#9ed5c0; background:#effaf5 }
+.tp-cell.unready_exact strong,.tp-cell.unready_exact small,.tp-cell.unready strong,.tp-cell.unready small { color:#0f6b56 }
+.tp-cell.watch { border-color:#ecc984; background:#fffbf2 }
+.tp-cell.watch strong,.tp-cell.watch small { color:#9c530e }
+.tp-cell.danger { border-color:#e9a797; background:#fff4f2 }
+.tp-cell.danger strong,.tp-cell.danger small { color:#b22717 }
+.tp-cell.won { opacity:.72 }
+.tp-bar { height:5px; border-radius:999px; background:#e7eeea; overflow:hidden }
+.tp-bar i { display:block; height:100%; border-radius:999px; background:#2e8b69 }
+.tp-cell.unready_exact .tp-bar i,.tp-cell.unready .tp-bar i { background:#0d9488 }
+.tp-cell.watch .tp-bar i { background:#d97706 }
+.tp-cell.danger .tp-bar i { background:#dc2626 }
 .opp-flush-row { display:grid; grid-template-columns:1fr auto; align-items:center; gap:4px 8px; margin:6px 0; padding:6px 9px; border-radius:7px; background:#f5f8f6; border:1px solid #dfe8e3; font-size:12px }
 .opp-flush-row .flush-bar { grid-column:1 / -1 }
 .opp-flush-row.watch { background:#fff9ec; border-color:#eccf99; color:#8b4d10 }

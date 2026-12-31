@@ -34,10 +34,26 @@ function plate(seat, posCls) {
   const flushChip = flush && (flush.level === 'danger' || flush.level === 'watch')
     ? `<span class="flush-chip ${flush.level}" title="${esc(`${flush.name}${flush.label}概率 ${(flush.prob*100).toFixed(0)}%（警戒≥45% · 高危≥65%${flush.won ? ' · 已胡锁牌扣余张' : ''}）`)}">${flush.level === 'danger' ? '⚠ ' : ''}${flush.suitName}清 ${Math.round(flush.prob*100)}%</span>`
     : '';
+  const tp = seat.is_ai && v.phase === 'play' && !won && typeof tenpaiStatus === 'function' ? tenpaiStatus(seat.seat) : null;
+  let tpChip = '';
+  if (tp) {
+    const pPct = Math.round(tp.prob * 100);
+    const sub = typeof tp.nnProb === 'number' && typeof tp.ruleProb === 'number'
+      ? `（NN ${Math.round(tp.nnProb*100)}% / 规则 ${Math.round(tp.ruleProb*100)}%）` : '';
+    if (tp.level === 'unready_exact') {
+      tpChip = `<span class="tp-chip unready" title="${esc(`${tp.name}${tp.label}${sub} · 0%点炮，尾局谨防喂碰进听，我方听牌可查大叫`)}">未听 0%</span>`;
+    } else if (tp.level === 'unready') {
+      tpChip = `<span class="tp-chip unready" title="${esc(`${tp.name}听牌率仅 ${pPct}%${sub} · 疑似未听牌，尾张谨防喂碰进听，可查大叫`)}">疑未听 ${pPct}%</span>`;
+    } else if (tp.level === 'danger') {
+      tpChip = `<span class="tp-chip danger" title="${esc(`${tp.name}高危已听 ${pPct}%${sub}`)}">听 ${pPct}%</span>`;
+    } else if (tp.level === 'watch' && Number(v.wall) <= 18) {
+      tpChip = `<span class="tp-chip watch" title="${esc(`${tp.name}听牌概率 ${pPct}%${sub}`)}">听 ${pPct}%</span>`;
+    }
+  }
   const flushCls = flush && flush.level === 'danger' ? 'flush-danger' : (flush && flush.level === 'watch' ? 'flush-watch' : '');
   const thisHand = (!scoreHidden() && seat.score !== 0 && seat.score !== seat.total) ? `<small>本局 ${signed(seat.score)}</small>` : '';
   return `<div class="plate ${posCls} ${active} ${won ? 'won' : ''} ${suit ? 'void-' + suit : ''} ${flushCls}">${wonTag}<div class="avatar">${avatar}</div>
-<div class="info"><div class="who">${esc(seat.name)} ${dealer}</div><div class="plate-chips">${voidChip}${flushChip}</div></div>
+<div class="info"><div class="who">${esc(seat.name)} ${dealer}</div><div class="plate-chips">${voidChip}${tpChip}${flushChip}</div></div>
 <div class="score-box" title="${scoreHidden() ? '打牌期间不公布分数 · 结算后公布' : '累计得分'}">${scoreCell(seat.total, '打牌期间不公布分数 · 结算后公布')}${thisHand}</div></div>`;
 }
 function meldsHtml(seat, dir) {
@@ -132,10 +148,12 @@ function renderOwDock() {
     if (!seat) continue;
     if (seat.won) { rows.push({ i, won: true }); continue; }
     const e = bySeat.get(i);
-    if (!e || !e.waits || !e.waits.length) continue;
+    if (!e) continue;
     const tp = Number(e.tenpai_prob) || 0;
-    if (tp < 0.3 && wall > 20) continue;   // 牌墙还厚又没听牌迹象: 不打扰
-    rows.push({ i, e, tp });
+    const showUnready = (e.unready_exact || e.unready_likely) && wall <= 18;
+    if (!showUnready && (!e.waits || !e.waits.length)) continue;
+    if (!showUnready && tp < 0.3 && wall > 20) continue;   // 牌墙还厚又没听牌迹象: 不打扰
+    rows.push({ i, e, tp, showUnready });
   }
   if (!rows.length) { el.hidden = true; return; }
   const level = p => (p >= 0.18 ? 'hot' : (p >= 0.10 ? 'warm' : 'cool'));
@@ -144,6 +162,10 @@ function renderOwDock() {
       return `<div class="owd-row"><span class="owd-seat s${r.i}">${OW_SEAT_CN[r.i]}</span><span class="owd-won">已胡 · 不用管</span></div>`;
     }
     const e = r.e;
+    if (r.showUnready && (!e.waits || !e.waits.length || e.unready_exact)) {
+      const tip = `${e.name} ${e.unready_exact ? '明确未听牌 (0%)' : `听牌率约 ${Math.round(r.tp * 100)}%`} · 尾局谨防喂碰进听，我方听牌可查大叫`;
+      return `<div class="owd-row" title="${esc(tip)}"><span class="owd-seat s${r.i}">${OW_SEAT_CN[r.i]}</span><span class="owd-tp unready">${Math.round(r.tp * 100)}%</span><span class="owd-won" style="color:#6ee7b7">${e.unready_exact ? '明确未听 · 防喂碰/查叫' : '疑未听 · 防喂碰/查叫'}</span></div>`;
+    }
     const items = e.waits.slice(0, 4).map(w => {
       const tag = (w.tags || []).join(' · ') || '按牌河与余张估计';
       return `<span class="owd-t ${level(w.prob)}" title="${esc(w.tile + ' 约 ' + Math.round(w.prob * 100) + '% · ' + tag)}">${miniL(w.tile)}<b>${Math.round(w.prob * 100)}%</b></span>`;
