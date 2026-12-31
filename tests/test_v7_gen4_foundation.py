@@ -11,6 +11,7 @@ from __future__ import annotations
 import torch
 
 from engine.config import RuleConfig
+from engine.gang import GangKind, GangRecord
 from engine.hand import Hand
 from engine.state import GameState
 from engine.tiles import Suit, parse_tile
@@ -25,6 +26,7 @@ from learning.models.tile_seq_net import (
     TileSeqNet,
     TileSeqNetConfig,
 )
+from policies.tile_seq_policy import encode_v7_from_game
 from tools.generate_v7_sl_data import extract_gen4_oracle_labels
 from tools.promote_v7_gen import compare_arena_policies
 from tools.train_v7_sl import _compute_aux_loss
@@ -267,3 +269,51 @@ def test_compare_arena_policies_exact_breakdown_attribution() -> None:
     assert rep["breakdown"]["win_gain"]["diff"] == 1.0
     assert rep["breakdown"]["dealin_flush"]["diff"] == 0.5
     assert rep["gen_next_focus"]
+
+
+def test_encode_v7_masks_midhand_win_scores_and_keeps_public_kong_cash() -> None:
+    h0 = Hand.from_strings(["1W", "2W", "3W", "4W", "5W", "6W", "7W", "8W", "9W", "2T", "3T", "4T", "5T", "5T"])
+    h1 = Hand.from_strings(["1W", "2W", "3W", "4W", "5W", "6W", "2T", "2T", "6T", "7T", "8T", "8T", "9W"])
+    h2 = Hand.from_strings(["2W", "3W", "4W", "5W", "6W", "7W", "8W", "9W", "5W", "5W", "5W", "9W", "9W"])
+    h3 = Hand.from_strings(["2B", "3B", "4B", "5B", "6B", "7T", "8T", "9T", "2T", "3T", "4T", "5T", "5T"])
+
+    # Suppose seat 1 won a huge 3-fan hand (+8 from seat 2) -> scores = [0, +8, -8, 0],
+    # PLUS seat 0 made a public concealed kong (+2 from each of seats 1,2,3 -> [+6, -2, -2, -2])
+    # Total engine scores = [+6, +6, -10, -2], while public kong-only balance = [+6, -2, -2, -2].
+    gr = GangRecord(
+        gang_id=1,
+        gang_player=0,
+        gang_type=GangKind.CONCEALED,
+        payments=((1, 2), (2, 2), (3, 2)),
+    )
+    st_small_win = GameState(
+        phase="play",
+        dealer=0,
+        current_player=0,
+        hands=[h0, h1, h2, h3],
+        void_suits=[Suit.BING, Suit.BING, Suit.BING, Suit.WAN],
+        scores=[6, -1, -3, -2],  # +1 pt small win for seat 1
+        won=[False, True, False, False],
+        wall=[parse_tile("1T")],
+        gang_records=[gr],
+    )
+    st_huge_win = GameState(
+        phase="play",
+        dealer=0,
+        current_player=0,
+        hands=[h0, h1, h2, h3],
+        void_suits=[Suit.BING, Suit.BING, Suit.BING, Suit.WAN],
+        scores=[6, 6, -10, -2],  # +8 pt 3-fan flush win for seat 1
+        won=[False, True, False, False],
+        wall=[parse_tile("1T")],
+        gang_records=[gr],
+    )
+    _, g_small, _, _, _ = encode_v7_from_game(st_small_win, None, 0, [])
+    _, g_huge, _, _, _ = encode_v7_from_game(st_huge_win, None, 0, [])
+
+    # Must be 100% invariant to hidden mid-hand win fan scores!
+    assert torch.allclose(torch.from_numpy(g_small[31:35]), torch.from_numpy(g_huge[31:35]), atol=1e-7)
+    # Must equal exact public kong cash / 20.0 = [+6, -2, -2, -2] / 20.0
+    expected = torch.tensor([6.0, -2.0, -2.0, -2.0]) / 20.0
+    assert torch.allclose(torch.from_numpy(g_huge[31:35]), expected, atol=1e-6)
+

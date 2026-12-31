@@ -257,6 +257,21 @@ def encode_v7_from_game(
     elif state.swap_direction == -1:
         global_obs[10] = 1.0
 
+    # Public kong-only cash balance (strictly masks mid-hand win payouts so
+    # the model cannot infer hidden winners' fan counts before hand settlement).
+    pub_kong_scores = [0, 0, 0, 0]
+    for gr in getattr(state, "gang_records", ()) or ():
+        if getattr(gr, "refunded", False):
+            continue
+        tot = 0
+        for payer, amt in gr.payments:
+            pub_kong_scores[payer] -= int(amt)
+            pub_kong_scores[gr.gang_player] += int(amt)
+            tot += int(amt)
+        for winner in gr.transferred_to:
+            pub_kong_scores[gr.gang_player] -= tot
+            pub_kong_scores[winner] += tot
+
     for rs in range(4):
         abs_p = (viewer + rs) % 4
         global_obs[11 + rs] = 1.0 if abs_p == state.dealer else 0.0
@@ -264,7 +279,7 @@ def encode_v7_from_game(
         global_obs[19 + rs] = state.hands[abs_p].size / 14.0
         global_obs[23 + rs] = len(state.hands[abs_p].melds) * 0.25
         global_obs[27 + rs] = min(len(state.rivers[abs_p]) / 20.0, 1.5)
-        global_obs[31 + rs] = max(-2.0, min(2.0, state.scores[abs_p] / 20.0))
+        global_obs[31 + rs] = max(-2.0, min(2.0, pub_kong_scores[abs_p] / 20.0))
 
     global_obs[35] = 1.0 if state.passed_hu_lock[viewer] else 0.0
     global_obs[36] = state.passed_fan[viewer] * 0.25

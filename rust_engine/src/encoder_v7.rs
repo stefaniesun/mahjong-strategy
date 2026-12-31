@@ -211,6 +211,25 @@ pub fn encode_v7_into(
         _ => {}
     }
 
+    // Public kong-only cash balance (strictly masks mid-hand win payouts so
+    // the model cannot infer hidden winners' fan counts before hand settlement).
+    let mut pub_kong_scores = [0i32; 4];
+    for gr in &engine.gang_records {
+        if gr.refunded {
+            continue;
+        }
+        let mut tot = 0i32;
+        for &(payer, amt) in &gr.payments {
+            pub_kong_scores[payer] -= amt;
+            pub_kong_scores[gr.gang_player] += amt;
+            tot += amt;
+        }
+        for &winner in &gr.transferred_to {
+            pub_kong_scores[gr.gang_player] -= tot;
+            pub_kong_scores[winner] += tot;
+        }
+    }
+
     for rs in 0..4 {
         let abs_p = (viewer + rs) % 4;
         gbuf[11 + rs] = if abs_p == engine.dealer { 1.0 } else { 0.0 };
@@ -220,7 +239,7 @@ pub fn encode_v7_into(
         gbuf[19 + rs] = pub_hand_sz / 14.0;
         gbuf[23 + rs] = (engine.hands[abs_p].melds.len() as f32) * 0.25;
         gbuf[27 + rs] = (engine.rivers[abs_p].len() as f32 / 20.0).min(1.5);
-        gbuf[31 + rs] = ((engine.scores[abs_p] as f32) / 20.0).clamp(-2.0, 2.0);
+        gbuf[31 + rs] = ((pub_kong_scores[abs_p] as f32) / 20.0).clamp(-2.0, 2.0);
     }
 
     gbuf[35] = if engine.passed_hu_lock[viewer] { 1.0 } else { 0.0 };
