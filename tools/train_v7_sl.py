@@ -84,12 +84,20 @@ def _load_shard(path: Path) -> dict[str, np.ndarray]:
             out["oracle_opp_tenpai"] = data["oracle_opp_tenpai"]
             out["oracle_opp_pure"] = data["oracle_opp_pure"]
             out["oracle_opp_active"] = data["oracle_opp_active"]
+            if "oracle_pong_trap" in data.files and "oracle_big_dealin" in data.files:
+                out["oracle_pong_trap"] = data["oracle_pong_trap"]
+                out["oracle_big_dealin"] = data["oracle_big_dealin"]
         return out
 
 
 def _shard_has_oracle(path: Path) -> bool:
     with np.load(path) as data:
         return "oracle_dealin" in data.files
+
+
+def _shard_has_gen4_oracle(path: Path) -> bool:
+    with np.load(path) as data:
+        return "oracle_pong_trap" in data.files and "oracle_big_dealin" in data.files
 
 
 def _iter_shard_batches(
@@ -107,13 +115,17 @@ def _iter_shard_batches(
         sl = idx[start : start + batch_size]
         oracle_batch = None
         if has_oracle:
-            oracle_batch = (
+            items = [
                 torch.from_numpy(shard["oracle_dealin"][sl].astype(np.float32)),
                 torch.from_numpy(shard["oracle_tile_loc"][sl].astype(np.float32)),
                 torch.from_numpy(shard["oracle_opp_tenpai"][sl].astype(np.float32)),
                 torch.from_numpy(shard["oracle_opp_pure"][sl].astype(np.float32)),
                 torch.from_numpy(shard["oracle_opp_active"][sl].astype(np.float32)),
-            )
+            ]
+            if "oracle_pong_trap" in shard and "oracle_big_dealin" in shard:
+                items.append(torch.from_numpy(shard["oracle_pong_trap"][sl].astype(np.float32)))
+                items.append(torch.from_numpy(shard["oracle_big_dealin"][sl].astype(np.float32)))
+            oracle_batch = tuple(items)
         yield (
             torch.from_numpy(shard["tile_obs"][sl].astype(np.float32)),
             torch.from_numpy(shard["global_obs"][sl].astype(np.float32)),
@@ -130,14 +142,17 @@ def _iter_shard_batches(
 def _compute_aux_loss(
     out,
     ph_t: torch.Tensor,
-    oracle_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    oracle_tensors: tuple[torch.Tensor, ...],
     *,
     w_dealin: float,
     w_loc: float,
     w_tenpai: float,
     w_pure: float,
+    w_pong_trap: float = 0.0,
+    w_big_dealin: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    o_dealin, o_loc, o_tenpai, o_pure, o_active = oracle_tensors
+    o_dealin, o_loc, o_tenpai, o_pure, o_active = oracle_tensors[:5]
+    has_gen4 = len(oracle_tensors) >= 7
     zero = out.policy_logits.new_zeros(())
     play_mask = ph_t >= 2
     discard_mask = ph_t == 2
@@ -176,12 +191,34 @@ def _compute_aux_loss(
         l_pure = zero
 
     aux_total = w_dealin * l_dealin + w_loc * l_loc + w_tenpai * l_tenpai + w_pure * l_pure
-    return aux_total, {
+    parts = {
         "dealin": float(l_dealin.item()),
         "loc": float(l_loc.item()),
         "tenpai": float(l_tenpai.item()),
         "pure": float(l_pure.item()),
     }
+
+    # Optional Gen4 heads (pong-into-tenpai trap + high-fan >=2 dealin)
+    if has_gen4 and getattr(out, "pong_trap_logits", None) is not None and w_pong_trap > 0.0:
+        o_pt = oracle_tensors[5]
+        l_pt = (
+            F.binary_cross_entropy_with_logits(out.pong_trap_logits[discard_mask], o_pt[discard_mask])
+            if discard_mask.any()
+            else zero
+        )
+        aux_total = aux_total + w_pong_trap * l_pt
+        parts["pong_trap"] = float(l_pt.item())
+    if has_gen4 and getattr(out, "big_dealin_logits", None) is not None and w_big_dealin > 0.0:
+        o_bd = oracle_tensors[6]
+        l_bd = (
+            F.binary_cross_entropy_with_logits(out.big_dealin_logits[discard_mask], o_bd[discard_mask])
+            if discard_mask.any()
+            else zero
+        )
+        aux_total = aux_total + w_big_dealin * l_bd
+        parts["big_dealin"] = float(l_bd.item())
+
+    return aux_total, parts
 
 
 @torch.no_grad()
@@ -198,6 +235,8 @@ def _evaluate(
     w_loc: float = 0.6,
     w_tenpai: float = 0.5,
     w_pure: float = 0.5,
+    w_pong_trap: float = 0.0,
+    w_big_dealin: float = 0.0,
 ) -> dict:
     model.eval()
     rng = np.random.default_rng(0)
@@ -222,6 +261,10 @@ def _evaluate(
     tenpai_correct = 0
     pure_n = 0
     pure_brier = 0.0
+    pong_trap_n = 0
+    pong_trap_brier = 0.0
+    big_dealin_n = 0
+    big_dealin_brier = 0.0
     use_aux = bool(model.config.enable_aux_heads and aux_weight > 0.0)
 
     for sp in val_shards:
@@ -247,6 +290,7 @@ def _evaluate(
                     auxloss, _ = _compute_aux_loss(
                         out, ph_t, oracle_t,
                         w_dealin=w_dealin, w_loc=w_loc, w_tenpai=w_tenpai, w_pure=w_pure,
+                        w_pong_trap=w_pong_trap, w_big_dealin=w_big_dealin,
                     )
                     loss = ploss + value_weight * vloss + aux_weight * auxloss
                 else:
@@ -274,7 +318,7 @@ def _evaluate(
                     phase_correct[p_id] += int(corr[m_ph].sum())
 
             if use_aux and oracle_t is not None:
-                o_dealin, o_loc, o_tenpai, o_pure, o_active = oracle_t
+                o_dealin, o_loc, o_tenpai, o_pure, o_active = oracle_t[:5]
                 play_mask = ph_t >= 2
                 discard_mask = ph_t == 2
                 if discard_mask.any():
@@ -283,6 +327,16 @@ def _evaluate(
                     dealin_n += int(yd.numel())
                     dealin_brier += float(((pd - yd) ** 2).sum().item())
                     dealin_ll += float(F.binary_cross_entropy(pd.clamp(1e-6, 1.0 - 1e-6), yd, reduction="sum").item())
+                    if len(oracle_t) >= 7 and out.pong_trap_logits is not None:
+                        ppt = torch.sigmoid(out.pong_trap_logits[discard_mask].float())
+                        ypt = oracle_t[5][discard_mask].float()
+                        pong_trap_n += int(ypt.numel())
+                        pong_trap_brier += float(((ppt - ypt) ** 2).sum().item())
+                    if len(oracle_t) >= 7 and out.big_dealin_logits is not None:
+                        pbd = torch.sigmoid(out.big_dealin_logits[discard_mask].float())
+                        ybd = oracle_t[6][discard_mask].float()
+                        big_dealin_n += int(ybd.numel())
+                        big_dealin_brier += float(((pbd - ybd) ** 2).sum().item())
                 unseen_sum = o_loc.sum(dim=-1)
                 loc_mask = play_mask.unsqueeze(-1) & (unseen_sum > 0.5)
                 if loc_mask.any():
@@ -326,6 +380,8 @@ def _evaluate(
             "tenpai_brier": round(tenpai_brier / max(1, tenpai_n), 5) if tenpai_n else None,
             "tenpai_acc": round(tenpai_correct / max(1, tenpai_n), 4) if tenpai_n else None,
             "pure_brier": round(pure_brier / max(1, pure_n), 5) if pure_n else None,
+            "pong_trap_brier": round(pong_trap_brier / max(1, pong_trap_n), 5) if pong_trap_n else None,
+            "big_dealin_brier": round(big_dealin_brier / max(1, big_dealin_n), 5) if big_dealin_n else None,
         }
     return res
 
@@ -362,6 +418,13 @@ def main() -> None:
     parser.add_argument("--w-loc", type=float, default=0.6)
     parser.add_argument("--w-tenpai", type=float, default=0.5)
     parser.add_argument("--w-pure", type=float, default=0.5)
+    parser.add_argument("--w-pong-trap", type=float, default=0.5)
+    parser.add_argument("--w-big-dealin", type=float, default=0.8)
+    parser.add_argument(
+        "--enable-gen4-aux",
+        action="store_true",
+        help="Enable Gen4 Oracle auxiliary heads (pong_trap + big_dealin); requires shards built with --with-gen4-oracle",
+    )
     parser.add_argument("--label-smoothing", type=float, default=0.0)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--val-shards", type=int, default=0, help="Number of tail shards for val (0 = auto 5%, min 1)")
@@ -414,6 +477,9 @@ def main() -> None:
 
     has_oracle = _shard_has_oracle(shards[0])
     enable_aux = bool(has_oracle and args.aux_weight > 0.0)
+    enable_gen4_aux = bool(enable_aux and args.enable_gen4_aux)
+    if enable_gen4_aux and not _shard_has_gen4_oracle(shards[0]):
+        raise ValueError("--enable-gen4-aux requires shards generated with --with-gen4-oracle")
     cfg = TileSeqNetConfig(
         d_model=args.d_model,
         d_seq=args.d_seq,
@@ -423,6 +489,7 @@ def main() -> None:
         dropout=args.dropout,
         enable_aux_heads=enable_aux,
         enable_cross_attn=args.enable_cross_attn,
+        enable_gen4_aux_heads=enable_gen4_aux,
     )
     model = TileSeqNet(cfg).to(device)
     if args.init_weights is not None and not (args.resume and state_path.is_file()):
@@ -518,6 +585,8 @@ def main() -> None:
                         auxloss, _ = _compute_aux_loss(
                             out, ph_t, oracle_t,
                             w_dealin=args.w_dealin, w_loc=args.w_loc, w_tenpai=args.w_tenpai, w_pure=args.w_pure,
+                            w_pong_trap=args.w_pong_trap if enable_gen4_aux else 0.0,
+                            w_big_dealin=args.w_big_dealin if enable_gen4_aux else 0.0,
                         )
                         loss = ploss + args.value_weight * vloss + args.aux_weight * auxloss
                     else:
@@ -554,6 +623,8 @@ def main() -> None:
             w_loc=args.w_loc,
             w_tenpai=args.w_tenpai,
             w_pure=args.w_pure,
+            w_pong_trap=args.w_pong_trap if enable_gen4_aux else 0.0,
+            w_big_dealin=args.w_big_dealin if enable_gen4_aux else 0.0,
         )
         elapsed = time.time() - t0
         tr_acc = tr_correct / max(1, tr_n)
@@ -603,9 +674,12 @@ def main() -> None:
         aux_str = ""
         if enable_aux and val_m.get("oracle"):
             om = val_m["oracle"]
+            g4_str = ""
+            if om.get("pong_trap_brier") is not None and om.get("big_dealin_brier") is not None:
+                g4_str = f" ptBr={om['pong_trap_brier']:.4f} bdBr={om['big_dealin_brier']:.4f}"
             aux_str = (
                 f" | aux(dBr={om['dealin_brier']:.4f} wBr={om['wall_brier']:.4f} "
-                f"tpAcc={om['tenpai_acc']:.3f} pBr={om['pure_brier']:.4f})"
+                f"tpAcc={om['tenpai_acc']:.3f} pBr={om['pure_brier']:.4f}{g4_str})"
             )
         print(
             f"[Epoch {epoch:02d}/{args.epochs:02d}] lr={lr_now:.2e} | "

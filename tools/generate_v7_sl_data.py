@@ -35,8 +35,10 @@ from decision_core.build import build_decision_snapshot
 from decision_core.types import PublicEvent
 from decision_strategy import recommend as ds_recommend
 from engine.config import active_rule_config
+from engine.fan_calc import WinContext, calculate_fan
 from engine.game import Game
-from engine.tiles import SUITS, full_wall
+from engine.hand import Hand
+from engine.tiles import SUITS, Tile, full_wall
 from learning.models.tile_seq_net import (
     V7_ACTION_SIZE,
     V7_GLOBAL_DIM,
@@ -182,6 +184,78 @@ def extract_oracle_labels(
     return dealin, tile_loc, opp_tenpai, opp_pure, opp_active
 
 
+def extract_gen4_oracle_labels(
+    state,
+    actor: int,
+    cfg=None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract Gen4 exact ground-truth tactical risk labels strictly for SL auxiliary heads.
+
+    Never fed into model inputs. Returns:
+    - `oracle_pong_trap`  [27] uint8 (0/1: discarding t lets >=1 active UNREADY opp pong t directly into tenpai)
+    - `oracle_big_dealin` [27] uint8 (0/1: discarding t deals into >=1 active tenpai opp with >=2 fan payout)
+    """
+    pong_trap = np.zeros((V7_NUM_TILES,), dtype=np.uint8)
+    big_dealin = np.zeros((V7_NUM_TILES,), dtype=np.uint8)
+    if state.phase != "play":
+        return pong_trap, big_dealin
+    rule_cfg = cfg if cfg is not None else active_rule_config()
+
+    for offset in (1, 2, 3):
+        opp = (actor + offset) % 4
+        if state.won[opp]:
+            continue
+        h = state.hands[opp]
+        void_suit = state.void_suits[opp]
+        void_idx = SUITS.index(void_suit) if void_suit is not None else None
+        has_void = void_idx is not None and any(h.counts[void_idx * 9 + r] > 0 for r in range(9))
+        n_melds = len(h.melds)
+
+        is_tenpai = False
+        waits: list[int] = []
+        if not has_void and sum(h.counts) % 3 == 1:
+            if fast_shanten_hand(h.counts, n_melds, void_idx) == 0:
+                waits = list(fast_useful_indices(h.counts, n_melds, void_idx, 0))
+                if waits:
+                    is_tenpai = True
+
+        if is_tenpai:
+            for wi in waits:
+                trial = Hand(counts=list(h.counts), melds=list(h.melds))
+                trial.add(Tile.from_index(wi))
+                if calculate_fan(trial, WinContext(), rule_cfg).fan >= 2:
+                    big_dealin[wi] = 1
+        elif sum(h.counts) >= 4:
+            # Unready opponent: check which tiles t they can pong AND immediately discard into tenpai
+            c_work = list(h.counts)
+            for ti in range(V7_NUM_TILES):
+                if c_work[ti] < 2:
+                    continue
+                if void_idx is not None and (ti // 9) == void_idx:
+                    continue
+                c_work[ti] -= 2
+                # Fast void-count precheck: after pong, discarding 1 tile can clear at most 1 remaining void tile
+                v_rem = sum(c_work[void_idx * 9 + r] for r in range(9)) if void_idx is not None else 0
+                if v_rem <= 1:
+                    found = False
+                    for di in range(V7_NUM_TILES):
+                        if c_work[di] <= 0:
+                            continue
+                        if v_rem == 1 and (void_idx is None or (di // 9) != void_idx):
+                            continue
+                        c_work[di] -= 1
+                        if fast_shanten_hand(c_work, n_melds + 1, void_idx) == 0:
+                            if fast_useful_indices(c_work, n_melds + 1, void_idx, 0):
+                                found = True
+                        c_work[di] += 1
+                        if found:
+                            pong_trap[ti] = 1
+                            break
+                c_work[ti] += 2
+
+    return pong_trap, big_dealin
+
+
 def _init_worker(teacher_names: list[str]) -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
@@ -244,7 +318,7 @@ def _phase_id(rs_game) -> int:
 
 
 def _generate_shard(args: tuple) -> dict:
-    shard_idx, seed_start, num_games, teacher_names, record_names, keep_forced, with_oracle, out_dir_str = args
+    shard_idx, seed_start, num_games, teacher_names, record_names, keep_forced, with_oracle, with_gen4_oracle, out_dir_str = args
     import mahjong_rust
 
     record_set = set(record_names) if record_names else None
@@ -271,6 +345,8 @@ def _generate_shard(args: tuple) -> dict:
     oracle_tenpai_list: list[np.ndarray] = []
     oracle_pure_list: list[np.ndarray] = []
     oracle_active_list: list[np.ndarray] = []
+    oracle_pong_trap_list: list[np.ndarray] = []
+    oracle_big_dealin_list: list[np.ndarray] = []
 
     try:
         rs_game = mahjong_rust.RustGame(
@@ -359,6 +435,10 @@ def _generate_shard(args: tuple) -> dict:
                     oracle_tenpai_list.append(o_tp)
                     oracle_pure_list.append(o_pure)
                     oracle_active_list.append(o_act)
+                    if with_gen4_oracle:
+                        o_pt, o_bd = extract_gen4_oracle_labels(py_game.state, actor, cfg)
+                        oracle_pong_trap_list.append(o_pt)
+                        oracle_big_dealin_list.append(o_bd)
 
             rec.step(actor, act)
             rs_game.step_index(actor, act_idx)
@@ -387,6 +467,9 @@ def _generate_shard(args: tuple) -> dict:
         arrays["oracle_opp_tenpai"] = np.stack(oracle_tenpai_list, axis=0) if n else np.zeros((0, 3), dtype=np.uint8)
         arrays["oracle_opp_pure"] = np.stack(oracle_pure_list, axis=0) if n else np.zeros((0, 3, 3), dtype=np.uint8)
         arrays["oracle_opp_active"] = np.stack(oracle_active_list, axis=0) if n else np.zeros((0, 3), dtype=np.uint8)
+        if with_gen4_oracle:
+            arrays["oracle_pong_trap"] = np.stack(oracle_pong_trap_list, axis=0) if n else np.zeros((0, V7_NUM_TILES), dtype=np.uint8)
+            arrays["oracle_big_dealin"] = np.stack(oracle_big_dealin_list, axis=0) if n else np.zeros((0, V7_NUM_TILES), dtype=np.uint8)
     np.savez_compressed(tmp_path, **arrays)
     os.replace(tmp_path, shard_path)
     _release_caches()
@@ -428,6 +511,11 @@ def main() -> None:
         help="Disable saving the 4 Oracle auxiliary belief labels (dealin, tile_loc, opp_tenpai, opp_pure)",
     )
     parser.add_argument(
+        "--with-gen4-oracle",
+        action="store_true",
+        help="Also save Gen4 Oracle risk labels (oracle_pong_trap, oracle_big_dealin) in shards",
+    )
+    parser.add_argument(
         "--keep-forced",
         action="store_true",
         help="Also record trivial single-legal-action steps (default: skip them)",
@@ -466,6 +554,7 @@ def main() -> None:
                 existing[int(sh["shard_idx"])] = sh
 
     with_oracle = not args.no_oracle
+    with_gen4_oracle = bool(with_oracle and args.with_gen4_oracle)
     tasks = []
     num_shards = (args.games + args.shard_games - 1) // args.shard_games
     for s_idx in range(num_shards):
@@ -473,10 +562,10 @@ def main() -> None:
             continue
         s_seed = args.seed_start + s_idx * args.shard_games
         s_games = min(args.shard_games, args.games - s_idx * args.shard_games)
-        tasks.append((s_idx, s_seed, s_games, teacher_names, record_names, args.keep_forced, with_oracle, str(args.out)))
+        tasks.append((s_idx, s_seed, s_games, teacher_names, record_names, args.keep_forced, with_oracle, with_gen4_oracle, str(args.out)))
 
     print(
-        f"v7 SL data gen: teachers={teacher_names} record={record_names or 'ALL'} | oracle_aux={with_oracle} | total_games={args.games} ({num_shards} shards) | "
+        f"v7 SL data gen: teachers={teacher_names} record={record_names or 'ALL'} | oracle_aux={with_oracle} gen4_aux={with_gen4_oracle} | total_games={args.games} ({num_shards} shards) | "
         f"resumed={len(existing)} | pending={len(tasks)} | workers={args.workers}",
         flush=True,
     )
@@ -487,10 +576,11 @@ def main() -> None:
     def _save_manifest() -> None:
         shards_sorted = [completed[k] for k in sorted(completed.keys())]
         payload = {
-            "version": "v7_sl_npz_v2" if with_oracle else "v7_sl_npz_v1",
+            "version": "v7_sl_npz_v3" if with_gen4_oracle else ("v7_sl_npz_v2" if with_oracle else "v7_sl_npz_v1"),
             "teachers": teacher_names,
             "record_teachers": record_names or teacher_names,
             "with_oracle": with_oracle,
+            "with_gen4_oracle": with_gen4_oracle,
             "seed_start": args.seed_start,
             "total_games": sum(s["games"] for s in shards_sorted),
             "total_samples": sum(s["samples"] for s in shards_sorted),

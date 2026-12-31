@@ -46,6 +46,8 @@ class TileSeqAuxOutput(NamedTuple):
     tile_loc_logits: torch.Tensor | None
     opp_tenpai_logits: torch.Tensor | None
     opp_pure_logits: torch.Tensor | None
+    pong_trap_logits: torch.Tensor | None = None
+    big_dealin_logits: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,7 @@ class TileSeqNetConfig:
     dropout: float = 0.05
     enable_aux_heads: bool = False
     enable_cross_attn: bool = False
+    enable_gen4_aux_heads: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -231,11 +234,19 @@ class TileSeqNet(nn.Module):
             self.aux_tile_loc_head = nn.Linear(c.d_model, 4)        # [B, 27, 4] (wall, next, across, prev)
             self.aux_opp_tenpai_head = nn.Linear(c.d_model * 2, 3)  # [B, 3] P(opp rel 1..3 is tenpai)
             self.aux_opp_pure_head = nn.Linear(c.d_model * 2, 9)    # [B, 3, 3] P(opp rel 1..3 pure W/T/B)
+            if c.enable_gen4_aux_heads:
+                self.aux_pong_trap_head = nn.Linear(c.d_model, 1)   # [B, 27] P(unready opp pongs t -> tenpai)
+                self.aux_big_dealin_head = nn.Linear(c.d_model, 1)  # [B, 27] P(discard t deals in >=2 fan)
+            else:
+                self.aux_pong_trap_head = None
+                self.aux_big_dealin_head = None
         else:
             self.aux_dealin_head = None
             self.aux_tile_loc_head = None
             self.aux_opp_tenpai_head = None
             self.aux_opp_pure_head = None
+            self.aux_pong_trap_head = None
+            self.aux_big_dealin_head = None
 
     def _encode_sequence_full(
         self, seq_tiles: torch.Tensor, seq_meta: torch.Tensor
@@ -375,6 +386,8 @@ class TileSeqNet(nn.Module):
         if self.aux_dealin_head is None:
             return TileSeqAuxOutput(policy_logits, value, None, None, None, None), g
         bsz = h.shape[0]
+        pong_trap_logits = self.aux_pong_trap_head(h).squeeze(-1) if self.aux_pong_trap_head is not None else None
+        big_dealin_logits = self.aux_big_dealin_head(h).squeeze(-1) if self.aux_big_dealin_head is not None else None
         return (
             TileSeqAuxOutput(
                 policy_logits=policy_logits,
@@ -383,6 +396,8 @@ class TileSeqNet(nn.Module):
                 tile_loc_logits=self.aux_tile_loc_head(h),
                 opp_tenpai_logits=self.aux_opp_tenpai_head(g),
                 opp_pure_logits=self.aux_opp_pure_head(g).view(bsz, 3, 3),
+                pong_trap_logits=pong_trap_logits,
+                big_dealin_logits=big_dealin_logits,
             ),
             g,
         )
@@ -404,6 +419,8 @@ class TileSeqNet(nn.Module):
         tile_loc_logits = self.aux_tile_loc_head(h)                            # [B, 27, 4]
         opp_tenpai_logits = self.aux_opp_tenpai_head(g)                        # [B, 3]
         opp_pure_logits = self.aux_opp_pure_head(g).view(bsz, 3, 3)            # [B, 3, 3]
+        pong_trap_logits = self.aux_pong_trap_head(h).squeeze(-1) if self.aux_pong_trap_head is not None else None
+        big_dealin_logits = self.aux_big_dealin_head(h).squeeze(-1) if self.aux_big_dealin_head is not None else None
         return TileSeqAuxOutput(
             policy_logits=policy_logits,
             value=value,
@@ -411,6 +428,8 @@ class TileSeqNet(nn.Module):
             tile_loc_logits=tile_loc_logits,
             opp_tenpai_logits=opp_tenpai_logits,
             opp_pure_logits=opp_pure_logits,
+            pong_trap_logits=pong_trap_logits,
+            big_dealin_logits=big_dealin_logits,
         )
 
     @torch.no_grad()
@@ -425,9 +444,14 @@ class TileSeqNet(nn.Module):
         out = self.forward_with_aux(tile_obs, global_obs, seq_tiles, seq_meta)
         if out.dealin_logits is None:
             raise RuntimeError("TileSeqNet was constructed with enable_aux_heads=False")
-        return {
+        res = {
             "dealin_prob": torch.sigmoid(out.dealin_logits),
             "tile_loc_prob": torch.softmax(out.tile_loc_logits, dim=-1),
             "opp_tenpai_prob": torch.sigmoid(out.opp_tenpai_logits),
             "opp_pure_prob": torch.sigmoid(out.opp_pure_logits),
         }
+        if out.pong_trap_logits is not None:
+            res["pong_trap_prob"] = torch.sigmoid(out.pong_trap_logits)
+        if out.big_dealin_logits is not None:
+            res["big_dealin_prob"] = torch.sigmoid(out.big_dealin_logits)
+        return res

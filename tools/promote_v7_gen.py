@@ -537,6 +537,156 @@ def diagnose_arena_losses(games: list[dict], target_policy: str, top_worst: int 
     return out
 
 
+_BREAKDOWN_LABELS = {
+    "win_gain": "胡牌得分",
+    "dealin_normal": "普通点炮失分",
+    "dealin_flush": "清一色点炮失分",
+    "opp_selfdraw": "对手自摸失分",
+    "kong": "杠钱净得失",
+    "chajiao": "流局查叫净得失",
+    "tax_refund": "流局无叫退税",
+}
+
+
+def compare_arena_policies(
+    games: list[dict],
+    candidate_policy: str,
+    baseline_policy: str,
+) -> dict[str, Any]:
+    """Exact same-deal paired component diff (`candidate - baseline`) for generational triage.
+
+    Breaks down the overall paired score margin into:
+    - Core rates (hu, self_draw, flush, big_win, dealt_in, dealt_in_to_flush, blowup, unready_end, kongs)
+    - Exact zero-residual score_breakdown components (win_gain, dealin_normal, dealin_flush,
+      opp_selfdraw, kong, chajiao, tax_refund) whose paired deltas sum to exact overall score diff.
+    - Ranked Gen-next optimization priorities.
+    """
+    metric_keys = (
+        "score",
+        "won",
+        "self_draw",
+        "flush",
+        "big_win",
+        "dealt_in",
+        "dealt_in_to_flush",
+        "blowup",
+        "unready_end",
+        "kongs",
+    )
+    breakdown_keys = tuple(_BREAKDOWN_LABELS.keys())
+
+    by_deal_c: dict[int, list[dict]] = {}
+    by_deal_b: dict[int, list[dict]] = {}
+    has_breakdown = False
+    for g in games:
+        d_idx = int(g.get("deal_idx", g.get("seed", 0)))
+        for s in g.get("seats", ()):
+            p = s.get("policy")
+            if p == candidate_policy:
+                by_deal_c.setdefault(d_idx, []).append(s)
+                if isinstance(s.get("score_breakdown"), dict):
+                    has_breakdown = True
+            elif p == baseline_policy:
+                by_deal_b.setdefault(d_idx, []).append(s)
+                if isinstance(s.get("score_breakdown"), dict):
+                    has_breakdown = True
+
+    common = sorted(set(by_deal_c) & set(by_deal_b))
+    if not common:
+        return {
+            "candidate": candidate_policy,
+            "baseline": baseline_policy,
+            "deals": 0,
+            "metrics": {},
+            "breakdown": {},
+            "gen_next_focus": [],
+        }
+
+    def _paired_stat(getter) -> dict[str, Any]:
+        vals_c = [float(np.mean([getter(s) for s in by_deal_c[d]])) for d in common]
+        vals_b = [float(np.mean([getter(s) for s in by_deal_b[d]])) for d in common]
+        diffs = [c - b for c, b in zip(vals_c, vals_b)]
+        mean_c = float(np.mean(vals_c))
+        mean_b = float(np.mean(vals_b))
+        mean_d = float(np.mean(diffs))
+        sd = float(np.std(diffs, ddof=1)) if len(diffs) > 1 else 0.0
+        se = sd / math.sqrt(len(diffs))
+        ci95 = 1.96 * se
+        z = (mean_d / se) if se > 1e-12 else 0.0
+        return {
+            "candidate": round(mean_c, 4),
+            "baseline": round(mean_b, 4),
+            "diff": round(mean_d, 4),
+            "ci95": round(ci95, 4),
+            "z": round(z, 2),
+            "significant": abs(mean_d) > ci95 and len(common) >= 20,
+        }
+
+    def _seat_metric(s: dict, key: str) -> float:
+        if key in ("won", "self_draw", "flush", "big_win", "blowup", "unready_end"):
+            return 1.0 if s.get(key) else 0.0
+        return float(s.get(key, 0.0))
+
+    metrics_out = {
+        k: _paired_stat(lambda s, kk=k: _seat_metric(s, kk))
+        for k in metric_keys
+    }
+
+    breakdown_out: dict[str, Any] = {}
+    if has_breakdown:
+        for bk in breakdown_keys:
+            row = _paired_stat(
+                lambda s, kk=bk: float((s.get("score_breakdown") or {}).get(kk, 0.0))
+            )
+            row["label"] = _BREAKDOWN_LABELS[bk]
+            breakdown_out[bk] = row
+
+    # Actionable triage: rank candidate's worst loss sources and any negative paired diffs vs baseline
+    focus: list[dict[str, Any]] = []
+    if breakdown_out:
+        loss_items = [
+            (k, v)
+            for k, v in breakdown_out.items()
+            if k in ("dealin_flush", "dealin_normal", "chajiao", "tax_refund", "opp_selfdraw")
+        ]
+        loss_items.sort(key=lambda kv: kv[1]["candidate"])  # most negative pts/game first
+        for k, v in loss_items[:3]:
+            focus.append(
+                {
+                    "area": k,
+                    "label": v["label"],
+                    "candidate_pts_per_game": v["candidate"],
+                    "diff_vs_baseline": v["diff"],
+                    "z": v["z"],
+                }
+            )
+        regressions = [
+            (k, v) for k, v in breakdown_out.items() if v["diff"] <= -0.02
+        ]
+        regressions.sort(key=lambda kv: kv[1]["diff"])
+        for k, v in regressions:
+            if not any(item["area"] == k for item in focus):
+                focus.append(
+                    {
+                        "area": k,
+                        "label": f"{v['label']} (较基线退步)",
+                        "candidate_pts_per_game": v["candidate"],
+                        "diff_vs_baseline": v["diff"],
+                        "z": v["z"],
+                    }
+                )
+
+    return {
+        "candidate": candidate_policy,
+        "baseline": baseline_policy,
+        "deals": len(common),
+        "has_score_breakdown": has_breakdown,
+        "metrics": metrics_out,
+        "breakdown": breakdown_out,
+        "gen_next_focus": focus,
+    }
+
+
 def evaluate_promotion_decision(
     *,
     neural_score: float | None = None,
@@ -1059,6 +1209,43 @@ def _cmd_diagnose(args: argparse.Namespace) -> None:
         args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def _cmd_compare(args: argparse.Namespace) -> None:
+    data = json.loads(args.arena_json.read_text(encoding="utf-8"))
+    games = data.get("games", [])
+    rep = compare_arena_policies(games, args.candidate, args.baseline)
+    print(
+        f"=== Paired Generational Compare: {args.candidate} vs {args.baseline} "
+        f"({rep['deals']} paired deals) ==="
+    )
+    for k, m in rep["metrics"].items():
+        sig = " *" if m["significant"] else ""
+        print(
+            f"  {k:18s}: cand={m['candidate']:+8.4f} | base={m['baseline']:+8.4f} | "
+            f"diff={m['diff']:+8.4f} ±{m['ci95']:.4f} (z={m['z']:+5.2f}){sig}"
+        )
+    if rep["breakdown"]:
+        print("\nExact Score Breakdown Attribution (pts/game, sums to exact score diff):")
+        diff_sum = 0.0
+        for k, b in rep["breakdown"].items():
+            diff_sum += float(b["diff"])
+            sig = " *" if b["significant"] else ""
+            print(
+                f"  {k:15s} ({b['label']:8s}): cand={b['candidate']:+7.4f} | base={b['baseline']:+7.4f} | "
+                f"diff={b['diff']:+7.4f} ±{b['ci95']:.4f} (z={b['z']:+5.2f}){sig}"
+            )
+        print(f"  {'SUM':15s}           : diff_sum={diff_sum:+.4f} vs score_diff={rep['metrics']['score']['diff']:+.4f}")
+    if rep["gen_next_focus"]:
+        print("\nTop Gen-Next Optimization Focus Areas:")
+        for item in rep["gen_next_focus"]:
+            print(
+                f"  - {item['area']:15s} ({item['label']}): cand={item['candidate_pts_per_game']:+.4f} pts/g | "
+                f"vs_base={item['diff_vs_baseline']:+.4f} (z={item['z']:+.2f})"
+            )
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
 def _cmd_show(args: argparse.Namespace) -> None:
     reg = load_registry(args.registry)
     print(f"=== v7 League Registry ({args.registry}) ===")
@@ -1149,6 +1336,16 @@ def main() -> None:
     p_diag.add_argument("--top-worst", type=int, default=10)
     p_diag.add_argument("--out", type=Path, default=None)
     p_diag.set_defaults(func=_cmd_diagnose)
+
+    p_cmp = sub.add_parser(
+        "compare",
+        help="Side-by-side paired component & score_breakdown attribution diff between two arena policies",
+    )
+    p_cmp.add_argument("--arena-json", type=Path, required=True)
+    p_cmp.add_argument("--candidate", type=str, default="v7_ppo")
+    p_cmp.add_argument("--baseline", type=str, default="v7_sl")
+    p_cmp.add_argument("--out", type=Path, default=None)
+    p_cmp.set_defaults(func=_cmd_compare)
 
     p_show = sub.add_parser("show", help="Print league registry leaderboard")
     p_show.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
