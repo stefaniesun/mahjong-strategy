@@ -768,6 +768,76 @@ def test_added_kong_immediate_respects_endgame_rob_kong_guard_and_late_unready_g
     assert res["verdict"] == "慎杠"
 
 
+def test_neural_advisor_zeroes_mathematically_impossible_dealin_tiles():
+    """Public combinatorial zero-dealin guard:
+    1) 9T with unres[9T]==0 and unres[8T]==0 cannot form pair/triplet/7-pairs OR 789 sequence -> 0.0;
+    2) 8T with unres[8T]==0, unres[9T]==0, unres[6T]=2, unres[7T]=4 can STILL lose to 67T -> non-zero;
+    3) Against a 4-meld tanki opponent (hand.size == 1), 8T with unres[8T]==0 cannot win via 67T -> 0.0."""
+    import numpy as np
+    from decision_review.neural_advisor import _apply_public_conservation_guards
+
+    game = Game(seed=441)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 0
+    state.void_suits = [Suit.WAN, Suit.BING, Suit.TIAO, Suit.TIAO]
+    # Seat 1 (only non-void Tiao opponent) has 7 concealed tiles (2 pongs)
+    state.hands[1] = Hand.from_strings("1W 2W 3W 4W 5W 6T 7T".split())
+    state.hands[1].add_meld(Meld(MeldKind.PONG, (parse_tile("8T"),) * 3, exposed=True, from_player=2))
+    state.hands[1].add_meld(Meld(MeldKind.PONG, (parse_tile("9T"),) * 3, exposed=True, from_player=3))
+
+    unres = [2] * 27
+    unres[16] = 0  # 8T: 4/4 visible
+    unres[17] = 0  # 9T: 4/4 visible
+    unres[15] = 4  # 7T: live
+    unres[14] = 2  # 6T: live
+    snap_dict = {"beliefs": {"tile_location": [{"unresolved_count": u} for u in unres]}}
+
+    dealin_raw = np.full(27, 0.15, dtype=np.float32)
+    dealin_raw[17] = 0.0364
+    dealin_raw[16] = 0.1855
+    loc_raw = np.full((27, 4), 0.25, dtype=np.float32)
+    tenpai_raw = np.array([0.85, 0.33, 0.87], dtype=np.float32)
+    pure_raw = np.full((3, 3), 0.10, dtype=np.float32)
+
+    out = _apply_public_conservation_guards(
+        engine_state=state,
+        viewer=0,
+        dealin_raw=dealin_raw,
+        loc_raw=loc_raw,
+        tenpai_raw=tenpai_raw,
+        pure_raw=pure_raw,
+        snapshot_dict=snap_dict,
+        enumeration=None,
+        winner_beliefs=[],
+        known_tiles_by_seat={},
+    )
+    assert out["dealin_prob"][17] == 0.0
+    assert "9T" in out["exact_safe_tiles"]
+    assert out["dealin_prob"][16] == pytest.approx(0.1855, abs=1e-4)
+    assert "8T" not in out["exact_safe_tiles"]
+
+    # Now Seat 1 has 4 melds (hand.size == 1, tanki only) -> 8T is also 100% safe since unres[8T]==0!
+    state.hands[1] = Hand.from_strings(["7T"])
+    for code in ("8T", "9T", "1W", "2W"):
+        state.hands[1].add_meld(Meld(MeldKind.PONG, (parse_tile(code),) * 3, exposed=True, from_player=2))
+    out_tanki = _apply_public_conservation_guards(
+        engine_state=state,
+        viewer=0,
+        dealin_raw=dealin_raw,
+        loc_raw=loc_raw,
+        tenpai_raw=tenpai_raw,
+        pure_raw=pure_raw,
+        snapshot_dict=snap_dict,
+        enumeration=None,
+        winner_beliefs=[],
+        known_tiles_by_seat={},
+    )
+    assert out_tanki["dealin_prob"][16] == 0.0
+    assert "8T" in out_tanki["exact_safe_tiles"]
+
+
+
 
 
 

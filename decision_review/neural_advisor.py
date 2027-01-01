@@ -283,34 +283,54 @@ def _apply_public_conservation_guards(
                 p_row.append(round(float(np.clip(pure_raw[rel_idx, s_idx], 0.0, 1.0)), 4))
         opp_pure_out[str(seat)] = p_row
 
-    # Deal-in probability per tile [27]
-    active_opps = [
-        (viewer + off) % 4
-        for off in (1, 2, 3)
-        if not engine_state.won[(viewer + off) % 4]
-    ]
-    dealin_out: list[float] = []
-    for ti in range(27):
-        s_code = SUIT_CODES[ti // 9]
-        # Only active opponents not proven unready and NOT void in s_code can ever win on tile ti
-        capable_opps = [
-            opp
-            for opp in active_opps
-            if not seat_guaranteed_safe[opp]
-            and (engine_state.void_suits[opp] is None or engine_state.void_suits[opp].value != s_code)
-        ]
-        if not capable_opps:
-            dealin_out.append(0.0)
-        else:
-            dealin_out.append(round(float(np.clip(dealin_raw[ti], 0.0, 1.0)), 4))
-
-    # Tile location probabilities [27] -> {wall, next, across, previous} + exact wall-lock deductions
+    # Compute public unresolved counts first so both deal-in conservation and tile-location share them
     wall_empty = len(engine_state.wall) == 0
     snap_locs = snapshot_dict.get("beliefs", {}).get("tile_location") or []
     unres_by_idx = [
         int(snap_locs[ti]["unresolved_count"]) if ti < len(snap_locs) else 1
         for ti in range(27)
     ]
+
+    # Deal-in probability per tile [27] with 100% exact public combinatorial safety guards:
+    # A discard tile `ti` can complete a winning hand for an active non-void opponent ONLY IF:
+    #   (a) opponent can hold >=1 copy of `ti` (pair / triplet / seven-pairs) -> unres[ti] >= 1, OR
+    #   (b) opponent has concealed hand size >= 2 AND at least one sequence partner pair
+    #       (r-2,r-1), (r-1,r+1), or (r+1,r+2) in the same suit both have unres >= 1.
+    active_opps = [
+        (viewer + off) % 4
+        for off in (1, 2, 3)
+        if not engine_state.won[(viewer + off) % 4]
+    ]
+    dealin_out: list[float] = []
+    exact_safe_tiles: list[str] = []
+    for ti in range(27):
+        s_idx, rank = ti // 9, (ti % 9) + 1
+        s_code = SUIT_CODES[s_idx]
+        code = f"{rank}{s_code}"
+        can_pair_or_triplet = unres_by_idx[ti] >= 1
+        can_seq_global = (
+            (rank >= 3 and unres_by_idx[ti - 2] >= 1 and unres_by_idx[ti - 1] >= 1)
+            or (2 <= rank <= 8 and unres_by_idx[ti - 1] >= 1 and unres_by_idx[ti + 1] >= 1)
+            or (rank <= 7 and unres_by_idx[ti + 1] >= 1 and unres_by_idx[ti + 2] >= 1)
+        )
+        # Only active opponents not proven unready, NOT void in s_code, and combinatorially able to win `ti`
+        capable_opps = [
+            opp
+            for opp in active_opps
+            if not seat_guaranteed_safe[opp]
+            and (engine_state.void_suits[opp] is None or engine_state.void_suits[opp].value != s_code)
+            and (
+                can_pair_or_triplet
+                or (can_seq_global and engine_state.hands[opp].size >= 2)
+            )
+        ]
+        if not capable_opps:
+            dealin_out.append(0.0)
+            exact_safe_tiles.append(code)
+        else:
+            dealin_out.append(round(float(np.clip(dealin_raw[ti], 0.0, 1.0)), 4))
+
+    # Tile location probabilities [27] -> {wall, next, across, previous} + exact wall-lock deductions
     certain_wall_set = set((enumeration or {}).get("certain_wall") or [])
     wb_impossible: dict[int, set[str]] = {
         int(r["player_id"]): set(r.get("impossible_tiles") or [])
@@ -514,6 +534,7 @@ def _apply_public_conservation_guards(
 
     return {
         "dealin_prob": dealin_out,
+        "exact_safe_tiles": exact_safe_tiles,
         "tile_location": loc_out,
         "opp_tenpai": opp_tenpai_out,
         "opp_pure_suit": opp_pure_out,

@@ -242,6 +242,9 @@ function safetyForCandidate(c) {
     if (allKnownSafe) {
       prob = 0;
       source = "全员未听";
+    } else if (Array.isArray(nn?.exact_safe_tiles) && nn.exact_safe_tiles.includes(code)) {
+      prob = 0;
+      source = "绝对安全";
     } else if (nnProb !== null) {
       prob = nnProb;
       source = `${nn?.gen_tag || "Gen3"} 读牌网`;
