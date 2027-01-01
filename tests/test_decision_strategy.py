@@ -462,7 +462,9 @@ def test_review_ui_static_assets_reflect_upgraded_engine():
     assert "握换出缺门" in analysis_js
     assert "safetyMeter" in analysis_js and "safetyPill" in analysis_js
     assert "opponentRhythm" in analysis_js and "enumInsightsHtml" in analysis_js
-    assert "pureSuitMonitorPanel" in analysis_js
+    assert "opponentsMonitorPanel" in analysis_js
+    assert "sevenPairsStatus" in table_js
+    assert "双响胡" in classic_js
     assert "safetyForCandidate" in table_js and "riskColors" in table_js and "pureSuitStatus" in table_js
     assert "hand-safe" in classic_js and ".hand-safe" in table_css
     assert "flush-chip" in classic_js and ".flush-chip" in table_css

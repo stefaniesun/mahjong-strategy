@@ -57,6 +57,9 @@ class GameState:
     pending_discard: PendingDiscard | None = None
 
     pending_winners: list[int] = field(default_factory=list)
+    pending_discard_winners_done: list[int] = field(default_factory=list)
+    pending_passed_winners: list[tuple[int, bool, int]] = field(default_factory=list)
+    reconsidered_winners: list[int] = field(default_factory=list)
     pending_passers: list[int] = field(default_factory=list)
     pending_rob_kong: PendingRobKong | None = None
 

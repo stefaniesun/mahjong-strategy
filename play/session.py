@@ -186,6 +186,16 @@ class GameSession:
         for step in steps:
             player = int(step["player"])
             action = action_from_dict(step["action"])
+            while (
+                self.state.reconsidered_winners
+                and next_actor(self.game) in self.state.reconsidered_winners
+                and next_actor(self.game) != player
+            ):
+                rec_p = next_actor(self.game)
+                assert rec_p is not None
+                pass_act = Action(ActionKind.PASS)
+                self.recorder.step(rec_p, pass_act)
+                self.log.steps.append({"player": rec_p, "action": action_to_dict(pass_act)})
             self.recorder.step(player, action)
             self.log.steps.append({"player": player, "action": action_to_dict(action)})
         self.events = []
@@ -511,9 +521,20 @@ class GameSession:
 
         pending = None
         if state.pending_discard is not None:
-            pending = {"seat": state.pending_discard.discarder, "tile": tile_to_str(state.pending_discard.tile)}
+            pending = {
+                "seat": state.pending_discard.discarder,
+                "tile": tile_to_str(state.pending_discard.tile),
+                "winners_done": list(state.pending_discard_winners_done),
+                "reconsider": HUMAN in state.reconsidered_winners,
+            }
         elif state.pending_rob_kong is not None:
-            pending = {"seat": state.pending_rob_kong.kong_player, "tile": tile_to_str(state.pending_rob_kong.tile), "rob": True}
+            pending = {
+                "seat": state.pending_rob_kong.kong_player,
+                "tile": tile_to_str(state.pending_rob_kong.tile),
+                "rob": True,
+                "winners_done": list(state.pending_rob_kong.robbers),
+                "reconsider": False,
+            }
 
         decision = None
         if len(legal) > 1:

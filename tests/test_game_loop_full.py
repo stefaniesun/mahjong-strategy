@@ -824,3 +824,88 @@ def test_concealed_kong_after_someone_won_is_not_charged_to_the_winner():
 
     assert state.scores == [4, 0, -2, -2]
     assert state.gang_records[-1].payments == ((2, 2), (3, 2))
+
+
+def test_multi_ron_counter_clockwise_order_and_front_win_back_pass():
+    """When P1 discards and both P2 and P0 can win, P2 acts first; if P2 wins and P0 passes,
+    pending_discard clears cleanly without pong/kong fallthrough and P3 draws next."""
+    game = Game(seed=31)
+    state = game.reset()
+    state.phase = "play"
+    state.current_player = 1
+    state.void_suits = [None, None, None, None]
+    state.wall = [parse_tile("1B"), parse_tile("2B"), parse_tile("3B")]
+    state.hands[1] = Hand.from_strings("5W 6W 7W 8W 9W 1T 2T 3T 4T 5T 6T 7T 8T 9T".split())
+    state.hands[2] = Hand.from_strings("1W 2W 3W 4W 5W 6W 1T 2T 3T 4B 4B 7W 8W".split())
+    state.hands[0] = Hand.from_strings("1W 2W 3W 4W 5W 6W 1T 2T 3T 5B 5B 7W 8W".split())
+    state.hands[3] = Hand.from_strings("1B 2B 3B 4B 5B 6B 7B 8B 9B 9W 9W 1T 2T".split())  # holds 2x 9W!
+
+    game.step(1, Action(ActionKind.DISCARD, tile=parse_tile("9W")))
+    assert state.pending_winners == [2, 0]
+
+    # P2 wins first -> P0 still gets to choose WIN or PASS while seeing P2 already won
+    game.step(2, Action(ActionKind.WIN))
+    assert state.won[2] is True
+    assert state.pending_discard_winners_done == [2]
+    assert state.pending_winners == [0]
+
+    # P0 chooses PASS -> must close immediately (P3 must NOT be offered pong on 9W!) and P3 draws next
+    game.step(0, Action(ActionKind.PASS))
+    assert state.pending_discard is None
+    assert state.passed_hu_lock[0] is True
+    assert state.current_player == 3
+    assert state.last_drawn[3] == parse_tile("3B")
+
+
+def test_multi_ron_reconsider_after_later_seat_wins_both_win_and_insist_pass():
+    """Offline Sichuan '见胡可跟': P3 discards -> P0 passes first -> P2 wins -> P0 gets ONE
+    reconsideration chance to either follow-up WIN (一炮双响) or insist PASS without looping."""
+    def _setup():
+        game = Game(seed=32)
+        state = game.reset()
+        state.phase = "play"
+        state.current_player = 3
+        state.void_suits = [None, None, None, None]
+        state.wall = [parse_tile("1B"), parse_tile("2B"), parse_tile("3B")]
+        state.hands[3] = Hand.from_strings("5W 6W 7W 8W 9W 1T 2T 3T 4T 5T 6T 7T 8T 9T".split())
+        state.hands[0] = Hand.from_strings("1W 2W 3W 4W 5W 6W 1T 2T 3T 5B 5B 7W 8W".split())
+        state.hands[2] = Hand.from_strings("1W 2W 3W 4W 5W 6W 1T 2T 3T 4B 4B 7W 8W".split())
+        state.hands[1] = Hand.from_strings("1B 2B 3B 4B 5B 6B 7B 8B 9B 9W 9W 1T 2T".split())
+        return game, state
+
+    # Branch A: P0 passes -> P2 wins -> P0 reconsiders and joins 一炮双响!
+    g1, s1 = _setup()
+    g1.step(3, Action(ActionKind.DISCARD, tile=parse_tile("9W")))
+    assert s1.pending_winners == [0, 2]
+    g1.step(0, Action(ActionKind.PASS))
+    assert s1.pending_winners == [2]
+    assert s1.passed_hu_lock[0] is True
+
+    g1.step(2, Action(ActionKind.WIN))
+    assert s1.won[2] is True
+    assert s1.pending_winners == [0]
+    assert s1.reconsidered_winners == [0]
+    assert s1.pending_discard_winners_done == [2]
+    assert s1.passed_hu_lock[0] is False  # temporarily unlocked for one-time reconsider
+
+    g1.step(0, Action(ActionKind.WIN))
+    assert s1.won[0] is True
+    assert s1.win_order == [2, 0]
+    assert s1.first_win_multi_discarder == 3
+    assert s1.pending_discard is None
+    assert s1.current_player == 1  # next active seat after last winner (0)
+
+    # Branch B: P0 passes -> P2 wins -> P0 insists PASS -> closes cleanly, no loop, P3 draws!
+    g2, s2 = _setup()
+    g2.step(3, Action(ActionKind.DISCARD, tile=parse_tile("9W")))
+    g2.step(0, Action(ActionKind.PASS))
+    g2.step(2, Action(ActionKind.WIN))
+    assert s2.pending_winners == [0] and s2.reconsidered_winners == [0]
+
+    g2.step(0, Action(ActionKind.PASS))
+    assert s2.won[0] is False
+    assert s2.passed_hu_lock[0] is True
+    assert s2.pending_discard is None
+    assert s2.first_win_multi_discarder is None  # only 1 actual winner!
+    assert s2.current_player == 3  # next active seat after last winner (2)
+

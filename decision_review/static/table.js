@@ -105,8 +105,49 @@ function winGreedVerdict() {
   const valPts = typeof nn?.value_pts === "number" ? nn.value_pts : null;
   const winPct = Math.round(winProb * 100);
   const passPct = Math.round(passProb * 100);
-  const lockWarn = fromSeat !== 3 ? `${fromName}供牌过掉需扛过胡锁 · ` : "";
+  const winnersDone = Array.isArray(view.pending?.winners_done) ? view.pending.winners_done : [];
+  const isMultiRon = winnersDone.length > 0;
+  const isReconsider = Boolean(view.pending?.reconsider);
+  const tileTxt = view.pending?.tile ? tileName(view.pending.tile) : "该牌";
+  const doneNames = winnersDone.map(s => names[s]).join("、");
+  let nextDrawerNote = "";
+  if (isMultiRon) {
+    const lastW = winnersDone[winnersDone.length - 1];
+    let nxt = (lastW + 1) % 4;
+    for (let k = 0; k < 4; k++) {
+      if (!view.seats?.[nxt]?.won) break;
+      nxt = (nxt + 1) % 4;
+    }
+    nextDrawerNote = nxt === 0
+      ? "过牌后仍由你下巡摸牌解锁，"
+      : `若继续过牌，下巡摸牌将跳至${names[nxt]}（失去紧邻摸牌权且扛过胡锁），`;
+  }
+  const lockWarn = isMultiRon
+    ? `${doneNames}已胡${tileTxt}！${nextDrawerNote}`
+    : (fromSeat !== 3 ? `${fromName}供牌过掉需扛过胡锁 · ` : "");
   const ptsNote = payPts != null ? `+${payPts} 分` : "点炮分";
+
+  if (isMultiRon) {
+    const tagPrefix = isReconsider ? `⚡ ${doneNames}已胡${tileTxt}（见胡可跟）` : `⚡ 一炮双响窗口（${doneNames}已胡${tileTxt}）`;
+    if (passProb >= 0.50) {
+      return {
+        level: "go",
+        dot: "🟢",
+        short: `${doneNames}已胡 · 冠军 ${passPct}% 仍贪`,
+        title: `${tagPrefix} · 冠军建议仍可继续贪`,
+        detail: `${nextDrawerNote}在场尚余 ${activeOpps} 家对手、余墙 ${wall} 张，冠军在明知${doneNames}已胡后仍估期望 ${valPts != null ? signed(valPts.toFixed(2)) + " 分" : "高于直胡"} vs 跟胡 ${ptsNote}。`,
+        winProb, passProb, valPts, payPts, fan, isMultiRon: true, isReconsider,
+      };
+    }
+    return {
+      level: winProb >= 0.85 ? "must_win" : "stop",
+      dot: winProb >= 0.85 ? "🔴" : "🟠",
+      short: `${doneNames}已胡 · 冠军 ${winPct}% 跟胡`,
+      title: `${tagPrefix} · 建议顺水一炮双响`,
+      detail: `${nextDrawerNote}场上仅剩 ${activeOpps} 家可付自摸钱（余墙 ${wall} 张），冠军 ${winPct}% 建议直接跟胡收下 ${ptsNote} 落袋为安！`,
+      winProb, passProb, valPts, payPts, fan, isMultiRon: true, isReconsider,
+    };
+  }
 
   if (passProb >= 0.50) {
     const unlockNote = fromSeat === 3 ? "上家供牌过完即摸自动解锁，" : "";

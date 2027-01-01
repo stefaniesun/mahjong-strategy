@@ -123,6 +123,8 @@ pub struct GameEngine {
     pub dice: (u8, u8),
     pub pending_discard: Option<PendingDiscard>,
     pub pending_winners: Vec<usize>,
+    pub pending_discard_winners_done: Vec<usize>,
+    pub pending_passed_winners: Vec<(usize, bool, i32)>,
     pub pending_passers: Vec<usize>,
     pub pending_rob_kong: Option<PendingRobKong>,
     pub passed_hu_lock: [bool; 4],
@@ -165,6 +167,8 @@ impl GameEngine {
             dice: (1, 1),
             pending_discard: None,
             pending_winners: Vec::new(),
+            pending_discard_winners_done: Vec::new(),
+            pending_passed_winners: Vec::new(),
             pending_passers: Vec::new(),
             pending_rob_kong: None,
             passed_hu_lock: [false; 4],
@@ -249,6 +253,8 @@ impl GameEngine {
         self.dice = dice;
         self.pending_discard = None;
         self.pending_winners.clear();
+        self.pending_discard_winners_done.clear();
+        self.pending_passed_winners.clear();
         self.pending_passers.clear();
         self.pending_rob_kong = None;
         self.passed_hu_lock = [false; 4];
@@ -565,10 +571,9 @@ impl GameEngine {
                     discarder: player,
                     tile,
                 });
-                if self.win_order.is_empty() && winners.len() >= 2 {
-                    self.first_win_multi_discarder = Some(player);
-                }
                 self.pending_winners = winners;
+                self.pending_discard_winners_done.clear();
+                self.pending_passed_winners.clear();
                 Ok(())
             }
             _ => Err("play phase requires discard, kong, or self_win"),
@@ -594,20 +599,52 @@ impl GameEngine {
                 });
                 self.push_action_event(player, pending.tile, EV_WIN_DISCARD_OR_ROB, false, false);
                 self.mark_winner(player);
+                self.pending_discard_winners_done.push(player);
                 self.pending_winners.retain(|&p| p != player);
-                if self.pending_winners.is_empty() {
+                if self.pending_discard_winners_done.len() >= 2
+                    && self.win_order.first().copied() == self.pending_discard_winners_done.first().copied()
+                {
+                    self.first_win_multi_discarder = Some(pending.discarder);
+                }
+                if !self.finished && !self.pending_passed_winners.is_empty() {
+                    let to_reconsider: Vec<(usize, bool, i32)> =
+                        self.pending_passed_winners.drain(..).collect();
+                    for (p_seat, prev_lock, prev_fan) in to_reconsider {
+                        if !self.won[p_seat] && !self.pending_winners.contains(&p_seat) {
+                            self.passed_hu_lock[p_seat] = prev_lock;
+                            self.passed_fan[p_seat] = prev_fan;
+                            self.pending_winners.push(p_seat);
+                        }
+                    }
+                }
+                if self.finished || self.pending_winners.is_empty() {
+                    let last_winner = *self.pending_discard_winners_done.last().unwrap_or(&player);
                     self.clear_pending_discard();
                     if !self.finished {
-                        self.advance_after_resolved_discard(player);
+                        self.advance_after_resolved_discard(last_winner);
                     }
                 }
                 Ok(())
             }
             Action::Pass => {
                 if self.pending_winners.contains(&player) {
+                    if self.pending_discard_winners_done.is_empty() {
+                        self.pending_passed_winners.push((
+                            player,
+                            self.passed_hu_lock[player],
+                            self.passed_fan[player],
+                        ));
+                    }
                     self.passed_hu_lock[player] = true;
                     self.passed_fan[player] = self.discard_win_fan(player, pending.tile)?;
                     self.pending_winners.retain(|&p| p != player);
+                    if self.pending_winners.is_empty() && !self.pending_discard_winners_done.is_empty() {
+                        let last_winner = *self.pending_discard_winners_done.last().unwrap();
+                        self.clear_pending_discard();
+                        if !self.finished {
+                            self.advance_after_resolved_discard(last_winner);
+                        }
+                    }
                 } else if player != pending.discarder {
                     self.pending_passers.push(player);
                     let discarder = pending.discarder;
@@ -984,8 +1021,9 @@ impl GameEngine {
     fn discard_winners(&self, discarder: usize, tile: u8) -> Vec<usize> {
         let mut winners = Vec::new();
         let ctx = self.pending_discard_win_context();
-        for p in 0..4 {
-            if p == discarder || self.won[p] || self.hands[p].count(tile) >= 4 {
+        for offset in 1..4 {
+            let p = (discarder + offset) % 4;
+            if self.won[p] || self.hands[p].count(tile) >= 4 {
                 continue;
             }
             let mut trial = self.hands[p].clone();
@@ -1128,6 +1166,8 @@ impl GameEngine {
     fn clear_pending_discard(&mut self) {
         self.pending_discard = None;
         self.pending_winners.clear();
+        self.pending_discard_winners_done.clear();
+        self.pending_passed_winners.clear();
         self.pending_passers.clear();
         self.last_transferable_gang_id = None;
         self.after_kong_discard_player = None;

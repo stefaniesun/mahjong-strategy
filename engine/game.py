@@ -182,9 +182,9 @@ class Game:
         winners = self._discard_winners(player, action.tile)
         state.pending_discard = PendingDiscard(discarder=player, tile=action.tile)
         state.pending_winners = winners
-
-        if not state.win_order and len(winners) >= 2:
-            state.first_win_multi_discarder = player
+        state.pending_discard_winners_done = []
+        state.pending_passed_winners = []
+        state.reconsidered_winners = []
 
 
     def _step_response(self, player: int, action: Action) -> None:
@@ -210,18 +210,54 @@ class Game:
             state.win_records[player] = WinRecord(tile=pending.tile, kind="discard", from_player=pending.discarder)
 
             self._mark_winner(player)
+            state.pending_discard_winners_done.append(player)
             state.pending_winners.remove(player)
-            if not state.pending_winners:
+            if player in state.reconsidered_winners:
+                state.reconsidered_winners.remove(player)
+
+            if (
+                len(state.pending_discard_winners_done) >= 2
+                and state.win_order
+                and state.win_order[0] == state.pending_discard_winners_done[0]
+            ):
+                state.first_win_multi_discarder = pending.discarder
+
+            # Offline Sichuan "见胡可跟": if earlier-order eligible winners passed before seeing
+            # anyone win on this tile, grant them ONE reconsideration opportunity now that someone won.
+            if not state.finished and state.pending_passed_winners:
+                for p_seat, prev_lock, prev_fan in state.pending_passed_winners:
+                    if not state.won[p_seat] and p_seat not in state.pending_winners:
+                        state.passed_hu_lock[p_seat] = prev_lock
+                        state.passed_fan[p_seat] = prev_fan
+                        state.pending_winners.append(p_seat)
+                        state.reconsidered_winners.append(p_seat)
+                state.pending_passed_winners.clear()
+
+            if state.finished or not state.pending_winners:
+                last_winner = state.pending_discard_winners_done[-1]
                 self._clear_pending_discard()
                 if not state.finished:
-                    self._advance_after_resolved_discard(player)
+                    self._advance_after_resolved_discard(last_winner)
             return
 
         if action.kind is ActionKind.PASS:
             if player in state.pending_winners:
+                if not state.pending_discard_winners_done:
+                    state.pending_passed_winners.append(
+                        (player, bool(state.passed_hu_lock[player]), int(state.passed_fan[player]))
+                    )
                 state.passed_hu_lock[player] = True
                 state.passed_fan[player] = self._discard_win_fan(player, pending.tile)
                 state.pending_winners.remove(player)
+                if player in state.reconsidered_winners:
+                    state.reconsidered_winners.remove(player)
+                # If an earlier player already won this discard and all remaining candidates passed,
+                # close the discard immediately (do not fall through to pong/kong) and advance from last winner.
+                if not state.pending_winners and state.pending_discard_winners_done:
+                    last_winner = state.pending_discard_winners_done[-1]
+                    self._clear_pending_discard()
+                    if not state.finished:
+                        self._advance_after_resolved_discard(last_winner)
             elif player != pending.discarder:
                 state.pending_passers.append(player)
                 discarder = pending.discarder
@@ -472,8 +508,9 @@ class Game:
     def _discard_winners(self, discarder: int, tile: Tile) -> list[int]:
         state = self._require_state()
         winners: list[int] = []
-        for player in range(4):
-            if player == discarder or state.won[player]:
+        for offset in (1, 2, 3):
+            player = (discarder + offset) % 4
+            if state.won[player]:
                 continue
             trial = Hand(counts=list(state.hands[player].counts), melds=list(state.hands[player].melds))
             try:
@@ -595,6 +632,9 @@ class Game:
         state = self._require_state()
         state.pending_discard = None
         state.pending_winners = []
+        state.pending_discard_winners_done = []
+        state.pending_passed_winners = []
+        state.reconsidered_winners = []
         state.pending_passers = []
         state.last_transferable_gang_id = None
 

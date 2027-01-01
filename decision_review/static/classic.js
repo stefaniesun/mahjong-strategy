@@ -664,8 +664,12 @@ function actionsHtml() {
   const hasPong = d.buttons.some(b => b.kind === 'pong');
   const passBtn = d.buttons.find(b => b.kind === 'pass');
   const pendingTile = (v.pending && v.pending.seat !== 0) ? v.pending.tile : null;
+  const winnersDone = Array.isArray(v.pending?.winners_done) ? v.pending.winners_done : [];
+  const isMultiRon = hasWin && winnersDone.length > 0;
+  const isReconsider = isMultiRon && Boolean(v.pending?.reconsider);
+  const doneNames = winnersDone.map(s => ['我', '下家', '对家', '上家'][s]).join('、');
   const inHandCnt = pendingTile ? (v.hand || []).filter(c => c === pendingTile).length : 0;
-  const canPongAfterPass = hasWin && !hasPong && !!passBtn && !v.seats[0].won && inHandCnt >= 2;
+  const canPongAfterPass = hasWin && !isMultiRon && !hasPong && !!passBtn && !v.seats[0].won && inHandCnt >= 2;
   const canKongAfterPass = canPongAfterPass && inHandCnt >= 3 && (v.wall || 0) > 1;
 
   const btnParts = [];
@@ -677,8 +681,17 @@ function actionsHtml() {
       }
     }
     const k = ['win', 'self_win', 'rob_kong_win'].includes(b.kind) ? 'win' : b.kind === 'pass' ? 'pass' : '';
-    const titleAttr = (b.kind === 'pass' && canPongAfterPass) ? ' title="先弃胡（下一步可继续选碰或过）"' : '';
-    btnParts.push(`<button class="btn-act ${k}"${titleAttr} onclick="pressButton(${b.index})">${esc(b.label)}</button>`);
+    let btnHtml = esc(b.label);
+    let titleAttr = (b.kind === 'pass' && canPongAfterPass) ? ' title="先弃胡（下一步可继续选碰或过）"' : '';
+    if (isMultiRon && b.kind === 'win') {
+      const sub = isReconsider ? `${doneNames}已胡·改跟双响` : `${doneNames}已胡·一炮双响`;
+      btnHtml = `双响胡<small style="font-size:10px;opacity:.92;display:block;line-height:1.1;margin-top:2px">${esc(sub)}</small>`;
+      titleAttr = ` title="${esc(`${doneNames}已胡此张，点击可一炮双响一起胡牌`)}"`;
+    } else if (isMultiRon && b.kind === 'pass') {
+      btnHtml = isReconsider ? '坚持过' : '过';
+      titleAttr = ` title="${esc(`${doneNames}已胡此张，选择过牌继续贪牌（触发过胡锁且由胡牌者下家摸牌）`)}"`;
+    }
+    btnParts.push(`<button class="btn-act ${k}"${titleAttr} onclick="pressButton(${b.index})">${btnHtml}</button>`);
   }
   const btns = btnParts.join('');
   const gv = (hasWin && typeof winGreedVerdict === 'function') ? winGreedVerdict() : null;
