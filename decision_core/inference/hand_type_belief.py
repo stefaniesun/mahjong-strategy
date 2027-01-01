@@ -230,6 +230,42 @@ def _pure_suit_pool_feasibility(avail: tuple[int, ...], concealed: int) -> float
     return factor
 
 
+def _seven_pairs_pool_feasibility(
+    avail_27: tuple[int, ...],
+    void_idx: int | None,
+    concealed: int,
+) -> tuple[float, int]:
+    """Real-time remaining-tile pair-slot conservation for Sichuan Seven Pairs (incl. 龙七对).
+
+    Returns `(feasibility_factor, pair_slots)`:
+    - Each tile type with `c` available copies provides `c // 2` pair slots (4 copies = 2 pairs).
+    - Need `>= 6` pair slots & `>= concealed` non-void tiles to be 7-pairs tenpai (`< 6 -> 0.0`).
+    - Need `>= 7` pair slots to have any live 7-pairs winning completion (`== 6 -> dead-wait 0.22`).
+    - Smooth tightness attenuation for `7..11` slots; unpenalized (`1.0`) when `>= 12`.
+    """
+    non_void_total = 0
+    pair_slots = 0
+    for ti in range(27):
+        if void_idx is not None and (ti // 9) == void_idx:
+            continue
+        c = avail_27[ti]
+        non_void_total += c
+        pair_slots += c // 2
+    if concealed > 0 and non_void_total < concealed:
+        return 0.0, pair_slots
+    if pair_slots < 6:
+        return 0.0, pair_slots
+    if pair_slots == 6:
+        return 0.22, pair_slots
+    if pair_slots <= 8:
+        return 0.55, pair_slots
+    if pair_slots <= 10:
+        return 0.78, pair_slots
+    if pair_slots == 11:
+        return 0.90, pair_slots
+    return 1.0, pair_slots
+
+
 def infer_hand_type_beliefs(
     public: PublicGameState,
     structures: tuple[HandStructureBelief, ...],
@@ -288,7 +324,29 @@ def infer_hand_type_beliefs(
                 feasibility = _pure_suit_pool_feasibility(avail, concealed)
                 pure_probs.append(max(0.0, min(0.96, combined * feasibility)))
         pure_suit = tuple(pure_probs)
-        seven_pairs = 0.0 if melds else max(0.0, min(0.85, structure.pair_probability))
+        if melds:
+            seven_pairs = 0.0
+        else:
+            avail_27 = tuple(
+                max(
+                    0,
+                    4
+                    - vis_counts[ti]
+                    - sum(vec[ti] for sl, vec in swap_floors.items() if sl != player_slot),
+                )
+                for ti in range(27)
+            )
+            void_idx = next((i for i, s in enumerate(SUITS) if s.value == player.void_suit.value), None)
+            sp_feas, _pair_slots = _seven_pairs_pool_feasibility(avail_27, void_idx, concealed)
+            # Counter-evidence: discarding >=2 copies of the same non-void tile breaks pairs
+            river_tiles = player.river.value or ()
+            nv_counts: dict[str, int] = {}
+            for rt in river_tiles:
+                if player.void_suit.value is None or rt[-1] != player.void_suit.value:
+                    nv_counts[rt] = nv_counts.get(rt, 0) + 1
+            broken_pairs = sum(1 for c in nv_counts.values() if c >= 2)
+            broken_factor = 0.60 ** min(3, broken_pairs)
+            seven_pairs = max(0.0, min(0.85, structure.pair_probability * sp_feas * broken_factor))
         all_triplets = max(0.0, min(0.85, structure.triplet_probability * 0.8))
         ordinary = max(0.0, min(0.95, structure.sequence_probability * 0.7 + structure.isolated_probability * 0.1))
         expected_fan = min(4.0, sum(pure_suit) * 2.0 + seven_pairs * 2.0 + all_triplets)

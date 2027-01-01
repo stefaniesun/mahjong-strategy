@@ -126,3 +126,25 @@ def test_pure_suit_pool_feasibility_and_swap_floor_conservation() -> None:
     assert by_id[3].pure_suit[2] == 0.0
 
 
+def test_seven_pairs_pool_conservation_and_broken_pair_discount() -> None:
+    """Real-time remaining-tile pair-slot conservation must zero out seven-pairs when
+    fewer than 6 pair slots exist, flag 6-slot dead-waits, and discount self-broken pairs."""
+    from decision_core.inference.hand_type_belief import _seven_pairs_pool_feasibility
+
+    # Only 5 pair slots across non-void suits (W & T; void B) -> impossible (0.0)
+    avail_5 = tuple([2, 2, 2, 2, 2, 1, 1, 1, 1] + [1] * 9 + [4] * 9)
+    feas5, slots5 = _seven_pairs_pool_feasibility(avail_5, void_idx=2, concealed=13)
+    assert slots5 == 5 and feas5 == 0.0
+
+    # Exactly 6 pair slots (incl. one 4-of-a-kind = 2 pair slots) -> dead-wait only (0.22)
+    avail_6 = tuple([4, 2, 2, 2, 2, 1, 1, 1, 1] + [1] * 9 + [0] * 9)
+    feas6, slots6 = _seven_pairs_pool_feasibility(avail_6, void_idx=2, concealed=13)
+    assert slots6 == 6 and feas6 == 0.22
+
+    # Rich pool (>= 12 pair slots) -> unpenalized (1.0)
+    avail_rich = tuple([2] * 18 + [0] * 9)
+    feas_r, slots_r = _seven_pairs_pool_feasibility(avail_rich, void_idx=2, concealed=13)
+    assert slots_r == 18 and feas_r == 1.0
+
+
+

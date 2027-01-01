@@ -28,6 +28,8 @@ const tiles = codes => codes.map(c=>tile(c)).join("");
 const tileIdxOf = code => code ? ["W","T","B"].indexOf(code[1])*9 + (+code[0]-1) : -1;
 const PURE_SUIT_WATCH = 0.45;
 const PURE_SUIT_DANGER = 0.65;
+const SEVEN_PAIRS_WATCH = 0.35;
+const SEVEN_PAIRS_DANGER = 0.55;
 const TENPAI_WATCH = 0.45;
 const TENPAI_DANGER = 0.72;
 const TENPAI_ENDGAME_UNREADY = 0.35;
@@ -321,6 +323,45 @@ function pureSuitStatus(seatId) {
     level, label, impossible: impossibleSuits.size > 0,
     expectedSuits: null, exact: false,
   };
+}
+function sevenPairsStatus(seatId) {
+  const s = view?.seats?.[seatId];
+  if (!s) return null;
+  const hasMelds = Array.isArray(s.melds) && s.melds.length > 0;
+  const nnSp = nnAdvisor()?.opp_seven_pairs?.[String(seatId)] || null;
+  if (s.won) {
+    const wb = ctx?.winner_beliefs?.find(r => r.player_id === seatId);
+    const p = hasMelds ? 0 : Math.max(0, Math.min(1, Number(nnSp?.prob ?? wb?.seven_pairs ?? 0) || 0));
+    const exact = Boolean(nnSp?.exact || wb?.status === "complete");
+    let level = "won", label = hasMelds ? "有副露" : (exact && p <= 1e-6 ? "非七对" : "常规");
+    if (!hasMelds && p >= SEVEN_PAIRS_DANGER) { level = "danger"; label = "已胡·高危七对"; }
+    else if (!hasMelds && p >= SEVEN_PAIRS_WATCH) { level = "watch"; label = "已胡·疑七对"; }
+    return { seat: seatId, name: names[seatId], won: true, prob: p, pairSlots: null, impossible: hasMelds || (exact && p <= 1e-6), deadWaitOnly: false, hasMelds, level, label, exact };
+  }
+  if (hasMelds) {
+    return { seat: seatId, name: names[seatId], won: false, prob: 0, pairSlots: 0, impossible: true, deadWaitOnly: false, hasMelds: true, level: "safe", label: "有副露·0%", exact: true };
+  }
+  const b = ctx?.opponent_hand_type?.find(r => r.player_id === seatId);
+  const ruleP = Math.max(0, Math.min(1, Number(b?.seven_pairs) || 0));
+  const prob = nnSp ? Math.max(0, Math.min(1, Number(nnSp.prob) || 0)) : ruleP;
+  const pairSlots = typeof nnSp?.pair_slots === "number" ? nnSp.pair_slots : null;
+  const impossible = Boolean(nnSp?.impossible);
+  const deadWaitOnly = Boolean(nnSp?.dead_wait_only);
+  let level = "normal", label = "常规";
+  if (impossible) {
+    level = "safe";
+    label = "池缺·非七对";
+  } else if (deadWaitOnly) {
+    level = "normal";
+    label = "余6对·无活胡";
+  } else if (prob >= SEVEN_PAIRS_DANGER) {
+    level = "danger";
+    label = "高危七对";
+  } else if (prob >= SEVEN_PAIRS_WATCH) {
+    level = "watch";
+    label = "疑似七对";
+  }
+  return { seat: seatId, name: names[seatId], won: false, prob, pairSlots, impossible, deadWaitOnly, hasMelds: false, level, label, exact: false };
 }
 function label(a) {
   if (!a) return "—";

@@ -582,11 +582,22 @@ function pureSuitMonitorPanel() {
   if (view.phase!=="play" || view.finished) return "";
   const items=[1,2,3].map(pureSuitStatus).filter(Boolean);
   if (!items.length) return "";
-  const alerts=items.filter(x=>x.level==="danger" || x.level==="watch");
+  const qiduBySeat=Object.fromEntries([1,2,3].map(s=>[s, typeof sevenPairsStatus==="function" ? sevenPairsStatus(s) : null]));
+  const alerts=[];
+  for (const x of items) {
+    if (x.level==="danger" || x.level==="watch") {
+      alerts.push({level:x.level, html:`<span><b>${x.level==="danger"?"⚠ ":""}${x.name}</b> ${x.label} <b>${pct(x.prob,0)}</b></span>`});
+    }
+    const q=qiduBySeat[x.seat];
+    if (q && (q.level==="danger" || q.level==="watch")) {
+      const tip=!q.won?"（防生张单钓）":"";
+      alerts.push({level:q.level, qidu:true, html:`<span><b>${q.level==="danger"?"⚠ ":""}${q.name}</b> ${q.label} <b>${pct(q.prob,0)}</b>${tip}</span>`});
+    }
+  }
+  const hasDanger=alerts.some(a=>a.level==="danger");
+  const hasWatch=alerts.length>0;
   const alertLine=alerts.length
-    ? `<div class="flush-alert-bar ${alerts.some(x=>x.level==="danger")?"danger":"watch"}">${alerts.map(x=>
-        `<span><b>${x.level==="danger"?"⚠ ":""}${x.name}</b> ${x.label} <b>${pct(x.prob,0)}</b></span>`
-      ).join("　")}</div>`
+    ? `<div class="flush-alert-bar ${hasDanger?"danger":alerts.every(a=>a.qidu)?"qidu":"watch"}">${alerts.map(a=>a.html).join("　")}</div>`
     : "";
   const cells=items.map(x=>{
     const pPct=Math.round(x.prob*100);
@@ -597,15 +608,28 @@ function pureSuitMonitorPanel() {
       const topSuits=["万","条","筒"].map((nm,i)=>[nm,x.expectedSuits[i]||0]).filter(([,n])=>n>=0.5).sort((a,b)=>b[1]-a[1]);
       if (topSuits.length) lockNote=` · 扣${topSuits[0][0]}${topSuits[0][1].toFixed(1)}`;
     }
-    const cls=x.won?(x.level==="danger"||x.level==="watch"?`${x.level} is-won`:"won"):x.level;
+    const q=qiduBySeat[x.seat];
+    const qPct=q ? Math.round(q.prob*100) : 0;
+    const qPctStr=q ? (q.hasMelds || q.impossible ? "0%" : (q.prob>1e-6 && qPct===0 ? "<1%" : `${qPct}%`)) : "—";
+    const qSlotNote=(q && !q.won && !q.hasMelds && q.pairSlots!=null) ? ` · ${q.pairSlots}对槽` : "";
+    const qCls=q && (q.level==="danger" || q.level==="watch") ? `qidu-${q.level}` : "";
+    const qRow=q
+      ? `<div class="qidu-sub ${qCls}" title="${esc(`${x.name}七对概率 ${qPctStr}（${q.label}${q.pairSlots!=null?`，非缺门余牌可凑 ${q.pairSlots} 对槽`:""}）· 警戒≥35% · 高危≥55%`)}">
+          <div class="qidu-sub-head"><span>七对${qSlotNote}</span><b>${qPctStr}</b></div>
+          <div class="qidu-bar"><i style="width:${q.hasMelds||q.impossible?0:qPct}%"></i></div>
+        </div>`
+      : "";
+    const cellLv=(x.level==="danger" || q?.level==="danger") ? "danger"
+      : ((x.level==="watch" || q?.level==="watch") ? (x.level==="watch" ? "watch" : "qidu-watch") : x.level);
+    const cls=x.won?(cellLv==="danger"||cellLv==="watch"||cellLv==="qidu-watch"?`${cellLv} is-won`:"won"):cellLv;
     const nnExtra=(!x.won && typeof x.nnProb==="number")?` · NN ${pct(x.nnProb,1)} / 规则 ${pct(x.ruleProb,1)}`:"";
     return `<div class="flush-cell ${cls}" title="${esc(`${x.name}${x.won?"（已胡离场）":""} 最高清一色率 ${suitTxt}${nnExtra}（警戒≥45% · 高危≥65%）`)}">
       <span>${x.name}${x.won?' <em class="won-mini">已胡</em>':""}</span><strong>${suitTxt}</strong>
       <div class="flush-bar"><i style="width:${pPct}%"></i></div>
-      <small>${x.label}${lockNote}</small></div>`;
+      <small>${x.label}${lockNote}</small>${qRow}</div>`;
   }).join("");
-  return `<div class="flush-monitor ${alerts.some(x=>x.level==="danger")?"has-danger":alerts.length?"has-watch":""}">
-    <div class="flush-monitor-head"><b>各家清一色监控</b><small>≥45% 警戒 · ≥65% 高危</small></div>
+  return `<div class="flush-monitor ${hasDanger?"has-danger":hasWatch?"has-watch":""}">
+    <div class="flush-monitor-head"><b>各家大牌监控（清一色 · 七对）</b><small>清≥45% · 七对≥35%</small></div>
     ${alertLine}<div class="flush-grid">${cells}</div></div>`;
 }
 function tenpaiMonitorPanel() {
@@ -675,11 +699,14 @@ function opponentsPanel() {
     const holdsKnownVoid=!s.won && knownVoidTiles.length>0;
     const confirmedUnready=isProvenUnready || holdsKnownVoid;
     const flushSt=pureSuitStatus(id);
+    const qiduSt=typeof sevenPairsStatus==="function" ? sevenPairsStatus(id) : null;
     const badges=[
       isProvenUnready?'<span class="badge-unready">明确未听牌</span>':"",
       holdsKnownVoid?'<span class="badge-unready">握换出缺门 · 0%听</span>':"",
       flushSt?.level==="danger"?`<span class="badge-danger">⚠ ${flushSt.label} ${pct(flushSt.prob,0)}</span>`:
-      flushSt?.level==="watch"?`<span class="badge-rhythm">${flushSt.label} ${pct(flushSt.prob,0)}</span>`:""
+      flushSt?.level==="watch"?`<span class="badge-rhythm">${flushSt.label} ${pct(flushSt.prob,0)}</span>`:"",
+      qiduSt?.level==="danger"?`<span class="badge-qidu danger">⚠ ${qiduSt.label} ${pct(qiduSt.prob,0)}</span>`:
+      qiduSt?.level==="watch"?`<span class="badge-qidu">${qiduSt.label} ${pct(qiduSt.prob,0)}</span>`:""
     ].filter(Boolean).join(" ");
     const head=title(names[id]+(s.void?" · 缺"+suits[s.void]:"")+(badges?" "+badges:""),s.won?"已胡":"暗牌 "+s.hidden+" 张");
     if (s.won) {

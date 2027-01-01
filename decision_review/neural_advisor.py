@@ -424,11 +424,100 @@ def _apply_public_conservation_guards(
                     "reason": "，".join(parts),
                 })
 
+    # Opponent seven-pairs risk assessment (0-meld invariant + real-time pair-slot pool conservation
+    # deducting already-won players' proven `certain_tiles` + NN tenpai/non-pure corroboration).
+    ht_by_seat = {
+        int(r["player_id"]): r
+        for r in (snapshot_dict.get("beliefs", {}).get("opponent_hand_type") or [])
+    }
+    won_certain_counts = [0] * 27
+    for wb in winner_beliefs:
+        for t_code in wb.get("certain_tiles") or ():
+            if len(t_code) >= 2 and t_code[-1] in SUIT_CODES:
+                ti = SUIT_CODES.index(t_code[-1]) * 9 + (int(t_code[:-1]) - 1)
+                won_certain_counts[ti] += 1
+
+    opp_seven_pairs_out: dict[str, dict[str, Any]] = {}
+    for off in (1, 2, 3):
+        seat = (viewer + off) % 4
+        won = bool(engine_state.won[seat])
+        has_melds = len(engine_state.hands[seat].melds) > 0
+        vs = engine_state.void_suits[seat]
+        vs_idx = SUIT_CODES.index(vs.value) if (vs is not None and vs.value in SUIT_CODES) else None
+
+        if won:
+            wb = wb_map.get(seat) or {}
+            sp_p = 0.0 if has_melds else round(float(np.clip(wb.get("seven_pairs", 0.0), 0.0, 1.0)), 4)
+            opp_seven_pairs_out[str(seat)] = {
+                "prob": sp_p,
+                "pair_slots": None,
+                "impossible": has_melds or (wb.get("status") == "complete" and sp_p <= 1e-6),
+                "dead_wait_only": False,
+                "exact": wb.get("status") == "complete",
+            }
+            continue
+
+        if has_melds:
+            opp_seven_pairs_out[str(seat)] = {
+                "prob": 0.0,
+                "pair_slots": 0,
+                "impossible": True,
+                "dead_wait_only": False,
+                "exact": True,
+            }
+            continue
+
+        # Compute exact remaining pair slots outside other seats' swap floors & winners' certain tiles
+        other_swap = [0] * 27
+        for other_s, ktiles in known_tiles_by_seat.items():
+            if other_s != seat:
+                for t_code in ktiles:
+                    if len(t_code) >= 2 and t_code[-1] in SUIT_CODES:
+                        ti = SUIT_CODES.index(t_code[-1]) * 9 + (int(t_code[:-1]) - 1)
+                        other_swap[ti] += 1
+        pair_slots = 0
+        non_void_avail = 0
+        for ti in range(27):
+            if vs_idx is not None and (ti // 9) == vs_idx:
+                continue
+            rem = max(0, unres_by_idx[ti] - won_certain_counts[ti] - other_swap[ti])
+            non_void_avail += rem
+            pair_slots += rem // 2
+
+        concealed_sz = engine_state.hands[seat].size
+        impossible = (pair_slots < 6) or (concealed_sz > 0 and non_void_avail < concealed_sz)
+        dead_only = (not impossible) and (pair_slots == 6)
+
+        base_sp = float((ht_by_seat.get(seat) or {}).get("seven_pairs", 0.0))
+        if impossible:
+            sp_prob = 0.0
+        else:
+            # Apply tighter winner-certain-adjusted pool factor
+            pool_cap = 0.22 if dead_only else (0.55 if pair_slots <= 8 else (0.80 if pair_slots <= 10 else 1.0))
+            tp_nn = float(opp_tenpai_out.get(str(seat), 0.0))
+            max_pure = max(opp_pure_out.get(str(seat), [0.0]))
+            # Corroboration: 0-meld + high NN tenpai + non-pure + middle-discard 7-pairs tell
+            corrob = 1.0
+            if base_sp >= 0.22 and tp_nn >= 0.55 and max_pure < 0.35:
+                corrob = 1.0 + 0.32 * min(1.0, (tp_nn - 0.50) / 0.40)
+            elif seat_guaranteed_safe.get(seat, False):
+                corrob = 0.35
+            sp_prob = round(float(np.clip(base_sp * pool_cap * corrob, 0.0, 0.88)), 4)
+
+        opp_seven_pairs_out[str(seat)] = {
+            "prob": sp_prob,
+            "pair_slots": pair_slots,
+            "impossible": impossible,
+            "dead_wait_only": dead_only,
+            "exact": False,
+        }
+
     return {
         "dealin_prob": dealin_out,
         "tile_location": loc_out,
         "opp_tenpai": opp_tenpai_out,
         "opp_pure_suit": opp_pure_out,
+        "opp_seven_pairs": opp_seven_pairs_out,
         "wall_locks": wall_locks,
     }
 

@@ -248,10 +248,23 @@ def _winner_beliefs(snapshot: DecisionSnapshot) -> list[dict]:
                 elif wi.complete and wi.candidates.shape[0] > 0 and float(wi.expected[ti]) <= 1e-9:
                     impossible_tiles.append(code)
         high_tiles.sort(key=lambda item: (-item["prob"], item["tile"]))
+        # Exact post-win seven-pairs probability for concealed winners
+        seven_pairs_prob = 0.0
+        if not pv.melds and wi.complete and wi.candidates.shape[0] > 0:
+            win_ti = parse_tile(wi.tile).index if wi.tile else None
+            cands_full = wi.candidates.copy()
+            if win_ti is not None and int(cands_full[0].sum()) == 13:
+                cands_full[:, win_ti] += 1
+            is_qidu = (((cands_full == 2).sum(axis=1) + (cands_full == 4).sum(axis=1) * 2) == 7) & (
+                cands_full.sum(axis=1) == 14
+            )
+            seven_pairs_prob = round(float(wi.weights[is_qidu].sum()), 4)
+
         out.append({
             "player_id": wi.seat,
             "win_tile": wi.tile,
             "pure_suit": pure,
+            "seven_pairs": seven_pairs_prob,
             "expected_suit_counts": exp_suits,
             "certain_tiles": certain_tiles,
             "high_tiles": high_tiles[:6],

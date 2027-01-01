@@ -94,6 +94,7 @@ aside footer { border-top:1px solid var(--line); background:#fbfcfa; padding:13p
 .flush-monitor-head small { font-size:11px; color:#748880 }
 .flush-alert-bar { padding:4px 8px; border-radius:6px; font-size:12px; margin-bottom:7px; line-height:1.5 }
 .flush-alert-bar.watch { background:#fff0cf; color:#8a4d0e; border:1px solid #ecd095 }
+.flush-alert-bar.qidu { background:#f3e8ff; color:#6b21a8; border:1px solid #d8b4fe }
 .flush-alert-bar.danger { background:#fde3dc; color:#9a2415; border:1px solid #edb4a4 }
 .flush-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px }
 .flush-cell { padding:6px 7px; border-radius:7px; background:#fff; border:1px solid #e2ebe6; text-align:center; font-size:11px }
@@ -102,8 +103,20 @@ aside footer { border-top:1px solid var(--line); background:#fbfcfa; padding:13p
 .flush-cell small { display:block; margin-top:3px; font-size:10px; font-weight:600; color:#6d8078 }
 .flush-cell.watch { border-color:#ecc984; background:#fffbf2 }
 .flush-cell.watch strong,.flush-cell.watch small { color:#9c530e }
+.flush-cell.qidu-watch { border-color:#c4b5fd; background:#faf5ff }
 .flush-cell.danger { border-color:#e9a797; background:#fff4f2 }
 .flush-cell.danger strong,.flush-cell.danger small { color:#b22717 }
+.qidu-sub { margin-top:5px; padding-top:4px; border-top:1px dashed #e3ece7; text-align:left }
+.qidu-sub-head { display:flex; align-items:center; justify-content:space-between; gap:3px; font-size:10px; color:#687c74; margin-bottom:2px }
+.qidu-sub-head span { display:inline; color:inherit }
+.qidu-sub-head b { font-size:10.5px; color:#4f5f68; font-variant-numeric:tabular-nums }
+.qidu-bar { height:4px; border-radius:999px; background:#ebe9f2; overflow:hidden }
+.qidu-bar i { display:block; height:100%; border-radius:999px; background:#8b5cf6 }
+.qidu-sub.qidu-watch .qidu-sub-head,.qidu-sub.qidu-watch .qidu-sub-head b { color:#6d28d9 }
+.qidu-sub.qidu-danger .qidu-sub-head,.qidu-sub.qidu-danger .qidu-sub-head b { color:#7e22ce; font-weight:700 }
+.qidu-sub.qidu-danger .qidu-bar i { background:#9333ea }
+.badge-qidu { display:inline-block; background:#7c3aed; color:#fff; font-size:11px; font-weight:700; padding:1px 6px; border-radius:5px; vertical-align:middle; margin-right:4px }
+.badge-qidu.danger { background:#9333ea }
 .flush-cell.won { opacity:.76 }
 .flush-cell.is-won { opacity:.95 }
 .won-mini { font-style:normal; font-size:9px; padding:0 4px; border-radius:4px; background:#e4ebe7; color:#4f665d; margin-left:2px }

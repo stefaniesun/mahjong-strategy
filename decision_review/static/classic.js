@@ -34,6 +34,10 @@ function plate(seat, posCls) {
   const flushChip = flush && (flush.level === 'danger' || flush.level === 'watch')
     ? `<span class="flush-chip ${flush.level}" title="${esc(`${flush.name}${flush.label}概率 ${(flush.prob*100).toFixed(0)}%（警戒≥45% · 高危≥65%${flush.won ? ' · 已胡锁牌扣余张' : ''}）`)}">${flush.level === 'danger' ? '⚠ ' : ''}${flush.suitName}清 ${Math.round(flush.prob*100)}%</span>`
     : '';
+  const qidu = seat.is_ai && v.phase === 'play' && typeof sevenPairsStatus === 'function' ? sevenPairsStatus(seat.seat) : null;
+  const qiduChip = qidu && (qidu.level === 'danger' || qidu.level === 'watch')
+    ? `<span class="qidu-chip ${qidu.level}" title="${esc(`${qidu.name}${qidu.label}概率 ${(qidu.prob*100).toFixed(0)}%${qidu.pairSlots != null ? `（非缺门余牌可凑 ${qidu.pairSlots} 对槽）` : ''} · 警戒≥35% · 高危≥55% · 谨防生单张单钓`)}">${qidu.level === 'danger' ? '⚠ ' : ''}七对 ${Math.round(qidu.prob*100)}%</span>`
+    : '';
   const tp = seat.is_ai && v.phase === 'play' && !won && typeof tenpaiStatus === 'function' ? tenpaiStatus(seat.seat) : null;
   let tpChip = '';
   if (tp) {
@@ -50,10 +54,13 @@ function plate(seat, posCls) {
       tpChip = `<span class="tp-chip watch" title="${esc(`${tp.name}听牌概率 ${pPct}%${sub}`)}">听 ${pPct}%</span>`;
     }
   }
-  const flushCls = flush && flush.level === 'danger' ? 'flush-danger' : (flush && flush.level === 'watch' ? 'flush-watch' : '');
+  const flushCls = flush && flush.level === 'danger' ? 'flush-danger'
+    : (qidu && qidu.level === 'danger' ? 'qidu-danger'
+    : (flush && flush.level === 'watch' ? 'flush-watch'
+    : (qidu && qidu.level === 'watch' ? 'qidu-watch' : '')));
   const thisHand = (!scoreHidden() && seat.score !== 0 && seat.score !== seat.total) ? `<small>本局 ${signed(seat.score)}</small>` : '';
   return `<div class="plate ${posCls} ${active} ${won ? 'won' : ''} ${suit ? 'void-' + suit : ''} ${flushCls}">${wonTag}<div class="avatar">${avatar}</div>
-<div class="info"><div class="who">${esc(seat.name)} ${dealer}</div><div class="plate-chips">${voidChip}${tpChip}${flushChip}</div></div>
+<div class="info"><div class="who">${esc(seat.name)} ${dealer}</div><div class="plate-chips">${voidChip}${tpChip}${flushChip}${qiduChip}</div></div>
 <div class="score-box" title="${scoreHidden() ? '打牌期间不公布分数 · 结算后公布' : '累计得分'}">${scoreCell(seat.total, '打牌期间不公布分数 · 结算后公布')}${thisHand}</div></div>`;
 }
 function meldsHtml(seat, dir) {
