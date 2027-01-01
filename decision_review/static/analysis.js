@@ -578,92 +578,114 @@ function enumerationPanel(explain=false) {
       ${allocations?`<details><summary>全部 ${e.worlds} 种搭配</summary>${hint("只列未亮出的暗手，不含副露和已亮胡牌张。")}${allocations}</details>`:""}
     </div></details>`;
 }
-function pureSuitMonitorPanel() {
+function opponentsMonitorPanel() {
   if (view.phase!=="play" || view.finished) return "";
-  const items=[1,2,3].map(pureSuitStatus).filter(Boolean);
-  if (!items.length) return "";
-  const qiduBySeat=Object.fromEntries([1,2,3].map(s=>[s, typeof sevenPairsStatus==="function" ? sevenPairsStatus(s) : null]));
+  // Ordered by physical table layout: Left (上家=3) -> Top/Center (对家=2) -> Right (下家=1)
+  const seatOrder=[3,2,1];
+  const posLabels={3:"左",2:"上",1:"右"};
+  const rows=seatOrder.map(seatId=>{
+    const s=view.seats[seatId];
+    if (!s) return null;
+    const tp=typeof tenpaiStatus==="function" ? tenpaiStatus(seatId) : null;
+    const fl=pureSuitStatus(seatId);
+    const qd=typeof sevenPairsStatus==="function" ? sevenPairsStatus(seatId) : null;
+    return { seatId, seat:s, pos:posLabels[seatId], tp, fl, qd };
+  }).filter(Boolean);
+  if (!rows.length) return "";
+
+  const wall=Number(view.wall ?? 99);
+  const unreadyList=rows.filter(r=>r.tp && !r.tp.won && (r.tp.level==="unready_exact" || r.tp.level==="unready"));
+  const endgameTip=(wall<=16 && unreadyList.length)
+    ? `<div class="tp-endgame-bar"><b>尾局查叫/防喂碰</b>：${unreadyList.map(r=>`${r.tp.name} ${Math.round(r.tp.prob*100)}%`).join("、")} 疑似未听 —— 少打对手未弃生张防喂碰进听；我方听牌无摸胡可换高番安全口查大叫。</div>`
+    : "";
+
   const alerts=[];
-  for (const x of items) {
-    if (x.level==="danger" || x.level==="watch") {
-      alerts.push({level:x.level, html:`<span><b>${x.level==="danger"?"⚠ ":""}${x.name}</b> ${x.label} <b>${pct(x.prob,0)}</b></span>`});
+  for (const r of rows) {
+    if (r.fl && (r.fl.level==="danger" || r.fl.level==="watch")) {
+      alerts.push({level:r.fl.level, html:`<span><b>${r.fl.level==="danger"?"⚠ ":""}${r.fl.name}</b> ${r.fl.label} <b>${pct(r.fl.prob,0)}</b></span>`});
     }
-    const q=qiduBySeat[x.seat];
-    if (q && (q.level==="danger" || q.level==="watch")) {
-      const tip=!q.won?"（防生张单钓）":"";
-      alerts.push({level:q.level, qidu:true, html:`<span><b>${q.level==="danger"?"⚠ ":""}${q.name}</b> ${q.label} <b>${pct(q.prob,0)}</b>${tip}</span>`});
+    if (r.qd && (r.qd.level==="danger" || r.qd.level==="watch")) {
+      const tip=!r.qd.won?"（防生张单钓）":"";
+      alerts.push({level:r.qd.level, qidu:true, html:`<span><b>${r.qd.level==="danger"?"⚠ ":""}${r.qd.name}</b> ${r.qd.label} <b>${pct(r.qd.prob,0)}</b>${tip}</span>`});
     }
   }
-  const hasDanger=alerts.some(a=>a.level==="danger");
+  const hasDanger=alerts.some(a=>a.level==="danger") || rows.some(r=>r.tp && !r.tp.won && r.tp.level==="danger");
   const hasWatch=alerts.length>0;
   const alertLine=alerts.length
-    ? `<div class="flush-alert-bar ${hasDanger?"danger":alerts.every(a=>a.qidu)?"qidu":"watch"}">${alerts.map(a=>a.html).join("　")}</div>`
+    ? `<div class="flush-alert-bar ${alerts.some(a=>a.level==="danger")?"danger":alerts.every(a=>a.qidu)?"qidu":"watch"}">${alerts.map(a=>a.html).join("　")}</div>`
     : "";
-  const cells=items.map(x=>{
-    const pPct=Math.round(x.prob*100);
-    const pctStr=(x.prob>1e-6 && pPct===0)?"<1%":`${pPct}%`;
-    const suitTxt=x.suitName?`${x.suitName}清 ${pctStr}`:pctStr;
+
+  const cards=rows.map(({seatId,seat,pos,tp,fl,qd})=>{
+    const voidTag=seat.void?`<em class="om-void v-${seat.void}">缺${suits[seat.void]}</em>`:"";
+    const wonTag=seat.won?'<em class="won-mini">已胡</em>':"";
+
+    // 1) Tenpai metric row
+    const tpPct=tp ? Math.round(tp.prob*100) : 0;
+    const tpStr=seat.won ? "已胡" : (tp ? `${tpPct}%` : "—");
+    const tpLv=seat.won ? "won" : (tp?.level || "low");
+    const tpSub=(!seat.won && tp && typeof tp.nnProb==="number" && typeof tp.ruleProb==="number")
+      ? `NN ${pct(tp.nnProb,0)} / 规 ${pct(tp.ruleProb,0)}` : (tp?.label || "");
+    const tpHtml=`<div class="om-metric tp-${tpLv}" title="${esc(`${names[seatId]} 听牌率 ${tpStr}${tpSub?"（"+tpSub+"）":""}`)}">
+      <div class="om-row"><span>听牌</span><b>${tpStr}</b></div>
+      <div class="om-bar"><i style="width:${seat.won?0:tpPct}%"></i></div>
+      <small>${esc(tp?.label || "—")}</small>
+    </div>`;
+
+    // 2) Pure-suit metric row
+    const flPct=fl ? Math.round(fl.prob*100) : 0;
+    const flPctStr=fl ? ((fl.prob>1e-6 && flPct===0)?"<1%":`${flPct}%`) : "—";
+    const flTitle=fl?.suitName ? `${fl.suitName}清` : "清一色";
     let lockNote="";
-    if (x.won && Array.isArray(x.expectedSuits)) {
-      const topSuits=["万","条","筒"].map((nm,i)=>[nm,x.expectedSuits[i]||0]).filter(([,n])=>n>=0.5).sort((a,b)=>b[1]-a[1]);
+    if (fl?.won && Array.isArray(fl.expectedSuits)) {
+      const topSuits=["万","条","筒"].map((nm,i)=>[nm,fl.expectedSuits[i]||0]).filter(([,n])=>n>=0.5).sort((a,b)=>b[1]-a[1]);
       if (topSuits.length) lockNote=` · 扣${topSuits[0][0]}${topSuits[0][1].toFixed(1)}`;
     }
-    const q=qiduBySeat[x.seat];
-    const qPct=q ? Math.round(q.prob*100) : 0;
-    const qPctStr=q ? (q.hasMelds || q.impossible ? "0%" : (q.prob>1e-6 && qPct===0 ? "<1%" : `${qPct}%`)) : "—";
-    const qSlotNote=(q && !q.won && !q.hasMelds && q.pairSlots!=null) ? ` · ${q.pairSlots}对槽` : "";
-    const qCls=q && (q.level==="danger" || q.level==="watch") ? `qidu-${q.level}` : "";
-    const qRow=q
-      ? `<div class="qidu-sub ${qCls}" title="${esc(`${x.name}七对概率 ${qPctStr}（${q.label}${q.pairSlots!=null?`，非缺门余牌可凑 ${q.pairSlots} 对槽`:""}）· 警戒≥35% · 高危≥55%`)}">
-          <div class="qidu-sub-head"><span>七对${qSlotNote}</span><b>${qPctStr}</b></div>
-          <div class="qidu-bar"><i style="width:${q.hasMelds||q.impossible?0:qPct}%"></i></div>
-        </div>`
-      : "";
-    const cellLv=(x.level==="danger" || q?.level==="danger") ? "danger"
-      : ((x.level==="watch" || q?.level==="watch") ? (x.level==="watch" ? "watch" : "qidu-watch") : x.level);
-    const cls=x.won?(cellLv==="danger"||cellLv==="watch"||cellLv==="qidu-watch"?`${cellLv} is-won`:"won"):cellLv;
-    const nnExtra=(!x.won && typeof x.nnProb==="number")?` · NN ${pct(x.nnProb,1)} / 规则 ${pct(x.ruleProb,1)}`:"";
-    return `<div class="flush-cell ${cls}" title="${esc(`${x.name}${x.won?"（已胡离场）":""} 最高清一色率 ${suitTxt}${nnExtra}（警戒≥45% · 高危≥65%）`)}">
-      <span>${x.name}${x.won?' <em class="won-mini">已胡</em>':""}</span><strong>${suitTxt}</strong>
-      <div class="flush-bar"><i style="width:${pPct}%"></i></div>
-      <small>${x.label}${lockNote}</small>${qRow}</div>`;
+    const flLv=fl?.level || "normal";
+    const flTip=fl?`${names[seatId]} ${flTitle} ${flPctStr}（${fl.label}${!fl.won&&typeof fl.nnProb==="number"?` · NN ${pct(fl.nnProb,1)} / 规 ${pct(fl.ruleProb,1)}`:""}）`:"";
+    const flHtml=`<div class="om-metric fl-${flLv}" title="${esc(flTip)}">
+      <div class="om-row"><span>${flTitle}</span><b>${flPctStr}</b></div>
+      <div class="om-bar"><i style="width:${flPct}%"></i></div>
+      <small>${esc((fl?.label || "常规")+lockNote)}</small>
+    </div>`;
+
+    // 3) Seven-pairs metric row
+    const qPct=qd ? Math.round(qd.prob*100) : 0;
+    const qStr=qd ? (qd.hasMelds||qd.impossible ? "0%" : (qd.prob>1e-6 && qPct===0 ? "<1%" : `${qPct}%`)) : "—";
+    const qSlot=(qd && !qd.won && !qd.hasMelds && qd.pairSlots!=null) ? `·${qd.pairSlots}槽` : "";
+    const qLv=qd ? ((qd.level==="danger"||qd.level==="watch") ? qd.level : "normal") : "normal";
+    const qTip=qd?`${names[seatId]} 七对 ${qStr}（${qd.label}${qd.pairSlots!=null?`，非缺门余牌可凑 ${qd.pairSlots} 对槽`:""}）· 警戒≥35% · 高危≥55%`:"";
+    const qHtml=`<div class="om-metric qd-${qLv}" title="${esc(qTip)}">
+      <div class="om-row"><span>七对${qSlot}</span><b>${qStr}</b></div>
+      <div class="om-bar"><i style="width:${!qd||qd.hasMelds||qd.impossible?0:qPct}%"></i></div>
+    </div>`;
+
+    const cardDanger=(!seat.won && tpLv==="danger") || flLv==="danger" || qLv==="danger";
+    const cardWatch=flLv==="watch" || qLv==="watch";
+    const cardUnready=!seat.won && wall<=16 && (tpLv==="unready_exact" || tpLv==="unready");
+    const cardCls=[
+      "om-card",
+      seat.won ? (cardDanger||cardWatch ? "is-won" : "won") : "",
+      cardDanger ? "is-danger" : (qLv==="watch"&&flLv!=="watch" ? "is-qidu" : (cardWatch ? "is-watch" : (cardUnready ? "is-unready" : ""))),
+    ].filter(Boolean).join(" ");
+
+    return `<div class="${cardCls}">
+      <div class="om-head"><b><em class="om-pos">${pos}</em>${names[seatId]}</b><span>${wonTag}${voidTag}</span></div>
+      ${tpHtml}${flHtml}${qHtml}
+    </div>`;
   }).join("");
-  return `<div class="flush-monitor ${hasDanger?"has-danger":hasWatch?"has-watch":""}">
-    <div class="flush-monitor-head"><b>各家大牌监控（清一色 · 七对）</b><small>清≥45% · 七对≥35%</small></div>
-    ${alertLine}<div class="flush-grid">${cells}</div></div>`;
-}
-function tenpaiMonitorPanel() {
-  if (view.phase!=="play" || view.finished || typeof tenpaiStatus!=="function") return "";
-  const items=[1,2,3].map(tenpaiStatus).filter(Boolean);
-  if (!items.length) return "";
-  const wall=Number(view.wall ?? 99);
-  const unreadyList=items.filter(x=>!x.won && (x.level==="unready_exact" || x.level==="unready"));
-  const dangerList=items.filter(x=>!x.won && x.level==="danger");
-  const endgameTip=(wall<=16 && unreadyList.length)
-    ? `<div class="tp-endgame-bar"><b>尾局查叫/防喂碰</b>：${unreadyList.map(x=>`${x.name} ${Math.round(x.prob*100)}%`).join("、")} 疑似未听 —— 尾张少打对手未弃生张防喂碰进听；我方听牌若无摸胡机会，可优先换听高番安全口查大叫。</div>`
-    : "";
-  const cells=items.map(x=>{
-    const pPct=Math.round(x.prob*100);
-    const pctStr=x.won?"—":`${pPct}%`;
-    const cls=x.won?"won":x.level;
-    const sub=(!x.won && typeof x.nnProb==="number" && typeof x.ruleProb==="number")
-      ? `NN ${pct(x.nnProb,0)} / 规 ${pct(x.ruleProb,0)}`
-      : (x.won?"已离场":"规则估");
-    return `<div class="tp-cell ${cls}" title="${esc(`${x.name} ${x.won?"已胡离场":`听牌概率 ${pctStr}（${sub}）`} · ≥72% 高危已听 · 尾局 <35% 疑未听防喂碰`)}">
-      <span>${x.name}${x.won?' <em class="won-mini">已胡</em>':""}</span><strong>${pctStr}</strong>
-      <div class="tp-bar"><i style="width:${x.won?0:pPct}%"></i></div>
-      <small>${x.label}</small></div>`;
-  }).join("");
-  const boxCls=unreadyList.length&&wall<=16?"has-unready":dangerList.length?"has-danger":"";
-  return `<div class="tenpai-monitor ${boxCls}">
-    <div class="flush-monitor-head"><b>各家听牌率监控</b><small>${nnAdvisor()?"NN Oracle 校准":"规则底座"} · 尾局防喂碰/查叫</small></div>
-    ${endgameTip}<div class="flush-grid">${cells}</div></div>`;
+
+  const boxCls=hasDanger?"has-danger":(hasWatch?"has-watch":(unreadyList.length&&wall<=16?"has-unready":""));
+  return `<div class="opp-monitor ${boxCls}">
+    <div class="flush-monitor-head"><b>各家状态监控</b><small>左·上家 / 中·对家 / 右·下家</small></div>
+    ${endgameTip}${alertLine}
+    <div class="om-grid">${cards}</div>
+  </div>`;
 }
 function advicePanel() {
   if (view.automatic) {
     const note=view.seats[0].won?"你已胡牌，可以继续看牌或快进到结束。":"轮到你操作时，这里会显示本步建议。";
     return `<div class="hero"><b>${names[view.current]||"牌桌"} · ${phases[view.phase]}</b><p>${note}</p></div>`+
-      tenpaiMonitorPanel()+pureSuitMonitorPanel()+wallLockBanner()+remainingPanel()+(view.phase==="play"?pressure()+routePanel():"");
+      opponentsMonitorPanel()+wallLockBanner()+remainingPanel()+(view.phase==="play"?pressure()+routePanel():"");
   }
   if (view.finished) return `<div class="hero"><b>本局结算</b><div class="line"><strong>${signed(view.seats[0].score)} 分</strong></div>选择牌局记录中的任一步，可回看当时的手牌和建议。</div>`+
     title("四家得分")+grid(["玩家","牌型 / 胡牌","本局","累计"],view.seats.map(s=>[
@@ -676,7 +698,7 @@ function advicePanel() {
   const shape=title("我的牌型",h.tile_count+" 张暗牌")+metrics([["当前牌型",shanten(h.shanten)],["对子",h.pair_count+" 组"],["刻子",h.triplet_count+" 组"],["万 / 条 / 筒",h.suit_counts.join(" / ")]])+
     (h.ting_tiles.length?hint("听牌　"+list(h.ting_tiles)):"");
   const strategy=title("攻守判断",modes[s.recommended_mode])+metrics([["胡牌估计",pct(s.own_win_probability)],["进攻值",fixed(s.own_attack_value)],["对手威胁",fixed(s.opponent_threat_score)],["局面风险",pct(s.deal_in_risk)]]);
-  return adviceHero()+greedBannerHtml()+haidiBanner()+tenpaiMonitorPanel()+pureSuitMonitorPanel()+wallLockBanner()+unreadyBanner()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
+  return adviceHero()+greedBannerHtml()+haidiBanner()+opponentsMonitorPanel()+wallLockBanner()+unreadyBanner()+enumerationPanel()+remainingPanel()+modelPanel()+tacticPanel()+(ctx.opening.length?actionTable()+shape:actionTable()+strategy+shape)+routePanel()+
     (ctx.opening.length?strategy:"");
 }
 function pressure() {
