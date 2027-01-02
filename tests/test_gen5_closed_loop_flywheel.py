@@ -386,7 +386,6 @@ def test_audit_p0_strict_promotion_rule_config_validation(tmp_path: Path):
     import argparse
     import json
     from engine.config import active_rule_config
-    from tests.test_v7_phase_a_iteration import _make_synthetic_arena
     from tools.promote_v7_gen import (
         ARENA_SEED_BASE,
         NEURAL_SEED_BASE,
@@ -396,6 +395,59 @@ def test_audit_p0_strict_promotion_rule_config_validation(tmp_path: Path):
         load_registry,
         save_registry,
     )
+
+    def _make_arena(deals: int, seed_start: int, cand_sha: str, champ_sha: str) -> dict:
+        policies = ["v7_ppo", "v7_sl", "assistant_det", "v9_flush_push_cal_det"]
+        scores_map = {"v7_ppo": 0.25, "v7_sl": 0.05, "assistant_det": 0.05, "v9_flush_push_cal_det": -0.35}
+        games = []
+        for d in range(deals):
+            seed = seed_start + d
+            dealer = seed % 4
+            for rot in range(4):
+                lineup = policies[-rot:] + policies[:-rot] if rot else list(policies)
+                seats = []
+                for p, pol in enumerate(lineup):
+                    jitter = ((d % 5) - 2) * 0.05 if pol == "v7_ppo" else -((d % 5) - 2) * 0.05 if pol == "v9_flush_push_cal_det" else 0.0
+                    sc = round(scores_map[pol] + jitter, 4)
+                    seats.append(
+                        {
+                            "seat": p,
+                            "policy": pol,
+                            "score": sc,
+                            "won": sc > 0,
+                            "self_draw": False,
+                            "dealt_in": 1 if sc < 0 else 0,
+                            "dealt_in_to_flush": 0,
+                            "kongs": 0,
+                            "blowup": (d % 10 == 0 and pol in ("v7_ppo", "v7_sl")),
+                            "big_win": False,
+                            "unready_end": False,
+                            "flush": False,
+                        }
+                    )
+                games.append(
+                    {
+                        "deal_idx": d,
+                        "rot": rot,
+                        "seed": seed,
+                        "dealer": dealer,
+                        "lineup": lineup,
+                        "finished": True,
+                        "steps": 40,
+                        "seats": seats,
+                    }
+                )
+        return {
+            "policies": policies,
+            "deals": deals,
+            "rotate": True,
+            "seed_start": seed_start,
+            "seed_min": seed_start,
+            "seed_max": seed_start + deals - 1,
+            "rule_config": _rule_config_dict(active_rule_config()),
+            "checkpoint_sha256": {"v7_ppo": cand_sha, "v7_sl": champ_sha},
+            "games": games,
+        }
 
     cand = tmp_path / "cand.pt"
     champ = tmp_path / "champ.pt"
@@ -434,7 +486,7 @@ def test_audit_p0_strict_promotion_rule_config_validation(tmp_path: Path):
                 ],
             },
         )
-        arena_data = _make_synthetic_arena(deals=40, seed_start=ARENA_SEED_BASE, cand_sha=sha_c, champ_sha=sha_ch)
+        arena_data = _make_arena(deals=40, seed_start=ARENA_SEED_BASE, cand_sha=sha_c, champ_sha=sha_ch)
         if t2_rule_mode == "normal":
             arena_data["rule_config"] = dict(std_rule)
         elif t2_rule_mode == "wrong_max_fan":
