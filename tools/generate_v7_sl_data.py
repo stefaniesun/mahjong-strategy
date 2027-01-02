@@ -51,10 +51,15 @@ from learning.models.tile_seq_net import (
     V8_SEQ_LEN,
     V8_SEQ_META_DIM,
     V8_TILE_DIM,
+    V9_GLOBAL_DIM,
+    V9_OPP_DIM,
+    V9_SEQ_LEN,
+    V9_SEQ_META_DIM,
+    V9_TILE_DIM,
 )
 from play.session import action_to_dict, next_actor
 from policies.decision_boundary import choose_policy_action
-from policies.tile_seq_policy import engine_action_to_index
+from policies.tile_seq_policy import encode_v9_from_game, engine_action_to_index
 from state.action_space import action_to_index
 
 _WORKER_TEACHERS: dict[str, object] = {}
@@ -108,6 +113,7 @@ def _verify_resumed_shard(
     expected_with_oracle: bool,
     expected_with_gen4_oracle: bool,
     expected_keep_forced: bool,
+    expected_with_gen6_oracle: bool = False,
     allow_teacher_switch: bool = False,
 ) -> dict:
     """Strictly verify a resumed shard's on-disk integrity, teacher weight SHA-256, and generation config."""
@@ -149,6 +155,7 @@ def _verify_resumed_shard(
         ("record_all_aux", bool(prov.get("record_all_aux")), bool(expected_record_all_aux)),
         ("with_oracle", bool(prov.get("with_oracle")), bool(expected_with_oracle)),
         ("with_gen4_oracle", bool(prov.get("with_gen4_oracle")), bool(expected_with_gen4_oracle)),
+        ("with_gen6_oracle", bool(prov.get("with_gen6_oracle", False)), bool(expected_with_gen6_oracle)),
         ("keep_forced", bool(prov.get("keep_forced")), bool(expected_keep_forced)),
     ]
     if not allow_teacher_switch:
@@ -384,6 +391,180 @@ def extract_gen4_oracle_labels(
     return pong_trap, big_dealin
 
 
+def extract_gen6_oracle_labels(
+    state,
+    actor: int,
+    cfg=None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract Gen6 dense per-opponent Oracle ground truth strictly for SL auxiliary heads.
+
+    Never fed into model inputs. Returns:
+    - `opp_hand_counts` [3, 27] uint8 (0..4 concealed tile counts for relative opp 1..3)
+    - `opp_dealin`      [3, 27] uint8 (0/1: discarding tile t deals into relative opp r)
+    - `opp_pong_trap`   [3, 27] uint8 (0/1: discarding tile t lets unready opp r pong into tenpai)
+    - `opp_shanten`     [3]     uint8 (0..3: min(3, exact shanten incl. remaining void tiles))
+    - `opp_fan`         [3]     uint8 (0..3: min(3, max wait fan) when tenpai, else 0)
+    """
+    opp_hand = np.zeros((3, V7_NUM_TILES), dtype=np.uint8)
+    opp_dealin = np.zeros((3, V7_NUM_TILES), dtype=np.uint8)
+    opp_pong_trap = np.zeros((3, V7_NUM_TILES), dtype=np.uint8)
+    opp_shanten = np.full((3,), 3, dtype=np.uint8)
+    opp_fan = np.zeros((3,), dtype=np.uint8)
+
+    if state.phase != "play":
+        return opp_hand, opp_dealin, opp_pong_trap, opp_shanten, opp_fan
+    rule_cfg = cfg if cfg is not None else active_rule_config()
+
+    for rel_idx, offset in enumerate((1, 2, 3)):
+        opp = (actor + offset) % 4
+        if state.won[opp]:
+            continue
+        h = state.hands[opp]
+        for ti in range(V7_NUM_TILES):
+            c = int(h.counts[ti])
+            if c > 0:
+                opp_hand[rel_idx, ti] = min(4, c)
+
+        void_suit = state.void_suits[opp]
+        void_idx = SUITS.index(void_suit) if void_suit is not None else None
+        void_cnt = sum(int(h.counts[void_idx * 9 + r]) for r in range(9)) if void_idx is not None else 0
+        n_melds = len(h.melds)
+
+        sh = fast_shanten_hand(h.counts, n_melds, void_idx)
+        eff_sh = max(int(sh), int(void_cnt))
+        opp_shanten[rel_idx] = min(3, max(0, eff_sh))
+
+        is_tenpai = False
+        if void_cnt == 0 and sum(h.counts) % 3 == 1 and sh == 0:
+            waits = list(fast_useful_indices(h.counts, n_melds, void_idx, 0))
+            if waits:
+                is_tenpai = True
+                opp_shanten[rel_idx] = 0
+                max_f = 0
+                for wi in waits:
+                    opp_dealin[rel_idx, wi] = 1
+                    trial = Hand(counts=list(h.counts), melds=list(h.melds))
+                    trial.add(Tile.from_index(wi))
+                    f_val = int(calculate_fan(trial, WinContext(), rule_cfg).fan)
+                    if f_val > max_f:
+                        max_f = f_val
+                opp_fan[rel_idx] = min(3, max_f)
+        if not is_tenpai and sum(h.counts) >= 4:
+            c_work = list(h.counts)
+            for ti in range(V7_NUM_TILES):
+                if c_work[ti] < 2:
+                    continue
+                if void_idx is not None and (ti // 9) == void_idx:
+                    continue
+                c_work[ti] -= 2
+                v_rem = sum(c_work[void_idx * 9 + r] for r in range(9)) if void_idx is not None else 0
+                if v_rem <= 1:
+                    found = False
+                    for di in range(V7_NUM_TILES):
+                        if c_work[di] <= 0:
+                            continue
+                        if v_rem == 1 and (void_idx is None or (di // 9) != void_idx):
+                            continue
+                        c_work[di] -= 1
+                        if fast_shanten_hand(c_work, n_melds + 1, void_idx) == 0:
+                            if fast_useful_indices(c_work, n_melds + 1, void_idx, 0):
+                                found = True
+                        c_work[di] += 1
+                        if found:
+                            opp_pong_trap[rel_idx, ti] = 1
+                            break
+                c_work[ti] += 2
+
+    return opp_hand, opp_dealin, opp_pong_trap, opp_shanten, opp_fan
+
+
+def extract_gen6_oracle_labels(
+    state,
+    actor: int,
+    cfg=None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract Gen6 dense per-opponent Oracle ground truth strictly for SL auxiliary heads.
+
+    Never fed into model inputs. Returns:
+    - `opp_hand_counts` [3, 27] uint8 (0..4 concealed tile counts for relative opp 1..3)
+    - `opp_dealin`      [3, 27] uint8 (0/1: discarding tile t deals into relative opp r)
+    - `opp_pong_trap`   [3, 27] uint8 (0/1: discarding tile t lets unready opp r pong into tenpai)
+    - `opp_shanten`     [3]     uint8 (0..3: min(3, exact shanten incl. remaining void tiles))
+    - `opp_fan`         [3]     uint8 (0..3: min(3, max wait fan) when tenpai, else 0)
+    """
+    opp_hand = np.zeros((3, V7_NUM_TILES), dtype=np.uint8)
+    opp_dealin = np.zeros((3, V7_NUM_TILES), dtype=np.uint8)
+    opp_pong_trap = np.zeros((3, V7_NUM_TILES), dtype=np.uint8)
+    opp_shanten = np.full((3,), 3, dtype=np.uint8)
+    opp_fan = np.zeros((3,), dtype=np.uint8)
+
+    if state.phase != "play":
+        return opp_hand, opp_dealin, opp_pong_trap, opp_shanten, opp_fan
+    rule_cfg = cfg if cfg is not None else active_rule_config()
+
+    for rel_idx, offset in enumerate((1, 2, 3)):
+        opp = (actor + offset) % 4
+        if state.won[opp]:
+            continue
+        h = state.hands[opp]
+        for ti in range(V7_NUM_TILES):
+            c = int(h.counts[ti])
+            if c > 0:
+                opp_hand[rel_idx, ti] = min(4, c)
+
+        void_suit = state.void_suits[opp]
+        void_idx = SUITS.index(void_suit) if void_suit is not None else None
+        void_cnt = sum(int(h.counts[void_idx * 9 + r]) for r in range(9)) if void_idx is not None else 0
+        n_melds = len(h.melds)
+
+        sh = fast_shanten_hand(h.counts, n_melds, void_idx)
+        eff_sh = max(int(sh), int(void_cnt))
+        opp_shanten[rel_idx] = min(3, max(0, eff_sh))
+
+        is_tenpai = False
+        if void_cnt == 0 and sum(h.counts) % 3 == 1 and sh == 0:
+            waits = list(fast_useful_indices(h.counts, n_melds, void_idx, 0))
+            if waits:
+                is_tenpai = True
+                opp_shanten[rel_idx] = 0
+                max_f = 0
+                for wi in waits:
+                    opp_dealin[rel_idx, wi] = 1
+                    trial = Hand(counts=list(h.counts), melds=list(h.melds))
+                    trial.add(Tile.from_index(wi))
+                    f_val = int(calculate_fan(trial, WinContext(), rule_cfg).fan)
+                    if f_val > max_f:
+                        max_f = f_val
+                opp_fan[rel_idx] = min(3, max_f)
+        if not is_tenpai and sum(h.counts) >= 4:
+            c_work = list(h.counts)
+            for ti in range(V7_NUM_TILES):
+                if c_work[ti] < 2:
+                    continue
+                if void_idx is not None and (ti // 9) == void_idx:
+                    continue
+                c_work[ti] -= 2
+                v_rem = sum(c_work[void_idx * 9 + r] for r in range(9)) if void_idx is not None else 0
+                if v_rem <= 1:
+                    found = False
+                    for di in range(V7_NUM_TILES):
+                        if c_work[di] <= 0:
+                            continue
+                        if v_rem == 1 and (void_idx is None or (di // 9) != void_idx):
+                            continue
+                        c_work[di] -= 1
+                        if fast_shanten_hand(c_work, n_melds + 1, void_idx) == 0:
+                            if fast_useful_indices(c_work, n_melds + 1, void_idx, 0):
+                                found = True
+                        c_work[di] += 1
+                        if found:
+                            opp_pong_trap[rel_idx, ti] = 1
+                            break
+                c_work[ti] += 2
+
+    return opp_hand, opp_dealin, opp_pong_trap, opp_shanten, opp_fan
+
+
 def _init_worker(teacher_names: list[str], teacher_ckpt_str: str = "") -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
@@ -537,6 +718,7 @@ def _generate_shard(args: tuple) -> dict:
         keep_forced,
         with_oracle,
         with_gen4_oracle,
+        with_gen6_oracle,
         encoder_version,
         rule_mix_spec,
         record_all_aux,
@@ -546,10 +728,13 @@ def _generate_shard(args: tuple) -> dict:
     ) = args
     import mahjong_rust
 
+    is_v9 = encoder_version == "v9"
     is_v8 = encoder_version == "v8"
-    g_dim = V8_GLOBAL_DIM if is_v8 else V7_GLOBAL_DIM
-    s_len = V8_SEQ_LEN if is_v8 else V7_SEQ_LEN
-    s_meta = V8_SEQ_META_DIM if is_v8 else V7_SEQ_META_DIM
+    is_v8_plus = is_v8 or is_v9
+    t_dim = V9_TILE_DIM if is_v9 else V8_TILE_DIM
+    g_dim = V9_GLOBAL_DIM if is_v9 else (V8_GLOBAL_DIM if is_v8 else V7_GLOBAL_DIM)
+    s_len = V9_SEQ_LEN if is_v9 else (V8_SEQ_LEN if is_v8 else V7_SEQ_LEN)
+    s_meta = V9_SEQ_META_DIM if is_v9 else (V8_SEQ_META_DIM if is_v8 else V7_SEQ_META_DIM)
 
     record_set = set(record_names) if record_names else None
     record_sorted = sorted(record_set) if record_set else []
@@ -564,6 +749,7 @@ def _generate_shard(args: tuple) -> dict:
     rng = random.Random(seed_start * 10007 + shard_idx * 97 + 13)
 
     tile_list: list[np.ndarray] = []
+    opp_list: list[np.ndarray] = []
     glob_list: list[np.ndarray] = []
     seq_t_list: list[np.ndarray] = []
     seq_m_list: list[np.ndarray] = []
@@ -588,6 +774,11 @@ def _generate_shard(args: tuple) -> dict:
     oracle_big_dealin_list: list[np.ndarray] = []
     oracle_qidu_list: list[np.ndarray] = []
     oracle_next_opp_list: list[int] = []
+    oracle_opp_hand_list: list[np.ndarray] = []
+    oracle_opp_dealin_list: list[np.ndarray] = []
+    oracle_opp_pong_trap_list: list[np.ndarray] = []
+    oracle_opp_shanten_list: list[np.ndarray] = []
+    oracle_opp_fan_list: list[np.ndarray] = []
 
     rs_cache: dict[tuple, object] = {}
 
@@ -682,14 +873,23 @@ def _generate_shard(args: tuple) -> dict:
                     arb_override_deals.add(int(seed))
 
             if should_record:
-                tile_f, glob_f, seq_t, seq_m, mask_b = (
-                    rs_game.encode_v8(actor) if is_v8 else rs_game.encode_v7(actor)
-                )
+                if is_v9:
+                    if hasattr(rs_game, "encode_v9"):
+                        tile_f, opp_f, glob_f, seq_t, seq_m, mask_b = rs_game.encode_v9(actor)
+                    else:
+                        tile_f, opp_f, glob_f, seq_t, seq_m, mask_b = encode_v9_from_game(
+                            py_game.state, rec, actor, legal
+                        )
+                    opp_list.append(np.asarray(opp_f, dtype=np.float16).reshape(3, V9_OPP_DIM))
+                elif is_v8:
+                    tile_f, glob_f, seq_t, seq_m, mask_b = rs_game.encode_v8(actor)
+                else:
+                    tile_f, glob_f, seq_t, seq_m, mask_b = rs_game.encode_v7(actor)
                 if not mask_b[act_idx]:
                     raise RuntimeError(
                         f"Lockstep legality mismatch at seed={seed} step={steps} actor={actor} act_idx={act_idx}"
                     )
-                tile_list.append(np.asarray(tile_f, dtype=np.float16).reshape(V7_NUM_TILES, V8_TILE_DIM))
+                tile_list.append(np.asarray(tile_f, dtype=np.float16).reshape(V7_NUM_TILES, t_dim))
                 glob_list.append(np.asarray(glob_f, dtype=np.float16))
                 seq_t_list.append(np.asarray(seq_t, dtype=np.uint8))
                 seq_m_list.append(np.asarray(seq_m, dtype=np.float16).reshape(s_len, s_meta))
@@ -728,6 +928,13 @@ def _generate_shard(args: tuple) -> dict:
                         o_pt, o_bd = extract_gen4_oracle_labels(py_game.state, actor, cfg)
                         oracle_pong_trap_list.append(o_pt)
                         oracle_big_dealin_list.append(o_bd)
+                    if with_gen6_oracle:
+                        o_hc, o_od, o_opt, o_sh, o_fn = extract_gen6_oracle_labels(py_game.state, actor, cfg)
+                        oracle_opp_hand_list.append(o_hc)
+                        oracle_opp_dealin_list.append(o_od)
+                        oracle_opp_pong_trap_list.append(o_opt)
+                        oracle_opp_shanten_list.append(o_sh)
+                        oracle_opp_fan_list.append(o_fn)
 
             rec.step(actor, act)
             rs_game.step_index(actor, act_idx)
@@ -737,7 +944,7 @@ def _generate_shard(args: tuple) -> dict:
         final_scores = py_game.state.scores
         for a in game_actors:
             score_list.append(float(final_scores[a]))
-        if is_v8 and with_oracle:
+        if is_v8_plus and with_oracle:
             for a, ev_pos, ph in game_ev_markers:
                 if ph >= 2:
                     oracle_next_opp_list.append(_next_opp_event_label(rec.action_events, ev_pos, a))
@@ -747,7 +954,7 @@ def _generate_shard(args: tuple) -> dict:
 
     n = len(act_list)
     arrays: dict[str, np.ndarray] = {
-        "tile_obs": np.stack(tile_list, axis=0) if n else np.zeros((0, V7_NUM_TILES, V8_TILE_DIM), dtype=np.float16),
+        "tile_obs": np.stack(tile_list, axis=0) if n else np.zeros((0, V7_NUM_TILES, t_dim), dtype=np.float16),
         "global_obs": np.stack(glob_list, axis=0) if n else np.zeros((0, g_dim), dtype=np.float16),
         "seq_tiles": np.stack(seq_t_list, axis=0) if n else np.zeros((0, s_len), dtype=np.uint8),
         "seq_meta": np.stack(seq_m_list, axis=0) if n else np.zeros((0, s_len, s_meta), dtype=np.float16),
@@ -763,6 +970,8 @@ def _generate_shard(args: tuple) -> dict:
         "final_score": np.asarray(score_list, dtype=np.float32),
         "phase_id": np.asarray(phase_list, dtype=np.uint8),
     }
+    if is_v9:
+        arrays["opp_obs"] = np.stack(opp_list, axis=0) if n else np.zeros((0, 3, V9_OPP_DIM), dtype=np.float16)
     if record_all_aux:
         arrays["policy_mask"] = np.asarray(policy_mask_list, dtype=np.uint8)
     if with_oracle:
@@ -775,8 +984,14 @@ def _generate_shard(args: tuple) -> dict:
         if with_gen4_oracle:
             arrays["oracle_pong_trap"] = np.stack(oracle_pong_trap_list, axis=0) if n else np.zeros((0, V7_NUM_TILES), dtype=np.uint8)
             arrays["oracle_big_dealin"] = np.stack(oracle_big_dealin_list, axis=0) if n else np.zeros((0, V7_NUM_TILES), dtype=np.uint8)
-        if is_v8:
+        if is_v8_plus:
             arrays["oracle_next_opp_act"] = np.asarray(oracle_next_opp_list, dtype=np.int16)
+        if with_gen6_oracle:
+            arrays["oracle_opp_hand_counts"] = np.stack(oracle_opp_hand_list, axis=0) if n else np.zeros((0, 3, V7_NUM_TILES), dtype=np.uint8)
+            arrays["oracle_opp_dealin"] = np.stack(oracle_opp_dealin_list, axis=0) if n else np.zeros((0, 3, V7_NUM_TILES), dtype=np.uint8)
+            arrays["oracle_opp_pong_trap"] = np.stack(oracle_opp_pong_trap_list, axis=0) if n else np.zeros((0, 3, V7_NUM_TILES), dtype=np.uint8)
+            arrays["oracle_opp_shanten"] = np.stack(oracle_opp_shanten_list, axis=0) if n else np.zeros((0, 3), dtype=np.uint8)
+            arrays["oracle_opp_fan"] = np.stack(oracle_opp_fan_list, axis=0) if n else np.zeros((0, 3), dtype=np.uint8)
     shard_provenance = {
         "shard_idx": int(shard_idx),
         "seed_start": int(seed_start),
@@ -791,6 +1006,7 @@ def _generate_shard(args: tuple) -> dict:
         "record_all_aux": bool(record_all_aux),
         "with_oracle": bool(with_oracle),
         "with_gen4_oracle": bool(with_gen4_oracle),
+        "with_gen6_oracle": bool(with_gen6_oracle),
         "keep_forced": bool(keep_forced),
     }
     arrays["meta_json"] = np.asarray(json.dumps(shard_provenance, sort_keys=True, ensure_ascii=False))
@@ -857,11 +1073,16 @@ def main() -> None:
         help="Also save Gen4 Oracle risk labels (oracle_pong_trap, oracle_big_dealin) in shards",
     )
     parser.add_argument(
+        "--with-gen6-oracle",
+        action="store_true",
+        help="Also save Gen6 dense per-opponent Oracle labels (81-cell hand counts, per-opp dealin/pong_trap/shanten/fan)",
+    )
+    parser.add_argument(
         "--encoder-version",
         type=str,
         default="v7",
-        choices=("v7", "v8"),
-        help="Observation schema: v7 (discard-only 72x7) or v8 (full-action 128x14 + multi-rule 56 + next-opp GPT label)",
+        choices=("v7", "v8", "v9"),
+        help="Observation schema: v7 (72x7), v8 (128x14 full-action), or v9 (Gen6 60-dim tiles + [3,28] opp_obs + 128x18)",
     )
     parser.add_argument(
         "--rule-mix",
@@ -892,7 +1113,18 @@ def main() -> None:
     # Verify mahjong_rust is importable before launching workers
     import mahjong_rust
 
-    if args.encoder_version == "v8":
+    if args.encoder_version == "v9":
+        if hasattr(mahjong_rust, "v9_dims"):
+            assert mahjong_rust.v9_dims() == (
+                V7_NUM_TILES,
+                V9_TILE_DIM,
+                V9_OPP_DIM,
+                V9_GLOBAL_DIM,
+                V9_SEQ_LEN,
+                V9_SEQ_META_DIM,
+                V7_ACTION_SIZE,
+            )
+    elif args.encoder_version == "v8":
         assert mahjong_rust.v8_dims() == (
             V7_NUM_TILES,
             V8_TILE_DIM,
@@ -926,7 +1158,8 @@ def main() -> None:
     teacher_ckpt_sha = _file_sha256(resolved_teacher_ckpt)
     base_rule_meta = _base_rule_dict(active_rule_config())
     with_oracle = not args.no_oracle
-    with_gen4_oracle = bool(with_oracle and args.with_gen4_oracle)
+    with_gen4_oracle = bool(with_oracle and (args.with_gen4_oracle or args.with_gen6_oracle))
+    with_gen6_oracle = bool(with_oracle and args.with_gen6_oracle)
     num_shards = (args.games + args.shard_games - 1) // args.shard_games
 
     existing: dict[int, dict] = {}
@@ -957,6 +1190,7 @@ def main() -> None:
                         expected_record_all_aux=args.record_all_aux,
                         expected_with_oracle=with_oracle,
                         expected_with_gen4_oracle=with_gen4_oracle,
+                        expected_with_gen6_oracle=with_gen6_oracle,
                         expected_keep_forced=args.keep_forced,
                         allow_teacher_switch=args.allow_teacher_switch,
                     )
@@ -991,6 +1225,7 @@ def main() -> None:
                 args.keep_forced,
                 with_oracle,
                 with_gen4_oracle,
+                with_gen6_oracle,
                 args.encoder_version,
                 args.rule_mix,
                 args.record_all_aux,
@@ -1003,7 +1238,7 @@ def main() -> None:
     print(
         f"{args.encoder_version} SL data gen: teachers={teacher_names} record={record_names or 'ALL'} "
         f"all_aux={args.record_all_aux} | rule_mix={args.rule_mix or 'default'} | "
-        f"oracle_aux={with_oracle} gen4_aux={with_gen4_oracle} | total_games={args.games} ({num_shards} shards) | "
+        f"oracle_aux={with_oracle} gen4_aux={with_gen4_oracle} gen6_aux={with_gen6_oracle} | total_games={args.games} ({num_shards} shards) | "
         f"resumed={len(existing)} | pending={len(tasks)} | workers={args.workers}",
         flush=True,
     )
@@ -1022,8 +1257,10 @@ def main() -> None:
             for rk, rv in ((s.get("arbiter") or {}).get("reasons") or {}).items():
                 agg_reasons[rk] = agg_reasons.get(rk, 0) + int(rv)
         payload = {
-            "version": f"{args.encoder_version}_sl_npz_v5" if args.encoder_version == "v8" else (
-                "v7_sl_npz_v3" if with_gen4_oracle else ("v7_sl_npz_v2" if with_oracle else "v7_sl_npz_v1")
+            "version": "v9_sl_npz_v6" if args.encoder_version == "v9" else (
+                "v8_sl_npz_v5" if args.encoder_version == "v8" else (
+                    "v7_sl_npz_v3" if with_gen4_oracle else ("v7_sl_npz_v2" if with_oracle else "v7_sl_npz_v1")
+                )
             ),
             "encoder_version": f"rust.encoder.{args.encoder_version}",
             "rule_mix": args.rule_mix or "default",
@@ -1034,6 +1271,7 @@ def main() -> None:
             "record_all_aux": args.record_all_aux,
             "with_oracle": with_oracle,
             "with_gen4_oracle": with_gen4_oracle,
+            "with_gen6_oracle": with_gen6_oracle,
             "seed_start": args.seed_start,
             "total_games": sum(s["games"] for s in shards_sorted),
             "total_samples": sum(s["samples"] for s in shards_sorted),
@@ -1046,7 +1284,11 @@ def main() -> None:
                 "reasons": agg_reasons,
             },
             "total_size_mb": round(sum(s["size_mb"] for s in shards_sorted), 2),
-            "dims": list(mahjong_rust.v8_dims() if args.encoder_version == "v8" else mahjong_rust.v7_dims()),
+            "dims": (
+                [V7_NUM_TILES, V9_TILE_DIM, V9_OPP_DIM, V9_GLOBAL_DIM, V9_SEQ_LEN, V9_SEQ_META_DIM, V7_ACTION_SIZE]
+                if args.encoder_version == "v9"
+                else list(mahjong_rust.v8_dims() if args.encoder_version == "v8" else mahjong_rust.v7_dims())
+            ),
             "shards": shards_sorted,
         }
         tmp = manifest_path.with_suffix(".tmp.json")

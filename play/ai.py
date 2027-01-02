@@ -11,13 +11,18 @@ from policies.rule_policy import RulePolicy
 
 ROOT = Path(__file__).resolve().parents[1]
 S4_POLICY = ROOT / "training_artifacts" / "S4" / "v5_20260718_encoder_v4" / "checkpoints" / "policy_s4.pt"
+_V10_GEN6_PPO = ROOT / "training_artifacts" / "v10_gen6_universal_belief" / "best_v7_ppo.pt"
 _V9_GEN5_PPO = ROOT / "training_artifacts" / "v9_gen5_closed_loop" / "best_v7_ppo.pt"
 _V8_GEN4_PPO = ROOT / "training_artifacts" / "v8_gen4_multirule" / "best_v7_ppo.pt"
 _V7_GEN3_PPO = ROOT / "training_artifacts" / "v7_gen3_cross_attn" / "best_v7_ppo.pt"
 DEFAULT_V7_PPO = (
-    _V9_GEN5_PPO
-    if _V9_GEN5_PPO.is_file()
-    else (_V8_GEN4_PPO if _V8_GEN4_PPO.is_file() else _V7_GEN3_PPO)
+    _V10_GEN6_PPO
+    if _V10_GEN6_PPO.is_file()
+    else (
+        _V9_GEN5_PPO
+        if _V9_GEN5_PPO.is_file()
+        else (_V8_GEN4_PPO if _V8_GEN4_PPO.is_file() else _V7_GEN3_PPO)
+    )
 )
 
 # 仅保留万局实测头部强策略(完全剔除 s3_rule / s3_plus / s4_v5 / v2 等弱策略)

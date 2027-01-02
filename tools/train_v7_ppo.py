@@ -53,6 +53,11 @@ from learning.models.tile_seq_net import (
     V8_SEQ_LEN,
     V8_SEQ_META_DIM,
     V8_TILE_DIM,
+    V9_GLOBAL_DIM,
+    V9_OPP_DIM,
+    V9_SEQ_LEN,
+    V9_SEQ_META_DIM,
+    V9_TILE_DIM,
     TileSeqNet,
     TileSeqNetConfig,
 )
@@ -100,6 +105,24 @@ def _unpack_v7_batch(n: int, tile_f, glob_f, seq_t, seq_m, mask_b):
     return _unpack_batch(n, tile_f, glob_f, seq_t, seq_m, mask_b, is_v8=False)
 
 
+def _unpack_v9_batch(n: int, tile_f, opp_f, glob_f, seq_t, seq_m, mask_b):
+    tile_np = np.asarray(tile_f, dtype=np.float32).reshape(n, V7_NUM_TILES, V9_TILE_DIM)
+    opp_np = np.asarray(opp_f, dtype=np.float32).reshape(n, 3, V9_OPP_DIM)
+    glob_np = np.asarray(glob_f, dtype=np.float32).reshape(n, V9_GLOBAL_DIM)
+    seq_t_np = np.asarray(seq_t, dtype=np.int64).reshape(n, V9_SEQ_LEN)
+    seq_m_np = np.asarray(seq_m, dtype=np.float32).reshape(n, V9_SEQ_LEN, V9_SEQ_META_DIM)
+    mask_np = np.asarray(mask_b, dtype=np.bool_).reshape(n, V7_ACTION_SIZE)
+    return tile_np, glob_np, seq_t_np, seq_m_np, mask_np, opp_np
+
+
+def _model_enc_ver(model: TileSeqNet) -> str:
+    if model.config.is_v9:
+        return "v9"
+    if model.config.is_v8:
+        return "v8"
+    return "v7"
+
+
 def _encode_active_pair(
     vec_env,
     learner: TileSeqNet,
@@ -107,17 +130,28 @@ def _encode_active_pair(
     *,
     want_priv: bool = False,
 ):
-    """Encode active tables for learner (v7 or v8) and optional cross-version opponent."""
-    l_v8 = bool(learner.config.is_v8)
-    o_v8 = bool(opponent.config.is_v8) if opponent is not None else l_v8
+    """Encode active tables for learner (v7/v8/v9) and optional cross-version opponent.
 
-    if l_v8:
+    Returns 6-tuples `(tile, glob, seq_t, seq_m, mask, opp_or_None)` for both learner and opponent.
+    """
+    l_ver = _model_enc_ver(learner)
+    o_ver = _model_enc_ver(opponent) if opponent is not None else l_ver
+
+    if l_ver == "v9":
+        if want_priv:
+            env_ids, actors, tf, of, gf, st, sm, mb, pf = vec_env.encode_active_v9_privileged()
+        else:
+            env_ids, actors, tf, of, gf, st, sm, mb = vec_env.encode_active_v9()
+            pf = None
+    elif l_ver == "v8":
+        of = None
         if want_priv:
             env_ids, actors, tf, gf, st, sm, mb, pf = vec_env.encode_active_v8_privileged()
         else:
             env_ids, actors, tf, gf, st, sm, mb = vec_env.encode_active_v8()
             pf = None
     else:
+        of = None
         if want_priv:
             env_ids, actors, tf, gf, st, sm, mb, pf = vec_env.encode_active_v7_privileged()
         else:
@@ -127,14 +161,21 @@ def _encode_active_pair(
     n_act = len(env_ids)
     if n_act == 0:
         return env_ids, actors, None, None, None
-    l_pack = _unpack_batch(n_act, tf, gf, st, sm, mb, is_v8=l_v8)
+    if l_ver == "v9":
+        l_pack = _unpack_v9_batch(n_act, tf, of, gf, st, sm, mb)
+    else:
+        l_pack = (*_unpack_batch(n_act, tf, gf, st, sm, mb, is_v8=(l_ver == "v8")), None)
     priv_np = np.asarray(pf, dtype=np.float32).reshape(n_act, V7_PRIV_DIM) if pf is not None else None
 
-    if opponent is not None and o_v8 != l_v8:
-        _, _, otf, ogf, ost, osm, omb = (
-            vec_env.encode_active_v8() if o_v8 else vec_env.encode_active_v7()
-        )
-        o_pack = _unpack_batch(n_act, otf, ogf, ost, osm, omb, is_v8=o_v8)
+    if opponent is not None and o_ver != l_ver:
+        if o_ver == "v9":
+            _, _, otf, oof, ogf, ost, osm, omb = vec_env.encode_active_v9()
+            o_pack = _unpack_v9_batch(n_act, otf, oof, ogf, ost, osm, omb)
+        else:
+            _, _, otf, ogf, ost, osm, omb = (
+                vec_env.encode_active_v8() if o_ver == "v8" else vec_env.encode_active_v7()
+            )
+            o_pack = (*_unpack_batch(n_act, otf, ogf, ost, osm, omb, is_v8=(o_ver == "v8")), None)
     else:
         o_pack = l_pack
     return env_ids, actors, l_pack, o_pack, priv_np
@@ -408,6 +449,7 @@ def _batch_infer(
     priv_critic: PrivilegedCritic | None = None,
     priv_np: np.ndarray | None = None,
     persona_np: np.ndarray | None = None,
+    opp_np: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Run one batched forward pass; returns `(actions_int, logp_f32, value_f32)` on CPU.
 
@@ -419,14 +461,17 @@ def _batch_infer(
     seq_tt = torch.from_numpy(seq_t_np).to(device, non_blocking=True)
     seq_mt = torch.from_numpy(seq_m_np).to(device, non_blocking=True)
     mask_t = torch.from_numpy(mask_np).to(device, non_blocking=True)
+    opp_t = torch.from_numpy(opp_np).to(device, non_blocking=True) if opp_np is not None else None
 
     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
         if priv_critic is not None and priv_np is not None:
-            out, feat_g = model.forward_with_features(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+            out, feat_g = model.forward_with_features(
+                tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t, opp_obs=opp_t
+            )
             priv_t = torch.from_numpy(priv_np).to(device, non_blocking=True)
             values = priv_critic(feat_g, priv_t).float()
         else:
-            out = model(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+            out = model(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t, opp_obs=opp_t)
             values = out.value.float()
     logits = out.policy_logits.float()
     if persona_np is not None:
@@ -539,6 +584,7 @@ def extract_oracle_targets_from_privileged(
     glob_t: torch.Tensor,
     *,
     include_qidu: bool = False,
+    include_gen6_hand: bool = False,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
     """Reconstruct exact 4-head Oracle targets directly from GPU `(priv_t [B,144], tile_t [B,27,42], glob_t [B,48])`.
 
@@ -582,11 +628,16 @@ def extract_oracle_targets_from_privileged(
         pair_slots = torch.div(counts_int, 2, rounding_mode="floor").sum(dim=-1)
         o_qidu[:, rel_idx] = ((o_active[:, rel_idx] > 0.5) & (~has_melds) & (~has_void) & (pair_slots >= 5)).float()
 
-    if not include_qidu:
+    if not include_qidu and not include_gen6_hand:
         return ph_t, (o_dealin, o_loc, o_tenpai, o_pure, o_active)
     z27 = torch.zeros((bsz, 27), dtype=torch.float32, device=dev)
     neg1 = torch.full((bsz,), -1, dtype=torch.long, device=dev)
-    return ph_t, (o_dealin, o_loc, o_tenpai, o_pure, o_active, z27, z27, neg1, o_qidu)
+    if not include_gen6_hand:
+        return ph_t, (o_dealin, o_loc, o_tenpai, o_pure, o_active, z27, z27, neg1, o_qidu)
+    o_hc = torch.round(priv_t[:, 0:81].view(bsz, 3, 27) * 4.0)
+    z3x27 = torch.zeros((bsz, 3, 27), dtype=torch.float32, device=dev)
+    z3_l = torch.zeros((bsz, 3), dtype=torch.long, device=dev)
+    return ph_t, (o_dealin, o_loc, o_tenpai, o_pure, o_active, z27, z27, neg1, o_qidu, o_hc, z3x27, z3x27, z3_l, z3_l)
 
 
 @torch.no_grad()
@@ -668,6 +719,7 @@ def _collect_paired_rollout_games(
     traj_logp: list[list[list[float]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
     traj_val: list[list[list[float]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
     traj_priv: list[list[list[np.ndarray]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
+    traj_opp: list[list[list[np.ndarray]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
 
     deal_buf: list[list[tuple[int, list[float], dict[int, tuple]] | None]] = [
         [None] * rots for _ in range(num_deals)
@@ -683,6 +735,8 @@ def _collect_paired_rollout_games(
     out_adv: list[float] = []
     out_ret: list[float] = []
     out_priv: list[np.ndarray] = []
+    out_opp: list[np.ndarray] = []
+    has_opp_obs = bool(learner.config.is_v9)
 
     completed_games = 0
     learner_scores: list[float] = []
@@ -703,7 +757,7 @@ def _collect_paired_rollout_games(
                 sc_opp = float(np.mean(opp_scs))
                 learner_scores.append(sc_l)
                 per_deal_diffs.append(sc_l - sc_opp)
-                t_tile, t_glob, t_st, t_sm, t_mask, t_act, t_logp, t_val, t_priv = tr
+                t_tile, t_glob, t_st, t_sm, t_mask, t_act, t_logp, t_val, t_priv, t_opp = tr
                 if t_act:
                     adv, ret = _compute_paired_gae(
                         t_val,
@@ -725,6 +779,8 @@ def _collect_paired_rollout_games(
                     out_ret.extend(ret.tolist())
                     if want_priv:
                         out_priv.extend(t_priv)
+                    if has_opp_obs:
+                        out_opp.extend(t_opp)
         if per_deal_diffs:
             deal_margins.append(float(np.mean(per_deal_diffs)))
         deal_buf[d_idx] = []
@@ -739,8 +795,8 @@ def _collect_paired_rollout_games(
         valid_pos = [i for i, e in enumerate(env_ids) if env_meta[e] is not None]
         if not valid_pos:
             break
-        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = l_pack
-        o_tile_np, o_glob_np, o_seq_t_np, o_seq_m_np, o_mask_np = o_pack
+        tile_np, glob_np, seq_t_np, seq_m_np, mask_np, opp_np = l_pack
+        o_tile_np, o_glob_np, o_seq_t_np, o_seq_m_np, o_mask_np, o_opp_np = o_pack
         if len(valid_pos) < n_act:
             vp = np.asarray(valid_pos, dtype=np.int64)
             env_ids = [env_ids[i] for i in valid_pos]
@@ -750,11 +806,15 @@ def _collect_paired_rollout_games(
             seq_t_np = seq_t_np[vp]
             seq_m_np = seq_m_np[vp]
             mask_np = mask_np[vp]
+            if opp_np is not None:
+                opp_np = opp_np[vp]
             o_tile_np = o_tile_np[vp]
             o_glob_np = o_glob_np[vp]
             o_seq_t_np = o_seq_t_np[vp]
             o_seq_m_np = o_seq_m_np[vp]
             o_mask_np = o_mask_np[vp]
+            if o_opp_np is not None:
+                o_opp_np = o_opp_np[vp]
             if priv_np is not None:
                 priv_np = priv_np[vp]
             n_act = len(env_ids)
@@ -777,6 +837,7 @@ def _collect_paired_rollout_games(
                 greedy=False,
                 priv_critic=priv_critic,
                 priv_np=priv_np[l_idx] if priv_np is not None else None,
+                opp_np=opp_np[l_idx] if opp_np is not None else None,
             )
             actions_all[l_idx] = l_act
             total_decisions += len(l_idx)
@@ -794,6 +855,8 @@ def _collect_paired_rollout_games(
                     traj_val[e][a].append(float(l_val[k]))
                     if priv_np is not None:
                         traj_priv[e][a].append(priv_np[pos].astype(np.float16))
+                    if opp_np is not None:
+                        traj_opp[e][a].append(opp_np[pos].astype(np.float16))
 
         o_idx = np.nonzero(~is_l)[0]
         if len(o_idx) > 0:
@@ -814,6 +877,7 @@ def _collect_paired_rollout_games(
                 amp_dtype,
                 greedy=False,
                 persona_np=o_pers,
+                opp_np=o_opp_np[o_idx] if o_opp_np is not None else None,
             )
             actions_all[o_idx] = o_act
 
@@ -840,6 +904,7 @@ def _collect_paired_rollout_games(
                             list(traj_logp[e][s]),
                             list(traj_val[e][s]),
                             list(traj_priv[e][s]),
+                            list(traj_opp[e][s]),
                         )
                     traj_tile[e][s].clear()
                     traj_glob[e][s].clear()
@@ -850,6 +915,7 @@ def _collect_paired_rollout_games(
                     traj_logp[e][s].clear()
                     traj_val[e][s].clear()
                     traj_priv[e][s].clear()
+                    traj_opp[e][s].clear()
 
                 deal_buf[d_idx][r_idx] = (r_idx, sc, seat_trajs)
                 if all(slot is not None for slot in deal_buf[d_idx]):
@@ -881,6 +947,8 @@ def _collect_paired_rollout_games(
     }
     if want_priv:
         batch["priv_obs"] = np.stack(out_priv, axis=0)
+    if has_opp_obs:
+        batch["opp_obs"] = np.stack(out_opp, axis=0)
     p_mean = float(np.mean(deal_margins)) if deal_margins else 0.0
     p_sd = float(np.std(deal_margins, ddof=1)) if len(deal_margins) > 1 else 0.0
     p_ci95 = 1.96 * p_sd / math.sqrt(max(1, len(deal_margins)))
@@ -969,6 +1037,7 @@ def _collect_rollout_games(
     traj_logp: list[list[list[float]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
     traj_val: list[list[list[float]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
     traj_priv: list[list[list[np.ndarray]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
+    traj_opp: list[list[list[np.ndarray]]] = [[[] for _ in range(4)] for _ in range(num_envs)]
 
     # Completed sample lists
     out_tile: list[np.ndarray] = []
@@ -981,6 +1050,8 @@ def _collect_rollout_games(
     out_adv: list[float] = []
     out_ret: list[float] = []
     out_priv: list[np.ndarray] = []
+    out_opp: list[np.ndarray] = []
+    has_opp_obs = bool(learner.config.is_v9)
 
     completed_games = 0
     learner_scores: list[float] = []
@@ -993,8 +1064,8 @@ def _collect_rollout_games(
         n_act = len(env_ids)
         if n_act == 0 or l_pack is None or o_pack is None:
             break
-        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = l_pack
-        o_tile_np, o_glob_np, o_seq_t_np, o_seq_m_np, o_mask_np = o_pack
+        tile_np, glob_np, seq_t_np, seq_m_np, mask_np, opp_np = l_pack
+        o_tile_np, o_glob_np, o_seq_t_np, o_seq_m_np, o_mask_np, o_opp_np = o_pack
 
         # Split active steps into learner batch and opponent batch (at most 2 GPU calls)
         is_l = np.array([seat_is_learner[e, a] for e, a in zip(env_ids, actors)], dtype=np.bool_)
@@ -1015,6 +1086,7 @@ def _collect_rollout_games(
                 greedy=False,
                 priv_critic=priv_critic,
                 priv_np=priv_np[l_idx] if priv_np is not None else None,
+                opp_np=opp_np[l_idx] if opp_np is not None else None,
             )
             actions_all[l_idx] = l_act
             total_decisions += len(l_idx)
@@ -1033,10 +1105,20 @@ def _collect_rollout_games(
                     traj_val[e][a].append(float(l_val[k]))
                     if priv_np is not None:
                         traj_priv[e][a].append(priv_np[pos].astype(np.float16))
+                    if opp_np is not None:
+                        traj_opp[e][a].append(opp_np[pos].astype(np.float16))
 
         o_idx = np.nonzero(~is_l)[0]
         if len(o_idx) > 0:
             assert opponent is not None
+            o_pers = (
+                np.array(
+                    [_seat_persona_id(env_seeds[env_ids[pos]], actors[pos], archetype_prob) for pos in o_idx],
+                    dtype=np.int64,
+                )
+                if archetype_prob > 0.0
+                else None
+            )
             o_act, _, _ = _batch_infer(
                 opponent,
                 o_tile_np[o_idx],
@@ -1048,6 +1130,8 @@ def _collect_rollout_games(
                 use_amp,
                 amp_dtype,
                 greedy=False,
+                persona_np=o_pers,
+                opp_np=o_opp_np[o_idx] if o_opp_np is not None else None,
             )
             actions_all[o_idx] = o_act
 
@@ -1079,6 +1163,8 @@ def _collect_rollout_games(
                             out_ret.extend(ret.tolist())
                             if want_priv:
                                 out_priv.extend(traj_priv[e][s])
+                            if has_opp_obs:
+                                out_opp.extend(traj_opp[e][s])
                     traj_tile[e][s].clear()
                     traj_glob[e][s].clear()
                     traj_seq_t[e][s].clear()
@@ -1088,6 +1174,7 @@ def _collect_rollout_games(
                     traj_logp[e][s].clear()
                     traj_val[e][s].clear()
                     traj_priv[e][s].clear()
+                    traj_opp[e][s].clear()
 
                 completed_games += 1
                 if completed_games < target_games:
@@ -1112,6 +1199,8 @@ def _collect_rollout_games(
     }
     if want_priv:
         batch["priv_obs"] = np.stack(out_priv, axis=0)
+    if has_opp_obs:
+        batch["opp_obs"] = np.stack(out_opp, axis=0)
     stats = {
         "games": completed_games,
         "samples": len(out_act),
@@ -1167,8 +1256,8 @@ def _evaluate_paired_vs_anchor(
         n_act = len(env_ids)
         if n_act == 0 or l_pack is None or o_pack is None:
             break
-        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = l_pack
-        o_tile_np, o_glob_np, o_seq_t_np, o_seq_m_np, o_mask_np = o_pack
+        tile_np, glob_np, seq_t_np, seq_m_np, mask_np, opp_np = l_pack
+        o_tile_np, o_glob_np, o_seq_t_np, o_seq_m_np, o_mask_np, o_opp_np = o_pack
         is_l = np.array(
             [active_meta[e] is not None and active_meta[e][2] == a for e, a in zip(env_ids, actors)],
             dtype=np.bool_,
@@ -1187,6 +1276,7 @@ def _evaluate_paired_vs_anchor(
                 use_amp,
                 amp_dtype,
                 greedy=True,
+                opp_np=opp_np[l_idx] if opp_np is not None else None,
             )
             actions_all[l_idx] = l_act
         o_idx = np.nonzero(~is_l)[0]
@@ -1202,6 +1292,7 @@ def _evaluate_paired_vs_anchor(
                 use_amp,
                 amp_dtype,
                 greedy=True,
+                opp_np=o_opp_np[o_idx] if o_opp_np is not None else None,
             )
             actions_all[o_idx] = o_act
 
@@ -1248,7 +1339,7 @@ def _save_policy_ckpt(
     weights_sha256: str | None = None,
 ) -> None:
     tmp = path.with_suffix(".tmp.pt")
-    enc_ver = "rust.encoder.v8" if model.config.is_v8 else "rust.encoder.v7"
+    enc_ver = "rust.encoder.v9" if model.config.is_v9 else ("rust.encoder.v8" if model.config.is_v8 else "rust.encoder.v7")
     w_sha = weights_sha256 or _state_dict_sha256(model)
     torch.save(
         {
@@ -1427,6 +1518,7 @@ class _AuxShardReplayBuffer:
         torch.Tensor,
         torch.Tensor,
         tuple[torch.Tensor, ...],
+        torch.Tensor | None,
         dict[str, bool],
     ]:
         if self.cur_shard is None or self.row_ptr + batch_size > len(self.play_indices):
@@ -1439,12 +1531,22 @@ class _AuxShardReplayBuffer:
         has_gen4 = ("oracle_pong_trap" in sh) and ("oracle_big_dealin" in sh)
         has_next_opp = "oracle_next_opp_act" in sh
         has_qidu = "oracle_opp_qidu" in sh
+        has_gen6 = all(
+            k in sh
+            for k in (
+                "oracle_opp_hand_counts",
+                "oracle_opp_dealin",
+                "oracle_opp_pong_trap",
+                "oracle_opp_shanten",
+                "oracle_opp_fan",
+            )
+        )
 
         n = len(sl)
         z27 = np.zeros((n, 27), dtype=np.float32)
         neg1 = np.full((n,), -1, dtype=np.int64)
         z3 = np.zeros((n, 3), dtype=np.float32)
-        oracle_t = (
+        oracle_items: list[torch.Tensor] = [
             torch.from_numpy(sh["oracle_dealin"][sl].astype(np.float32)).to(device, non_blocking=True),
             torch.from_numpy(sh["oracle_tile_loc"][sl].astype(np.float32)).to(device, non_blocking=True),
             torch.from_numpy(sh["oracle_opp_tenpai"][sl].astype(np.float32)).to(device, non_blocking=True),
@@ -1454,15 +1556,31 @@ class _AuxShardReplayBuffer:
             torch.from_numpy(sh["oracle_big_dealin"][sl].astype(np.float32) if has_gen4 else z27).to(device, non_blocking=True),
             torch.from_numpy(sh["oracle_next_opp_act"][sl].astype(np.int64) if has_next_opp else neg1).to(device, non_blocking=True),
             torch.from_numpy(sh["oracle_opp_qidu"][sl].astype(np.float32) if has_qidu else z3).to(device, non_blocking=True),
+        ]
+        if has_gen6:
+            oracle_items.extend([
+                torch.from_numpy(sh["oracle_opp_hand_counts"][sl].astype(np.float32)).to(device, non_blocking=True),
+                torch.from_numpy(sh["oracle_opp_dealin"][sl].astype(np.float32)).to(device, non_blocking=True),
+                torch.from_numpy(sh["oracle_opp_pong_trap"][sl].astype(np.float32)).to(device, non_blocking=True),
+                torch.from_numpy(sh["oracle_opp_shanten"][sl].astype(np.int64)).to(device, non_blocking=True),
+                torch.from_numpy(sh["oracle_opp_fan"][sl].astype(np.int64)).to(device, non_blocking=True),
+            ])
+        opp_t = (
+            torch.from_numpy(sh["opp_obs"][sl].astype(np.float32)).to(device, non_blocking=True)
+            if "opp_obs" in sh
+            else None
         )
         flags = {"has_gen4": has_gen4, "has_next_opp": has_next_opp, "has_qidu": has_qidu}
+        if has_gen6:
+            flags["has_gen6"] = True
         return (
             torch.from_numpy(sh["tile_obs"][sl].astype(np.float32)).to(device, non_blocking=True),
             torch.from_numpy(sh["global_obs"][sl].astype(np.float32)).to(device, non_blocking=True),
             torch.from_numpy(sh["seq_tiles"][sl].astype(np.int64)).to(device, non_blocking=True),
             torch.from_numpy(sh["seq_meta"][sl].astype(np.float32)).to(device, non_blocking=True),
             torch.from_numpy(sh["phase_id"][sl].astype(np.int64)).to(device, non_blocking=True),
-            oracle_t,
+            tuple(oracle_items),
+            opp_t,
             flags,
         )
 
@@ -1640,6 +1758,17 @@ def main() -> None:
         default="",
         help="Optional comma-separated shard filenames to explicitly exclude from --aux-replay-dir",
     )
+    parser.add_argument(
+        "--belief-lr-mult",
+        type=float,
+        default=1.0,
+        help="LR multiplier (with 0 weight decay) for Gen6 belief gates & structural risk scales during PPO (e.g. 3.0)",
+    )
+    parser.add_argument(
+        "--stage-progressive-aux",
+        action="store_true",
+        help="Apply mid/late/endgame progressive wall weighting to PPO auxiliary belief losses",
+    )
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--resume", action="store_true")
@@ -1720,7 +1849,34 @@ def main() -> None:
         return model_dst
 
     min_lr = args.lr if args.min_lr is None else float(args.min_lr)
-    optimizer = torch.optim.AdamW(learner.parameters(), lr=args.lr, weight_decay=1e-5)
+    if args.belief_lr_mult != 1.0:
+        _gate_keys = (
+            "belief_v2_tile_gate",
+            "belief_v2_glob_gate",
+            "belief_tile_gate",
+            "belief_glob_gate",
+            "risk_dealin_scale",
+            "risk_pong_scale",
+            "tile_opp_bi.t_gate",
+            "tile_opp_bi.o_gate",
+        )
+        _fast_params, _base_params = [], []
+        for _n, _p in learner.named_parameters():
+            if any(_k in _n for _k in _gate_keys):
+                _fast_params.append(_p)
+            else:
+                _base_params.append(_p)
+        _pgs = [{"params": _base_params, "lr": args.lr, "weight_decay": 1e-5, "lr_mult": 1.0}]
+        if _fast_params:
+            _pgs.append({
+                "params": _fast_params,
+                "lr": args.lr * float(args.belief_lr_mult),
+                "weight_decay": 0.0,
+                "lr_mult": float(args.belief_lr_mult),
+            })
+        optimizer = torch.optim.AdamW(_pgs)
+    else:
+        optimizer = torch.optim.AdamW(learner.parameters(), lr=args.lr, weight_decay=1e-5)
     scaler = torch.amp.GradScaler(device.type, enabled=(use_amp and amp_dtype == torch.float16))
 
     priv_critic: PrivilegedCritic | None = None
@@ -1770,14 +1926,27 @@ def main() -> None:
     need_priv = (priv_critic is not None) or use_ppo_aux
 
     vec_env = _make_rust_vec_env(args.num_envs, cfg)
-    if learner.config.is_v8 and not hasattr(vec_env, "encode_active_v8"):
+    if learner.config.is_v9 and not hasattr(vec_env, "encode_active_v9"):
+        raise RuntimeError(
+            "V9 Gen6 checkpoint requires mahjong_rust built with encoder_v9. Rebuild with maturin build --release."
+        )
+    if learner.config.is_v9 and need_priv and not hasattr(vec_env, "encode_active_v9_privileged"):
+        raise RuntimeError(
+            "V9 Gen6 --asymmetric-critic / --ppo-aux-coef requires mahjong_rust with encode_active_v9_privileged()."
+        )
+    if learner.config.is_v8 and not learner.config.is_v9 and not hasattr(vec_env, "encode_active_v8"):
         raise RuntimeError(
             "V8 checkpoint requires mahjong_rust built with encoder_v8. Rebuild with maturin build --release."
         )
-    if need_priv and not hasattr(vec_env, "encode_active_v7_privileged"):
+    if need_priv and not learner.config.is_v9 and not hasattr(vec_env, "encode_active_v7_privileged"):
         raise RuntimeError(
             "--asymmetric-critic / --ppo-aux-coef requires mahjong_rust with RustVecEnv.encode_active_v7_privileged(). "
             "Rebuild the Rust extension with: cd rust_engine && maturin develop --release"
+        )
+    if args.ref_kl_coef > 0.0 and _model_enc_ver(anchor) != _model_enc_ver(learner):
+        raise ValueError(
+            f"--anchor-ckpt encoder version ({_model_enc_ver(anchor)}) must match --init ({_model_enc_ver(learner)}) "
+            "when --ref-kl-coef > 0."
         )
     rng = random.Random(args.seed + 777)
 
@@ -1851,7 +2020,7 @@ def main() -> None:
         t0 = time.time()
         lr_now = _scheduled_lr(upd, args.updates, args.critic_warmup, args.lr, min_lr, args.lr_schedule)
         for pg in optimizer.param_groups:
-            pg["lr"] = lr_now
+            pg["lr"] = lr_now * float(pg.get("lr_mult", 1.0))
 
         # Pick opponent for this rollout (None if pure 4-seat self-play)
         combined_pool = fixed_league_paths + snapshot_paths
@@ -1905,6 +2074,7 @@ def main() -> None:
                 priv_critic=priv_critic,
                 collect_priv=use_ppo_aux,
                 rule_mix=rule_mix,
+                archetype_prob=args.archetype_prob,
             )
         t_roll = time.time() - t0
         total_games_done += r_stats["games"]
@@ -1937,7 +2107,7 @@ def main() -> None:
         )
         if priv_critic is not None:
             priv_critic.train()
-        from tools.train_v7_sl import _compute_aux_loss
+        from tools.train_v7_sl import _compute_aux_loss, _stage_weights_from_wall
 
         for _ in range(args.ppo_epochs):
             perm = idx_gen.permutation(n_samples)
@@ -1951,6 +2121,11 @@ def main() -> None:
                 seq_tt = torch.from_numpy(batch["seq_tiles"][mb].astype(np.int64)).to(device, non_blocking=True)
                 seq_mt = torch.from_numpy(batch["seq_meta"][mb].astype(np.float32)).to(device, non_blocking=True)
                 mask_t = torch.from_numpy(batch["legal_mask"][mb]).to(device, non_blocking=True)
+                opp_t = (
+                    torch.from_numpy(batch["opp_obs"][mb].astype(np.float32)).to(device, non_blocking=True)
+                    if "opp_obs" in batch
+                    else None
+                )
                 act_t = torch.from_numpy(batch["actions"][mb]).to(device, non_blocking=True)
                 old_logp_t = torch.from_numpy(batch["old_logp"][mb]).to(device, non_blocking=True)
                 adv_t = torch.from_numpy(adv_np[mb]).to(device, non_blocking=True)
@@ -1967,14 +2142,16 @@ def main() -> None:
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     if use_ppo_aux and not is_warmup:
                         out_aux, feat_g = learner.forward_with_features_and_aux(
-                            tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t
+                            tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t, opp_obs=opp_t
                         )
                         out = out_aux
                     elif priv_critic is not None:
-                        out, feat_g = learner.forward_with_features(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+                        out, feat_g = learner.forward_with_features(
+                            tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t, opp_obs=opp_t
+                        )
                         out_aux = None
                     else:
-                        out = learner(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+                        out = learner(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t, opp_obs=opp_t)
                         feat_g = None
                         out_aux = None
                 logits = out.policy_logits.float()
@@ -2006,16 +2183,22 @@ def main() -> None:
                     if args.ref_kl_coef > 0.0:
                         with torch.no_grad():
                             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                                ref_out = anchor(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+                                ref_out = anchor(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t, opp_obs=opp_t)
                             ref_logp = F.log_softmax(ref_out.policy_logits.float(), dim=-1)
                         ref_kl = (probs * (log_probs - ref_logp).clamp(-20.0, 20.0)).sum(dim=-1).mean()
 
                     loss = pg_loss + args.vf_coef * vf_loss - args.ent_coef * ent + args.ref_kl_coef * ref_kl
                     if use_ppo_aux and out_aux is not None and priv_t is not None:
                         want_qd = bool(getattr(learner.config, "enable_qidu_aux_head", False))
+                        want_g6_hand = bool(getattr(learner.config, "enable_gen6_belief_heads", False))
                         ph_t, oracle_t = extract_oracle_targets_from_privileged(
-                            priv_t, tile_t, glob_t, include_qidu=want_qd
+                            priv_t,
+                            tile_t,
+                            glob_t,
+                            include_qidu=want_qd,
+                            include_gen6_hand=want_g6_hand,
                         )
+                        sw_on = _stage_weights_from_wall(glob_t) if args.stage_progressive_aux else None
                         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                             aux_loss, _ = _compute_aux_loss(
                                 out_aux,
@@ -2026,18 +2209,24 @@ def main() -> None:
                                 w_tenpai=0.5,
                                 w_pure=0.5,
                                 w_qidu=0.5 if want_qd else 0.0,
+                                w_gen6_hand=1.0 if want_g6_hand else 0.0,
+                                stage_weights=sw_on,
                             )
                         loss = loss + args.ppo_aux_coef * aux_loss.float()
                         aux_losses.append(float(aux_loss.item()))
                     if aux_replay_buf is not None:
-                        r_tile, r_glob, r_st, r_sm, r_ph, r_oracle, r_flags = aux_replay_buf.sample_batch(
+                        r_tile, r_glob, r_st, r_sm, r_ph, r_oracle, r_opp, r_flags = aux_replay_buf.sample_batch(
                             args.aux_replay_batch, device
                         )
                         has_g4_head = bool(getattr(learner.config, "enable_gen4_aux_heads", False) and r_flags["has_gen4"])
                         has_no_head = bool(getattr(learner.config, "enable_next_opp_head", False) and r_flags["has_next_opp"])
                         has_qd_head = bool(getattr(learner.config, "enable_qidu_aux_head", False) and r_flags["has_qidu"])
+                        has_g6_head = bool(
+                            getattr(learner.config, "enable_gen6_belief_heads", False) and r_flags.get("has_gen6", False)
+                        )
+                        sw_rep = _stage_weights_from_wall(r_glob) if args.stage_progressive_aux else None
                         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                            r_out = learner.forward_with_aux(r_tile, r_glob, r_st, r_sm)
+                            r_out = learner.forward_with_aux(r_tile, r_glob, r_st, r_sm, opp_obs=r_opp)
                             r_aux_loss, _ = _compute_aux_loss(
                                 r_out,
                                 r_ph,
@@ -2050,6 +2239,12 @@ def main() -> None:
                                 w_big_dealin=0.8 if has_g4_head else 0.0,
                                 w_next_opp=0.25 if has_no_head else 0.0,
                                 w_qidu=0.5 if has_qd_head else 0.0,
+                                w_gen6_hand=1.2 if has_g6_head else 0.0,
+                                w_gen6_opp_dealin=0.8 if has_g6_head else 0.0,
+                                w_gen6_opp_pong=0.4 if has_g6_head else 0.0,
+                                w_gen6_shanten=0.6 if has_g6_head else 0.0,
+                                w_gen6_fan=0.4 if has_g6_head else 0.0,
+                                stage_weights=sw_rep,
                             )
                         loss = loss + float(args.aux_replay_coef) * r_aux_loss.float()
                         rep_aux_losses.append(float(r_aux_loss.item()))

@@ -87,6 +87,8 @@ def _load_shard(path: Path) -> dict[str, np.ndarray]:
             "phase_id": data["phase_id"] if "phase_id" in data.files else np.full(len(data["action_idx"]), 2, dtype=np.uint8),
             "policy_mask": data["policy_mask"] if "policy_mask" in data.files else np.ones(len(data["action_idx"]), dtype=np.uint8),
         }
+        if "opp_obs" in data.files:
+            out["opp_obs"] = data["opp_obs"]
         if "oracle_dealin" in data.files:
             out["oracle_dealin"] = data["oracle_dealin"]
             out["oracle_tile_loc"] = data["oracle_tile_loc"]
@@ -100,12 +102,20 @@ def _load_shard(path: Path) -> dict[str, np.ndarray]:
                 out["oracle_next_opp_act"] = data["oracle_next_opp_act"]
             if "oracle_opp_qidu" in data.files:
                 out["oracle_opp_qidu"] = data["oracle_opp_qidu"]
+            if "oracle_opp_hand_counts" in data.files:
+                out["oracle_opp_hand_counts"] = data["oracle_opp_hand_counts"]
+                out["oracle_opp_dealin"] = data["oracle_opp_dealin"]
+                out["oracle_opp_pong_trap"] = data["oracle_opp_pong_trap"]
+                out["oracle_opp_shanten"] = data["oracle_opp_shanten"]
+                out["oracle_opp_fan"] = data["oracle_opp_fan"]
         return out
 
 
 def _shard_schema(path: Path) -> dict:
     with np.load(path) as data:
         return {
+            "tile_dim": int(data["tile_obs"].shape[-1]),
+            "opp_dim": int(data["opp_obs"].shape[-1]) if "opp_obs" in data.files else 0,
             "global_dim": int(data["global_obs"].shape[-1]),
             "seq_len": int(data["seq_tiles"].shape[-1]),
             "seq_meta_dim": int(data["seq_meta"].shape[-1]),
@@ -113,6 +123,7 @@ def _shard_schema(path: Path) -> dict:
             "has_gen4_oracle": "oracle_pong_trap" in data.files and "oracle_big_dealin" in data.files,
             "has_next_opp": "oracle_next_opp_act" in data.files,
             "has_qidu_oracle": "oracle_opp_qidu" in data.files,
+            "has_gen6_oracle": "oracle_opp_hand_counts" in data.files and "oracle_opp_dealin" in data.files,
         }
 
 
@@ -158,7 +169,16 @@ def _iter_shard_batches(
                 items.append(torch.full((len(sl),), -1, dtype=torch.int64))
             if "oracle_opp_qidu" in shard:
                 items.append(torch.from_numpy(shard["oracle_opp_qidu"][sl].astype(np.float32)))
+            else:
+                items.append(torch.zeros((len(sl), 3), dtype=torch.float32))
+            if "oracle_opp_hand_counts" in shard:
+                items.append(torch.from_numpy(shard["oracle_opp_hand_counts"][sl].astype(np.float32)))
+                items.append(torch.from_numpy(shard["oracle_opp_dealin"][sl].astype(np.float32)))
+                items.append(torch.from_numpy(shard["oracle_opp_pong_trap"][sl].astype(np.float32)))
+                items.append(torch.from_numpy(shard["oracle_opp_shanten"][sl].astype(np.int64)))
+                items.append(torch.from_numpy(shard["oracle_opp_fan"][sl].astype(np.int64)))
             oracle_batch = tuple(items)
+        opp_b = torch.from_numpy(shard["opp_obs"][sl].astype(np.float32)) if "opp_obs" in shard else None
         yield (
             torch.from_numpy(shard["tile_obs"][sl].astype(np.float32)),
             torch.from_numpy(shard["global_obs"][sl].astype(np.float32)),
@@ -173,7 +193,24 @@ def _iter_shard_batches(
             torch.from_numpy(shard["arbiter_override"][sl].astype(np.bool_)),
             torch.from_numpy(shard["raw_action_idx"][sl].astype(np.int64)),
             shard["endgame_enum_status"][sl],
+            opp_b,
         )
+
+
+def _stage_weights_from_wall(glob_obs: torch.Tensor | None) -> torch.Tensor | None:
+    if glob_obs is None:
+        return None
+    w = glob_obs[:, 5].float() * 108.0
+    sw = torch.where(
+        w <= 12.0,
+        torch.full_like(w, 2.2),
+        torch.where(
+            w <= 24.0,
+            torch.full_like(w, 1.6),
+            torch.where(w <= 45.0, torch.ones_like(w), torch.full_like(w, 0.5)),
+        ),
+    )
+    return sw
 
 
 def _compute_aux_loss(
@@ -189,20 +226,36 @@ def _compute_aux_loss(
     w_big_dealin: float = 0.0,
     w_next_opp: float = 0.0,
     w_qidu: float = 0.0,
+    w_gen6_hand: float = 0.0,
+    w_gen6_opp_dealin: float = 0.0,
+    w_gen6_opp_pong: float = 0.0,
+    w_gen6_shanten: float = 0.0,
+    w_gen6_fan: float = 0.0,
+    stage_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     o_dealin, o_loc, o_tenpai, o_pure, o_active = oracle_tensors[:5]
     has_gen4 = len(oracle_tensors) >= 7
     has_next_opp = len(oracle_tensors) >= 8
     has_qidu = len(oracle_tensors) >= 9
+    has_gen6 = len(oracle_tensors) >= 14
     zero = out.policy_logits.new_zeros(())
     play_mask = ph_t >= 2
     discard_mask = ph_t == 2
+    sw = stage_weights  # [B] or None
+
+    def _wmean(per_elem: torch.Tensor, mask: torch.Tensor, elem_sw: torch.Tensor | None) -> torch.Tensor:
+        if not mask.any():
+            return zero
+        if elem_sw is None:
+            return per_elem[mask].mean()
+        w_sel = elem_sw[mask]
+        return (per_elem[mask] * w_sel).sum() / w_sel.sum().clamp(min=1e-6)
 
     # 1) Deal-in risk BCE on discard turns (calibrated probability)
     if discard_mask.any():
-        l_dealin = F.binary_cross_entropy_with_logits(
-            out.dealin_logits[discard_mask], o_dealin[discard_mask]
-        )
+        bce_d = F.binary_cross_entropy_with_logits(out.dealin_logits, o_dealin, reduction="none")
+        sw_d = sw.unsqueeze(-1).expand_as(bce_d) if sw is not None else None
+        l_dealin = _wmean(bce_d, discard_mask.unsqueeze(-1).expand_as(bce_d), sw_d)
     else:
         l_dealin = zero
 
@@ -210,23 +263,24 @@ def _compute_aux_loss(
     unseen_sum = o_loc.sum(dim=-1)  # [B, 27]
     loc_mask = play_mask.unsqueeze(-1) & (unseen_sum > 0.5)
     if loc_mask.any():
-        target_p = o_loc[loc_mask] / unseen_sum[loc_mask].unsqueeze(-1)
-        log_q = F.log_softmax(out.tile_loc_logits[loc_mask], dim=-1)
-        l_loc = -(target_p * log_q).sum(dim=-1).mean()
+        target_p = o_loc / unseen_sum.clamp(min=1e-4).unsqueeze(-1)
+        log_q = F.log_softmax(out.tile_loc_logits, dim=-1)
+        ce_loc = -(target_p * log_q).sum(dim=-1)
+        sw_loc = sw.unsqueeze(-1).expand_as(ce_loc) if sw is not None else None
+        l_loc = _wmean(ce_loc, loc_mask, sw_loc)
     else:
         l_loc = zero
 
-    # 3) Opponent tenpai BCE on active non-won opponents in play
+    # 3) Opponent tenpai & pure-suit BCE on active non-won opponents in play
     act_mask = play_mask.unsqueeze(-1) & (o_active > 0.5)  # [B, 3]
     if act_mask.any():
-        l_tenpai = F.binary_cross_entropy_with_logits(
-            out.opp_tenpai_logits[act_mask], o_tenpai[act_mask]
-        )
-        # 4) Opponent pure-suit BCE [B, 3, 3] on active non-won opponents
+        bce_tp = F.binary_cross_entropy_with_logits(out.opp_tenpai_logits, o_tenpai, reduction="none")
+        sw_tp = sw.unsqueeze(-1).expand_as(bce_tp) if sw is not None else None
+        l_tenpai = _wmean(bce_tp, act_mask, sw_tp)
         pure_mask = act_mask.unsqueeze(-1).expand_as(o_pure)
-        l_pure = F.binary_cross_entropy_with_logits(
-            out.opp_pure_logits[pure_mask], o_pure[pure_mask]
-        )
+        bce_p = F.binary_cross_entropy_with_logits(out.opp_pure_logits, o_pure, reduction="none")
+        sw_p = sw.view(-1, 1, 1).expand_as(bce_p) if sw is not None else None
+        l_pure = _wmean(bce_p, pure_mask, sw_p)
     else:
         l_tenpai = zero
         l_pure = zero
@@ -278,6 +332,69 @@ def _compute_aux_loss(
         aux_total = aux_total + w_qidu * l_qd
         parts["qidu"] = float(l_qd.item())
 
+    # Gen6 dense per-opponent & Sinkhorn-conserved 81-cell hand supervision
+    if has_gen6 and getattr(out, "opp_hand_exp", None) is not None:
+        o_hc, o_od, o_opt, o_sh, o_fn = oracle_tensors[9:14]
+        act_3x27 = act_mask.unsqueeze(-1).expand(-1, -1, 27)
+        sw_3x27 = sw.view(-1, 1, 1).expand_as(o_hc) if sw is not None else None
+        sw_3 = sw.view(-1, 1).expand_as(o_tenpai) if sw is not None else None
+
+        if w_gen6_hand > 0.0 and act_3x27.any():
+            l_hc = _wmean(
+                F.smooth_l1_loss(out.opp_hand_exp.float(), o_hc.float(), reduction="none"),
+                act_3x27,
+                sw_3x27,
+            )
+            o_has = (o_hc >= 0.5).float()
+            l_has = _wmean(
+                F.binary_cross_entropy_with_logits(out.opp_has_tile_logits.float(), o_has, reduction="none"),
+                act_3x27,
+                sw_3x27,
+            )
+            aux_total = aux_total + w_gen6_hand * (0.6 * l_hc + 0.4 * l_has)
+            parts["opp_hand"] = float(l_hc.item())
+            parts["opp_has"] = float(l_has.item())
+
+        disc_3x27 = (discard_mask.unsqueeze(-1) & (o_active > 0.5)).unsqueeze(-1).expand(-1, -1, 27)
+        if w_gen6_opp_dealin > 0.0 and disc_3x27.any() and out.opp_dealin_logits is not None:
+            l_od = _wmean(
+                F.binary_cross_entropy_with_logits(out.opp_dealin_logits.float(), o_od.float(), reduction="none"),
+                disc_3x27,
+                sw_3x27,
+            )
+            aux_total = aux_total + w_gen6_opp_dealin * l_od
+            parts["opp_dealin"] = float(l_od.item())
+
+        if w_gen6_opp_pong > 0.0 and disc_3x27.any() and out.opp_pong_trap_logits is not None:
+            l_opt = _wmean(
+                F.binary_cross_entropy_with_logits(out.opp_pong_trap_logits.float(), o_opt.float(), reduction="none"),
+                disc_3x27,
+                sw_3x27,
+            )
+            aux_total = aux_total + w_gen6_opp_pong * l_opt
+            parts["opp_pong_trap"] = float(l_opt.item())
+
+        if w_gen6_shanten > 0.0 and act_mask.any() and out.opp_shanten_logits is not None:
+            ce_sh = F.cross_entropy(
+                out.opp_shanten_logits.reshape(-1, 4),
+                o_sh.long().reshape(-1),
+                reduction="none",
+            ).view_as(act_mask)
+            l_sh = _wmean(ce_sh, act_mask, sw_3)
+            aux_total = aux_total + w_gen6_shanten * l_sh
+            parts["opp_shanten"] = float(l_sh.item())
+
+        tenpai_act = act_mask & (o_tenpai > 0.5)
+        if w_gen6_fan > 0.0 and tenpai_act.any() and out.opp_fan_logits is not None:
+            ce_fn = F.cross_entropy(
+                out.opp_fan_logits.reshape(-1, 4),
+                o_fn.long().reshape(-1),
+                reduction="none",
+            ).view_as(act_mask)
+            l_fn = _wmean(ce_fn, tenpai_act, sw_3)
+            aux_total = aux_total + w_gen6_fan * l_fn
+            parts["opp_fan"] = float(l_fn.item())
+
     return aux_total, parts
 
 
@@ -316,6 +433,11 @@ def _evaluate(
     w_big_dealin: float = 0.0,
     w_next_opp: float = 0.0,
     w_qidu: float = 0.0,
+    w_gen6_hand: float = 0.0,
+    w_gen6_opp_dealin: float = 0.0,
+    w_gen6_opp_pong: float = 0.0,
+    w_gen6_shanten: float = 0.0,
+    w_gen6_fan: float = 0.0,
 ) -> dict:
     model.eval()
     rng = np.random.default_rng(0)
@@ -352,12 +474,18 @@ def _evaluate(
     qidu_brier = 0.0
     next_opp_n = 0
     next_opp_correct = 0
+    g6_hand_n = 0
+    g6_hand_mae = 0.0
+    g6_shanten_n = 0
+    g6_shanten_correct = 0
+    g6_fan_n = 0
+    g6_fan_mae = 0.0
     use_aux = bool(model.config.enable_aux_heads and aux_weight > 0.0)
 
     for sp in val_shards:
         shard = _load_shard(sp)
         for (
-            tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, pol_m, oracle_b, arb_ov, raw_act, enum_st
+            tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, pol_m, oracle_b, arb_ov, raw_act, enum_st, opp_b
         ) in _iter_shard_batches(
             shard, batch_size, shuffle=False, rng=rng
         ):
@@ -371,12 +499,13 @@ def _evaluate(
             pol_m = pol_m.to(device, non_blocking=True)
             arb_ov_d = arb_ov.to(device, non_blocking=True)
             raw_act_d = raw_act.to(device, non_blocking=True)
+            opp_t = opp_b.to(device, non_blocking=True) if opp_b is not None else None
             ph_t = torch.from_numpy(ph.astype(np.int64)).to(device, non_blocking=True)
             oracle_t = tuple(x.to(device, non_blocking=True) for x in oracle_b) if (use_aux and oracle_b is not None) else None
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 if use_aux and oracle_t is not None:
-                    out = model.forward_with_aux(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
+                    out = model.forward_with_aux(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask, opp_obs=opp_t)
                     ploss = F.cross_entropy(out.policy_logits[pol_m], act[pol_m]) if pol_m.any() else out.policy_logits.new_zeros(())
                     vloss = F.smooth_l1_loss(out.value[pol_m], val_t[pol_m]) if pol_m.any() else out.value.new_zeros(())
                     auxloss, _ = _compute_aux_loss(
@@ -384,10 +513,12 @@ def _evaluate(
                         w_dealin=w_dealin, w_loc=w_loc, w_tenpai=w_tenpai, w_pure=w_pure,
                         w_pong_trap=w_pong_trap, w_big_dealin=w_big_dealin, w_next_opp=w_next_opp,
                         w_qidu=w_qidu,
+                        w_gen6_hand=w_gen6_hand, w_gen6_opp_dealin=w_gen6_opp_dealin,
+                        w_gen6_opp_pong=w_gen6_opp_pong, w_gen6_shanten=w_gen6_shanten, w_gen6_fan=w_gen6_fan,
                     )
                     loss = ploss + value_weight * vloss + aux_weight * auxloss
                 else:
-                    out = model(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
+                    out = model(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask, opp_obs=opp_t)
                     ploss = F.cross_entropy(out.policy_logits[pol_m], act[pol_m]) if pol_m.any() else out.policy_logits.new_zeros(())
                     vloss = F.smooth_l1_loss(out.value[pol_m], val_t[pol_m]) if pol_m.any() else out.value.new_zeros(())
                     auxloss = ploss.new_zeros(())
@@ -472,6 +603,20 @@ def _evaluate(
                         yqd = oracle_t[8][act_mask].float()
                         qidu_n += int(yqd.numel())
                         qidu_brier += float(((pqd - yqd) ** 2).sum().item())
+                    if len(oracle_t) >= 14 and getattr(out, "opp_hand_exp", None) is not None:
+                        o_hc, _o_od, _o_opt, o_sh, o_fn = oracle_t[9:14]
+                        act_3x27 = act_mask.unsqueeze(-1).expand(-1, -1, 27)
+                        g6_hand_n += int(act_3x27.sum().item())
+                        g6_hand_mae += float((out.opp_hand_exp.float()[act_3x27] - o_hc.float()[act_3x27]).abs().sum().item())
+                        sh_pred = out.opp_shanten_logits[act_mask].argmax(dim=-1)
+                        g6_shanten_n += int(act_mask.sum().item())
+                        g6_shanten_correct += int((sh_pred == o_sh[act_mask].long()).sum().item())
+                        tp_act = act_mask & (o_tenpai > 0.5)
+                        if tp_act.any():
+                            fan_probs = torch.softmax(out.opp_fan_logits[tp_act].float(), dim=-1)
+                            fan_exp = (fan_probs * torch.arange(4, device=device, dtype=torch.float32)).sum(dim=-1)
+                            g6_fan_n += int(tp_act.sum().item())
+                            g6_fan_mae += float((fan_exp - o_fn[tp_act].float()).abs().sum().item())
 
     denom = max(1, total_n)
     phase_acc = {
@@ -506,13 +651,16 @@ def _evaluate(
             "big_dealin_brier": round(big_dealin_brier / max(1, big_dealin_n), 5) if big_dealin_n else None,
             "qidu_brier": round(qidu_brier / max(1, qidu_n), 5) if qidu_n else None,
             "next_opp_acc": round(next_opp_correct / max(1, next_opp_n), 4) if next_opp_n else None,
+            "opp_hand_mae": round(g6_hand_mae / max(1, g6_hand_n), 5) if g6_hand_n else None,
+            "opp_shanten_acc": round(g6_shanten_correct / max(1, g6_shanten_n), 4) if g6_shanten_n else None,
+            "opp_fan_mae": round(g6_fan_mae / max(1, g6_fan_n), 4) if g6_fan_n else None,
         }
     return res
 
 
 def _save_model_checkpoint(path: Path, model: TileSeqNet, epoch: int, val_metrics: dict, extra: dict) -> None:
     tmp = path.with_suffix(".tmp.pt")
-    enc_ver = "rust.encoder.v8" if model.config.is_v8 else "rust.encoder.v7"
+    enc_ver = "rust.encoder.v9" if model.config.is_v9 else ("rust.encoder.v8" if model.config.is_v8 else "rust.encoder.v7")
     torch.save(
         {
             "architecture": "tile_seq_v7",
@@ -565,8 +713,21 @@ def main() -> None:
     parser.add_argument(
         "--enable-belief-feedback",
         action="store_true",
-        help="Enable Gen5 explicit eye-to-hand Belief-Feedback policy loop (Flamingo tanh(0) gated residual)",
+        help="Enable Gen5/Gen6 explicit eye-to-hand Belief-Feedback policy loop",
     )
+    parser.add_argument("--enable-relational-seq", action="store_true", help="Enable Gen6 Relational Geometry Sequence Transformer")
+    parser.add_argument("--enable-opp-entity", action="store_true", help="Enable Gen6 3 Opponent Entity Tokens + Tile<->Opp bi-attention")
+    parser.add_argument("--enable-gen6-beliefs", action="store_true", help="Enable Gen6 81-cell Sinkhorn conserved hand + per-opp wait/shanten/fan heads")
+    parser.add_argument("--enable-structural-risk-coupling", action="store_true", help="Enable Gen6 explicit payout-weighted risk logit coupling on discards")
+    parser.add_argument("--stage-progressive-aux", action="store_true", help="Weight aux loss progressively from early(0.5x)->mid(1.0x)->late(1.6x)->endgame(2.2x)")
+    parser.add_argument("--belief-lr-mult", type=float, default=5.0, help="LR multiplier for belief-feedback gates & structural risk scales (fixes Gen5 gate inertia)")
+    parser.add_argument("--belief-warmup-epochs", type=int, default=0, help="Initial SL epochs with direct-path dropout (0.25) forcing policy to rely on belief pathway")
+    parser.add_argument("--allow-reinit-mismatched", action="store_true", help="Allow transplanting matching backbone weights while re-initializing shape-changed sequence layers")
+    parser.add_argument("--w-gen6-hand", type=float, default=0.8)
+    parser.add_argument("--w-gen6-opp-dealin", type=float, default=1.0)
+    parser.add_argument("--w-gen6-opp-pong", type=float, default=0.5)
+    parser.add_argument("--w-gen6-shanten", type=float, default=0.6)
+    parser.add_argument("--w-gen6-fan", type=float, default=0.4)
     parser.add_argument(
         "--override-loss-weight",
         type=float,
@@ -660,13 +821,21 @@ def main() -> None:
     enable_next_opp = bool(enable_aux and args.enable_next_opp)
     enable_qidu_aux = bool(enable_aux and args.enable_qidu_aux)
     enable_belief_fb = bool(enable_aux and args.enable_belief_feedback)
+    enable_gen6_beliefs = bool(enable_aux and args.enable_gen6_beliefs)
+    enable_opp_entity = bool(args.enable_opp_entity)
+    enable_rel_seq = bool(args.enable_relational_seq)
+    enable_risk_coupling = bool(enable_gen6_beliefs and args.enable_structural_risk_coupling)
     if enable_gen4_aux and not schema["has_gen4_oracle"]:
         raise ValueError("--enable-gen4-aux requires shards generated with --with-gen4-oracle")
     if enable_next_opp and not schema["has_next_opp"]:
-        raise ValueError("--enable-next-opp requires v8 shards containing oracle_next_opp_act")
+        raise ValueError("--enable-next-opp requires v8/v9 shards containing oracle_next_opp_act")
     if enable_qidu_aux and not schema["has_qidu_oracle"]:
         raise ValueError("--enable-qidu-aux requires shards containing oracle_opp_qidu")
+    if enable_gen6_beliefs and not schema["has_gen6_oracle"]:
+        raise ValueError("--enable-gen6-beliefs requires shards generated with --with-gen6-oracle")
     cfg = TileSeqNetConfig(
+        tile_dim=schema["tile_dim"],
+        opp_dim=schema["opp_dim"],
         global_dim=schema["global_dim"],
         seq_len=schema["seq_len"],
         seq_meta_dim=schema["seq_meta_dim"],
@@ -682,18 +851,37 @@ def main() -> None:
         enable_next_opp_head=enable_next_opp,
         enable_qidu_aux_head=enable_qidu_aux,
         enable_belief_feedback=enable_belief_fb,
+        enable_relational_seq=enable_rel_seq,
+        enable_opp_entity=enable_opp_entity,
+        enable_gen6_belief_heads=enable_gen6_beliefs,
+        enable_structural_risk_coupling=enable_risk_coupling,
     )
     model = TileSeqNet(cfg).to(device)
     if args.init_weights is not None and not (args.resume and state_path.is_file()):
         ck = torch.load(args.init_weights, map_location="cpu", weights_only=False)
         sd = ck["model_state_dict"]
-        stats = transplant_weights_into_model(model, sd)
+        stats = transplant_weights_into_model(
+            model, sd, allow_reinit_mismatched=args.allow_reinit_mismatched
+        )
+        exp_lbl = "expanded" if cfg.is_v9 else "expanded_v7_to_v8"
         print(
             f"Transplanted weights from {args.init_weights} "
-            f"(copied={stats['copied']}, expanded_v7_to_v8={stats['expanded']}, new_layers={stats['new_keys']})",
+            f"(copied={stats['copied']}, {exp_lbl}={stats['expanded']}, new={stats['new_keys']}, reinit={stats.get('reinit_keys', 0)})",
             flush=True,
         )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    gate_params = []
+    base_params = []
+    for n_p, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if any(k in n_p for k in ("belief_v2_", "belief_tile_gate", "belief_glob_gate", "risk_dealin_scale", "risk_pong_scale", "tile_opp_bi.t_gate", "tile_opp_bi.o_gate")):
+            gate_params.append(p)
+        else:
+            base_params.append(p)
+    param_groups = [{"params": base_params, "lr": args.lr, "weight_decay": args.weight_decay, "lr_mult": 1.0}]
+    if gate_params:
+        param_groups.append({"params": gate_params, "lr": args.lr * args.belief_lr_mult, "weight_decay": 0.0, "lr_mult": float(args.belief_lr_mult)})
+    optimizer = torch.optim.AdamW(param_groups)
     scaler = torch.amp.GradScaler(device.type, enabled=(use_amp and amp_dtype == torch.float16))
 
     start_epoch = 1
@@ -728,9 +916,10 @@ def main() -> None:
             progress = (epoch - 1) / max(1, args.epochs - 1)
             lr_now = args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * progress))
         for pg in optimizer.param_groups:
-            pg["lr"] = lr_now
+            pg["lr"] = lr_now * float(pg.get("lr_mult", 1.0))
 
         model.train()
+        direct_drop = 0.25 if (args.belief_warmup_epochs > 0 and epoch <= args.belief_warmup_epochs) else 0.0
         rng = np.random.default_rng(args.seed + epoch * 1009)
         order = list(train_shards)
         random.Random(args.seed + epoch * 31).shuffle(order)
@@ -745,7 +934,7 @@ def main() -> None:
         for sp in order:
             shard = _load_shard(sp)
             for (
-                tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, pol_m, oracle_b, arb_ov, _raw_act, _enum_st
+                tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, pol_m, oracle_b, arb_ov, _raw_act, _enum_st, opp_b
             ) in _iter_shard_batches(
                 shard, args.batch_size, shuffle=True, rng=rng
             ):
@@ -758,17 +947,21 @@ def main() -> None:
                 val_t = val_t.to(device, non_blocking=True)
                 pol_m = pol_m.to(device, non_blocking=True)
                 arb_ov = arb_ov.to(device, non_blocking=True)
+                opp_t = opp_b.to(device, non_blocking=True) if opp_b is not None else None
                 ph_t = torch.from_numpy(ph.astype(np.int64)).to(device, non_blocking=True)
                 oracle_t = (
                     tuple(x.to(device, non_blocking=True) for x in oracle_b)
                     if (enable_aux and oracle_b is not None)
                     else None
                 )
+                sw_t = _stage_weights_from_wall(glob_obs) if args.stage_progressive_aux else None
 
                 optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     if enable_aux and oracle_t is not None:
-                        out = model.forward_with_aux(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
+                        out = model.forward_with_aux(
+                            tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask, opp_obs=opp_t, direct_drop_prob=direct_drop
+                        )
                         ploss = (
                             _weighted_policy_ce(
                                 out.policy_logits[pol_m],
@@ -792,10 +985,16 @@ def main() -> None:
                             w_big_dealin=args.w_big_dealin if enable_gen4_aux else 0.0,
                             w_next_opp=args.w_next_opp if enable_next_opp else 0.0,
                             w_qidu=args.w_qidu if enable_qidu_aux else 0.0,
+                            w_gen6_hand=args.w_gen6_hand if enable_gen6_beliefs else 0.0,
+                            w_gen6_opp_dealin=args.w_gen6_opp_dealin if enable_gen6_beliefs else 0.0,
+                            w_gen6_opp_pong=args.w_gen6_opp_pong if enable_gen6_beliefs else 0.0,
+                            w_gen6_shanten=args.w_gen6_shanten if enable_gen6_beliefs else 0.0,
+                            w_gen6_fan=args.w_gen6_fan if enable_gen6_beliefs else 0.0,
+                            stage_weights=sw_t,
                         )
                         loss = ploss + args.value_weight * vloss + args.aux_weight * auxloss
                     else:
-                        out = model(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
+                        out = model(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask, opp_obs=opp_t, direct_drop_prob=direct_drop)
                         ploss = (
                             _weighted_policy_ce(
                                 out.policy_logits[pol_m],
@@ -847,6 +1046,11 @@ def main() -> None:
             w_big_dealin=args.w_big_dealin if enable_gen4_aux else 0.0,
             w_next_opp=args.w_next_opp if enable_next_opp else 0.0,
             w_qidu=args.w_qidu if enable_qidu_aux else 0.0,
+            w_gen6_hand=args.w_gen6_hand if enable_gen6_beliefs else 0.0,
+            w_gen6_opp_dealin=args.w_gen6_opp_dealin if enable_gen6_beliefs else 0.0,
+            w_gen6_opp_pong=args.w_gen6_opp_pong if enable_gen6_beliefs else 0.0,
+            w_gen6_shanten=args.w_gen6_shanten if enable_gen6_beliefs else 0.0,
+            w_gen6_fan=args.w_gen6_fan if enable_gen6_beliefs else 0.0,
         )
         elapsed = time.time() - t0
         tr_acc = tr_correct / max(1, tr_n)
@@ -911,6 +1115,10 @@ def main() -> None:
                 g4_str += f" qdBr={om['qidu_brier']:.4f}"
             if om.get("next_opp_acc") is not None:
                 g4_str += f" noAcc={om['next_opp_acc']:.3f}"
+            if om.get("opp_hand_mae") is not None:
+                g4_str += f" hMAE={om['opp_hand_mae']:.3f} shAcc={om['opp_shanten_acc']:.3f}"
+            if om.get("opp_fan_mae") is not None:
+                g4_str += f" fMAE={om['opp_fan_mae']:.2f}"
             aux_str = (
                 f" | aux(dBr={om['dealin_brier']:.4f} wBr={om['wall_brier']:.4f} "
                 f"tpAcc={om['tenpai_acc']:.3f} pBr={om['pure_brier']:.4f}{g4_str})"

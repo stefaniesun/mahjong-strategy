@@ -20,20 +20,27 @@ from policies.exact_endgame_arbiter import arbitrate_with_exact_endgame
 from policies.tile_seq_policy import (
     encode_v7_from_game,
     encode_v8_from_game,
+    encode_v9_from_game,
     engine_action_to_index,
+    extract_public_opponent_evidence_tags,
     load_tile_seq_model,
 )
 from state.action_space import action_to_index
 from play.session import action_to_dict
 
 ROOT = Path(__file__).resolve().parents[1]
+_V10_SL_BELIEF = ROOT / "training_artifacts" / "v10_gen6_universal_belief" / "best_v7_sl.pt"
 _V9_SL_BELIEF = ROOT / "training_artifacts" / "v9_gen5_closed_loop" / "best_v7_sl.pt"
 _V8_SL_BELIEF = ROOT / "training_artifacts" / "v8_gen4_multirule" / "best_v7_sl.pt"
 _V7_SL_BELIEF = ROOT / "training_artifacts" / "v7_gen3_cross_attn" / "best_v7_sl.pt"
 DEFAULT_V7_SL_BELIEF = (
-    _V9_SL_BELIEF
-    if _V9_SL_BELIEF.is_file()
-    else (_V8_SL_BELIEF if _V8_SL_BELIEF.is_file() else _V7_SL_BELIEF)
+    _V10_SL_BELIEF
+    if _V10_SL_BELIEF.is_file()
+    else (
+        _V9_SL_BELIEF
+        if _V9_SL_BELIEF.is_file()
+        else (_V8_SL_BELIEF if _V8_SL_BELIEF.is_file() else _V7_SL_BELIEF)
+    )
 )
 SUIT_CODES = ("W", "T", "B")
 
@@ -100,13 +107,22 @@ class NeuralGen2Advisor:
         if not self.available or engine_state.finished:
             return {"available": False}
 
-        # Encode strictly public + viewer-own-hand V7/V8 features matching checkpoint schema
+        # Encode strictly public + viewer-own-hand V7/V8/V9 features matching checkpoint schema
         enc_actions = list(legal_actions)
-        is_v8 = bool(self.ppo_model is not None and self.ppo_model.config.is_v8)
-        enc_fn = encode_v8_from_game if is_v8 else encode_v7_from_game
-        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = enc_fn(
-            engine_state, recorder, viewer, enc_actions
-        )
+        primary_model = self.ppo_model if self.ppo_model is not None else self.sl_model
+        is_v9 = bool(primary_model is not None and primary_model.config.is_v9)
+        is_v8 = bool(primary_model is not None and primary_model.config.is_v8)
+        opp_obs = None
+        if is_v9:
+            tile_np, opp_np, glob_np, seq_t_np, seq_m_np, mask_np = encode_v9_from_game(
+                engine_state, recorder, viewer, enc_actions
+            )
+            opp_obs = torch.from_numpy(opp_np).unsqueeze(0).to(self.device)
+        else:
+            enc_fn = encode_v8_from_game if is_v8 else encode_v7_from_game
+            tile_np, glob_np, seq_t_np, seq_m_np, mask_np = enc_fn(
+                engine_state, recorder, viewer, enc_actions
+            )
         tile_obs = torch.from_numpy(tile_np).unsqueeze(0).to(self.device)
         global_obs = torch.from_numpy(glob_np).unsqueeze(0).to(self.device)
         seq_tiles = torch.from_numpy(seq_t_np).unsqueeze(0).to(self.device)
@@ -121,6 +137,12 @@ class NeuralGen2Advisor:
         ep = self.sl_meta.get("epoch")
         ppo_cfg = self.ppo_model.config if self.ppo_model is not None else None
         if ppo_cfg is not None and (
+            getattr(ppo_cfg, "enable_gen6_belief_heads", False)
+            or getattr(ppo_cfg, "is_v9", False)
+        ):
+            gen_tag = "Gen6"
+            arch_note = "通用牌序·守恒推理"
+        elif ppo_cfg is not None and (
             getattr(ppo_cfg, "enable_belief_feedback", False)
             or getattr(ppo_cfg, "enable_qidu_aux_head", False)
         ):
@@ -159,6 +181,7 @@ class NeuralGen2Advisor:
             "tile_location": None,
             "opp_tenpai": None,
             "opp_pure_suit": None,
+            "opponent_profiles": None,
         }
 
         # 1. Policy/Value + unified single-pass 4-head Oracle beliefs when enabled
@@ -166,11 +189,13 @@ class NeuralGen2Advisor:
         if self.ppo_model is not None and enc_actions and legal_mask is not None:
             if self.unified_beliefs and engine_state.phase == "play":
                 ppo_out = self.ppo_model.forward_with_aux(
-                    tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask
+                    tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask, opp_obs=opp_obs
                 )
                 unified_aux = ppo_out
             else:
-                ppo_out = self.ppo_model(tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask)
+                ppo_out = self.ppo_model(
+                    tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask, opp_obs=opp_obs
+                )
             val_pts = round(float(ppo_out.value[0].item()) * 10.0, 2)
             probs = torch.softmax(ppo_out.policy_logits[0], dim=-1).cpu().numpy()
 
@@ -212,9 +237,10 @@ class NeuralGen2Advisor:
                 out["agrees_with_strategy"] = bool(strat_ids and strat_ids[0] == best_id)
             out["value_pts"] = val_pts
 
-        # 2. Calibrated 4/6/7-head Oracle Beliefs (only active during play phase)
+        # 2. Calibrated 4/6/7-head + Gen6 dense Oracle Beliefs (only active during play phase)
         if engine_state.phase == "play":
             dealin_raw = loc_raw = tenpai_raw = pure_raw = pong_trap_raw = big_dealin_raw = qidu_raw = None
+            opp_hand_exp_raw = opp_dealin_raw = opp_pong_raw = opp_shanten_raw = opp_fan_raw = None
             if unified_aux is not None and unified_aux.dealin_logits is not None:
                 dealin_raw = torch.sigmoid(unified_aux.dealin_logits)[0].cpu().numpy()
                 loc_raw = torch.softmax(unified_aux.tile_loc_logits, dim=-1)[0].cpu().numpy()
@@ -226,6 +252,16 @@ class NeuralGen2Advisor:
                     big_dealin_raw = torch.sigmoid(unified_aux.big_dealin_logits)[0].cpu().numpy()
                 if getattr(unified_aux, "opp_qidu_logits", None) is not None:
                     qidu_raw = torch.sigmoid(unified_aux.opp_qidu_logits)[0].cpu().numpy()
+                if getattr(unified_aux, "opp_hand_exp", None) is not None:
+                    opp_hand_exp_raw = unified_aux.opp_hand_exp[0].float().cpu().numpy()
+                if getattr(unified_aux, "opp_dealin_logits", None) is not None:
+                    opp_dealin_raw = torch.sigmoid(unified_aux.opp_dealin_logits)[0].float().cpu().numpy()
+                if getattr(unified_aux, "opp_pong_trap_logits", None) is not None:
+                    opp_pong_raw = torch.sigmoid(unified_aux.opp_pong_trap_logits)[0].float().cpu().numpy()
+                if getattr(unified_aux, "opp_shanten_logits", None) is not None:
+                    opp_shanten_raw = torch.softmax(unified_aux.opp_shanten_logits, dim=-1)[0].float().cpu().numpy()
+                if getattr(unified_aux, "opp_fan_logits", None) is not None:
+                    opp_fan_raw = torch.softmax(unified_aux.opp_fan_logits, dim=-1)[0].float().cpu().numpy()
             else:
                 belief_model = self.sl_model
                 if (
@@ -235,7 +271,20 @@ class NeuralGen2Advisor:
                 ):
                     belief_model = self.ppo_model
                 if belief_model is not None:
-                    raw = belief_model.predict_beliefs(tile_obs, global_obs, seq_tiles, seq_meta)
+                    b_tile, b_glob, b_st, b_sm, b_opp = tile_obs, global_obs, seq_tiles, seq_meta, opp_obs
+                    if belief_model.config.is_v9 != is_v9 or belief_model.config.is_v8 != is_v8:
+                        if belief_model.config.is_v9:
+                            bt, bo, bg, bs, bm, _ = encode_v9_from_game(engine_state, recorder, viewer, enc_actions)
+                            b_opp = torch.from_numpy(bo).unsqueeze(0).to(self.device)
+                        else:
+                            bfn = encode_v8_from_game if belief_model.config.is_v8 else encode_v7_from_game
+                            bt, bg, bs, bm, _ = bfn(engine_state, recorder, viewer, enc_actions)
+                            b_opp = None
+                        b_tile = torch.from_numpy(bt).unsqueeze(0).to(self.device)
+                        b_glob = torch.from_numpy(bg).unsqueeze(0).to(self.device)
+                        b_st = torch.from_numpy(bs).unsqueeze(0).to(self.device)
+                        b_sm = torch.from_numpy(bm).unsqueeze(0).to(self.device)
+                    raw = belief_model.predict_beliefs(b_tile, b_glob, b_st, b_sm, opp_obs=b_opp)
                     dealin_raw = raw["dealin_prob"][0].cpu().numpy()         # [27]
                     loc_raw = raw["tile_loc_prob"][0].cpu().numpy()          # [27, 4]
                     tenpai_raw = raw["opp_tenpai_prob"][0].cpu().numpy()     # [3]
@@ -246,6 +295,18 @@ class NeuralGen2Advisor:
                         big_dealin_raw = raw["big_dealin_prob"][0].cpu().numpy()
                     if "opp_qidu_prob" in raw:
                         qidu_raw = raw["opp_qidu_prob"][0].cpu().numpy()
+                    if "opp_hand_exp" in raw:
+                        opp_hand_exp_raw = raw["opp_hand_exp"][0].float().cpu().numpy()
+                    if "opp_dealin_prob" in raw:
+                        opp_dealin_raw = raw["opp_dealin_prob"][0].float().cpu().numpy()
+                    if "opp_pong_trap_prob" in raw:
+                        opp_pong_raw = raw["opp_pong_trap_prob"][0].float().cpu().numpy()
+                    if "opp_shanten_prob" in raw:
+                        opp_shanten_raw = raw["opp_shanten_prob"][0].float().cpu().numpy()
+                    if "opp_fan_prob" in raw:
+                        opp_fan_raw = raw["opp_fan_prob"][0].float().cpu().numpy()
+
+            evidence_tags_map = extract_public_opponent_evidence_tags(engine_state, recorder, viewer)
 
             if dealin_raw is not None:
                 out.update(
@@ -259,6 +320,12 @@ class NeuralGen2Advisor:
                         pong_trap_raw=pong_trap_raw,
                         big_dealin_raw=big_dealin_raw,
                         qidu_raw=qidu_raw,
+                        opp_hand_exp_raw=opp_hand_exp_raw,
+                        opp_dealin_raw=opp_dealin_raw,
+                        opp_pong_raw=opp_pong_raw,
+                        opp_shanten_raw=opp_shanten_raw,
+                        opp_fan_raw=opp_fan_raw,
+                        evidence_tags_map=evidence_tags_map,
                         snapshot_dict=snapshot_dict,
                         enumeration=enumeration,
                         winner_beliefs=winner_beliefs or [],
@@ -280,6 +347,12 @@ def _apply_public_conservation_guards(
     pong_trap_raw: np.ndarray | None = None,
     big_dealin_raw: np.ndarray | None = None,
     qidu_raw: np.ndarray | None = None,
+    opp_hand_exp_raw: np.ndarray | None = None,
+    opp_dealin_raw: np.ndarray | None = None,
+    opp_pong_raw: np.ndarray | None = None,
+    opp_shanten_raw: np.ndarray | None = None,
+    opp_fan_raw: np.ndarray | None = None,
+    evidence_tags_map: dict[int, list[str]] | None = None,
     snapshot_dict: dict[str, Any],
     enumeration: dict[str, Any] | None,
     winner_beliefs: list[dict[str, Any]],
@@ -623,6 +696,83 @@ def _apply_public_conservation_guards(
             "exact": False,
         }
 
+    # Per-opponent progressive reading profiles (public evidence_tags active immediately on Gen5+;
+    # dense shanten / fan / suspected_waits / suspected_hand_tiles active on Gen6 checkpoints)
+    opponent_profiles: dict[str, dict[str, Any]] = {}
+    for rel_idx, off in enumerate((1, 2, 3)):
+        seat = (viewer + off) % 4
+        won = bool(engine_state.won[seat])
+        vs = engine_state.void_suits[seat]
+        vs_code = vs.value if vs is not None else None
+        is_unready = seat_guaranteed_safe.get(seat, False)
+        prof: dict[str, Any] = {
+            "seat": seat,
+            "rel_seat": seat_cn[off],
+            "won": won,
+            "void_suit": vs_code,
+            "tenpai_prob": opp_tenpai_out.get(str(seat), 0.0),
+            "pure_suit": opp_pure_out.get(str(seat), [0.0, 0.0, 0.0]),
+            "seven_pairs": opp_seven_pairs_out.get(str(seat)),
+            "evidence_tags": list((evidence_tags_map or {}).get(seat, ())),
+            "shanten_probs": None,
+            "expected_fan_if_tenpai": None,
+            "fan_probs": None,
+            "suspected_waits": [],
+            "suspected_hand_tiles": [],
+        }
+        if not won and opp_shanten_raw is not None:
+            sp = np.maximum(0.0, opp_shanten_raw[rel_idx].astype(np.float64)).copy()
+            if is_unready:
+                sp[0] = 0.0
+            s_tot = float(sp.sum())
+            if s_tot > 1e-9:
+                sp /= s_tot
+            else:
+                sp = np.array([0.0, 0.34, 0.33, 0.33], dtype=np.float64)
+            prof["shanten_probs"] = {
+                "0": round(float(sp[0]), 4),
+                "1": round(float(sp[1]), 4),
+                "2": round(float(sp[2]), 4),
+                "3+": round(float(sp[3]), 4),
+            }
+        if not won and opp_fan_raw is not None:
+            fp = np.maximum(0.0, opp_fan_raw[rel_idx].astype(np.float64)).copy()
+            f_tot = float(fp.sum())
+            if f_tot > 1e-9:
+                fp /= f_tot
+                prof["fan_probs"] = {
+                    "1": round(float(fp[0]), 4),
+                    "2": round(float(fp[1]), 4),
+                    "3": round(float(fp[2]), 4),
+                    "4+": round(float(fp[3]), 4),
+                }
+                prof["expected_fan_if_tenpai"] = round(
+                    float(fp[0] * 1.0 + fp[1] * 2.0 + fp[2] * 3.0 + fp[3] * 4.0), 2
+                )
+        if not won and not is_unready and opp_dealin_raw is not None:
+            wait_rows: list[dict[str, Any]] = []
+            for ti in range(27):
+                s_code = SUIT_CODES[ti // 9]
+                if vs_code == s_code or dealin_out[ti] <= 0.0:
+                    continue
+                p_od = float(np.clip(opp_dealin_raw[rel_idx, ti], 0.0, 1.0))
+                if p_od >= 0.04:
+                    wait_rows.append({"tile": f"{(ti % 9) + 1}{s_code}", "prob": round(p_od, 4)})
+            wait_rows.sort(key=lambda r: r["prob"], reverse=True)
+            prof["suspected_waits"] = wait_rows[:5]
+        if not won and opp_hand_exp_raw is not None:
+            hand_rows: list[dict[str, Any]] = []
+            for ti in range(27):
+                s_code = SUIT_CODES[ti // 9]
+                if unres_by_idx[ti] <= 0 or vs_code == s_code:
+                    continue
+                exp_c = float(min(unres_by_idx[ti], max(0.0, opp_hand_exp_raw[rel_idx, ti])))
+                if exp_c >= 0.35:
+                    hand_rows.append({"tile": f"{(ti % 9) + 1}{s_code}", "exp_copies": round(exp_c, 2)})
+            hand_rows.sort(key=lambda r: r["exp_copies"], reverse=True)
+            prof["suspected_hand_tiles"] = hand_rows[:6]
+        opponent_profiles[str(seat)] = prof
+
     return {
         "dealin_prob": dealin_out,
         "pong_trap_prob": pong_trap_out,
@@ -633,6 +783,7 @@ def _apply_public_conservation_guards(
         "opp_pure_suit": opp_pure_out,
         "opp_seven_pairs": opp_seven_pairs_out,
         "wall_locks": wall_locks,
+        "opponent_profiles": opponent_profiles,
     }
 
 

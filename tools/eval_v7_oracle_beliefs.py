@@ -34,9 +34,15 @@ from decision_core.types import PublicEvent
 from engine.config import active_rule_config
 from engine.game import Game
 from play.session import next_actor
-from policies.tile_seq_policy import encode_v7_from_game, encode_v8_from_game, load_tile_seq_model
+from policies.tile_seq_policy import (
+    encode_v7_from_game,
+    encode_v8_from_game,
+    encode_v9_from_game,
+    load_tile_seq_model,
+)
 from tools.generate_v7_sl_data import (
     extract_gen4_oracle_labels,
+    extract_gen6_oracle_labels,
     extract_oracle_labels,
     extract_qidu_oracle_labels,
 )
@@ -156,6 +162,7 @@ def evaluate_beliefs(
     has_gen4 = bool(getattr(model.config, "enable_gen4_aux_heads", False))
     has_qidu = bool(getattr(model.config, "enable_qidu_aux_head", False))
     has_next_opp = bool(getattr(model.config, "enable_next_opp_head", False))
+    has_gen6 = bool(getattr(model.config, "enable_gen6_belief_heads", False))
     keys = (
         ("dealin", "wall_all", "wall_dead_iso", "tenpai", "pure")
         + (("pong_trap", "big_dealin") if has_gen4 else ())
@@ -163,8 +170,26 @@ def evaluate_beliefs(
     )
     nn_acc = {k: _Accum() for k in keys}
     dc_acc = {k: _Accum() for k in keys}
-    next_opp_preds: list[tuple[int, int, int]] = []  # (game_idx, actor, ev_pos, pred_cls)
-    by_wall_stage: dict[str, _Accum] = {"early": _Accum(), "mid": _Accum(), "late": _Accum()}
+    next_opp_preds: list[tuple[int, int, int]] = []
+    # 4-stage progressive wall audit: early(>45), mid(25..45), late(13..24), endgame(<=12)
+    stages = ("early", "mid", "late", "endgame")
+    by_wall_stage: dict[str, _Accum] = {s: _Accum() for s in stages}
+    g6_stage: dict[str, dict] = {
+        s: {
+            "opp_has": _Accum(),
+            "opp_dealin": _Accum(),
+            "hand_abs_sum": 0.0,
+            "hand_n": 0,
+            "top5_hits": 0,
+            "top5_tot": 0,
+            "sh_corr": 0,
+            "sh_n": 0,
+            "fan_abs_sum": 0.0,
+            "fan_n": 0,
+            "cons_max_err": 0.0,
+        }
+        for s in stages
+    }
 
     for g in range(num_games):
         seed = seed_start + g
@@ -183,16 +208,27 @@ def evaluate_beliefs(
                 o_dealin, o_loc, o_tenpai, o_pure, o_active = extract_oracle_labels(st, actor)
                 o_pt, o_bd = extract_gen4_oracle_labels(st, actor, cfg) if has_gen4 else (None, None)
                 o_qd = extract_qidu_oracle_labels(st, actor) if has_qidu else None
+                o_g6 = extract_gen6_oracle_labels(st, actor, cfg) if has_gen6 else None
 
-                # 1) Neural predictions (pure public v7/v8 tensors matching checkpoint schema)
-                enc_fn = encode_v8_from_game if model.config.is_v8 else encode_v7_from_game
-                t_o, g_o, st_o, sm_o, _ = enc_fn(st, rec, actor, legal)
-                bel = model.predict_beliefs(
-                    torch.from_numpy(t_o).unsqueeze(0).to(device),
-                    torch.from_numpy(g_o).unsqueeze(0).to(device),
-                    torch.from_numpy(st_o).unsqueeze(0).to(device),
-                    torch.from_numpy(sm_o).unsqueeze(0).to(device),
-                )
+                # 1) Neural predictions (pure public v7/v8/v9 tensors matching checkpoint schema)
+                if model.config.is_v9:
+                    t_o, o_o, g_o, st_o, sm_o, _ = encode_v9_from_game(st, rec, actor, legal)
+                    bel = model.predict_beliefs(
+                        torch.from_numpy(t_o).unsqueeze(0).to(device),
+                        torch.from_numpy(g_o).unsqueeze(0).to(device),
+                        torch.from_numpy(st_o).unsqueeze(0).to(device),
+                        torch.from_numpy(sm_o).unsqueeze(0).to(device),
+                        opp_obs=torch.from_numpy(o_o).unsqueeze(0).to(device),
+                    )
+                else:
+                    enc_fn = encode_v8_from_game if model.config.is_v8 else encode_v7_from_game
+                    t_o, g_o, st_o, sm_o, _ = enc_fn(st, rec, actor, legal)
+                    bel = model.predict_beliefs(
+                        torch.from_numpy(t_o).unsqueeze(0).to(device),
+                        torch.from_numpy(g_o).unsqueeze(0).to(device),
+                        torch.from_numpy(st_o).unsqueeze(0).to(device),
+                        torch.from_numpy(sm_o).unsqueeze(0).to(device),
+                    )
                 nn_dealin = bel["dealin_prob"][0].cpu().numpy()
                 nn_wall = bel["tile_loc_prob"][0, :, 0].cpu().numpy()
                 nn_tenpai = bel["opp_tenpai_prob"][0].cpu().numpy()
@@ -223,9 +259,9 @@ def evaluate_beliefs(
                     for ti in range(27)
                 ]
 
-                # Score deal-in risk on legal discard tiles in hand
+                # Score deal-in risk on legal discard tiles in hand (4 progressive wall stages)
                 w_rem = len(st.wall)
-                w_stage = "early" if w_rem > 36 else ("mid" if w_rem > 16 else "late")
+                w_stage = "early" if w_rem > 45 else ("mid" if w_rem > 24 else ("late" if w_rem > 12 else "endgame"))
                 for ti, dc_r in dc_cand_risk.items():
                     y = float(o_dealin[ti])
                     nn_acc["dealin"].add(float(nn_dealin[ti]), y)
@@ -237,6 +273,44 @@ def evaluate_beliefs(
                     if has_gen4 and nn_bd is not None and o_bd is not None:
                         nn_acc["big_dealin"].add(float(nn_bd[ti]), float(o_bd[ti]))
                         dc_acc["big_dealin"].add(0.0, float(o_bd[ti]))
+
+                # Gen6 4-stage progressive per-opponent audit (81-cell hand, per-opp waits, shanten, fan, conservation)
+                if has_gen6 and o_g6 is not None and "opp_hand_exp" in bel:
+                    o_hc, o_od, _o_opt, o_sh, o_fn = o_g6
+                    nn_hexp = bel["opp_hand_exp"][0].cpu().numpy()        # [3, 27]
+                    nn_wexp = bel["wall_exp"][0].cpu().numpy()            # [27]
+                    nn_has = bel["opp_has_tile_prob"][0].cpu().numpy()    # [3, 27]
+                    nn_od = bel["opp_dealin_prob"][0].cpu().numpy()       # [3, 27]
+                    nn_sh = bel["opp_shanten_prob"][0].cpu().numpy()      # [3, 4]
+                    nn_fn = bel["opp_fan_prob"][0].cpu().numpy()          # [3, 4]
+                    gs = g6_stage[w_stage]
+                    # Check column conservation error against exact public unseen count fed into Sinkhorn
+                    u_true_vec = o_loc.sum(axis=-1).astype(np.float64)
+                    u_pub_vec = np.round(t_o[:, 9].astype(np.float64) * 4.0)
+                    pred_col_sum = nn_wexp + nn_hexp.sum(axis=0)
+                    col_err = float(np.max(np.abs(pred_col_sum - u_pub_vec)))
+                    if col_err > gs["cons_max_err"]:
+                        gs["cons_max_err"] = col_err
+                    for r in range(3):
+                        if not o_active[r]:
+                            continue
+                        for ti in range(27):
+                            if u_true_vec[ti] > 0:
+                                gs["opp_has"].add(float(nn_has[r, ti]), float(o_hc[r, ti] >= 1))
+                                gs["hand_abs_sum"] += abs(float(nn_hexp[r, ti]) - float(o_hc[r, ti]))
+                                gs["hand_n"] += 1
+                            if ti in dc_cand_risk:
+                                gs["opp_dealin"].add(float(nn_od[r, ti]), float(o_od[r, ti]))
+                        # Top-5 suspected concealed tile hit rate
+                        top5_idx = np.argsort(-nn_has[r])[:5]
+                        gs["top5_hits"] += int(sum(1 for idx_t in top5_idx if o_hc[r, idx_t] >= 1))
+                        gs["top5_tot"] += 5
+                        gs["sh_corr"] += int(int(np.argmax(nn_sh[r])) == int(o_sh[r]))
+                        gs["sh_n"] += 1
+                        if o_tenpai[r]:
+                            exp_f = float(np.dot(nn_fn[r], np.arange(4, dtype=np.float64)))
+                            gs["fan_abs_sum"] += abs(exp_f - float(o_fn[r]))
+                            gs["fan_n"] += 1
 
                 # Score wall probability on unseen tiles
                 for ti in range(27):
@@ -308,6 +382,21 @@ def evaluate_beliefs(
             },
         }
 
+    gen6_progressive = None
+    if has_gen6:
+        gen6_progressive = {}
+        for s in stages:
+            gs = g6_stage[s]
+            gen6_progressive[s] = {
+                "opp_has_tile": gs["opp_has"].summary(),
+                "opp_dealin": gs["opp_dealin"].summary(),
+                "opp_hand_mae": round(gs["hand_abs_sum"] / max(1, gs["hand_n"]), 5) if gs["hand_n"] else None,
+                "opp_top5_hit_rate": round(gs["top5_hits"] / max(1, gs["top5_tot"]), 4) if gs["top5_tot"] else None,
+                "opp_shanten_acc": round(gs["sh_corr"] / max(1, gs["sh_n"]), 4) if gs["sh_n"] else None,
+                "opp_fan_mae": round(gs["fan_abs_sum"] / max(1, gs["fan_n"]), 4) if gs["fan_n"] else None,
+                "sinkhorn_col_max_err": round(gs["cons_max_err"], 6),
+            }
+
     report = {
         "checkpoint": str(ckpt_path),
         "games": num_games,
@@ -317,6 +406,7 @@ def evaluate_beliefs(
         "neural": {k: nn_acc[k].summary() for k in keys},
         "decision_core": {k: dc_acc[k].summary() for k in keys},
         "dealin_by_wall_stage": {k: v.summary() for k, v in by_wall_stage.items()},
+        "gen6_progressive_by_wall_stage": gen6_progressive,
         "next_opp": next_opp_summary,
     }
     print(f"\n=== Oracle Belief Calibration ({num_games} blind games, seed={seed_start}) ===")
@@ -332,6 +422,19 @@ def evaluate_beliefs(
             f"DC Brier={ds['brier']:.5f} LL={ds['ll']:.4f} Acc={ds['acc']:.3f} | "
             f"dBrier={delta_br:+.5f}"
         )
+    if gen6_progressive is not None:
+        print("\n=== Gen6 4-Stage Progressive Wall Audit (early>45 -> mid -> late -> endgame<=12) ===")
+        for s in stages:
+            g = gen6_progressive[s]
+            oh = g["opp_has_tile"]
+            od = g["opp_dealin"]
+            if not oh.get("n"):
+                continue
+            print(
+                f"  {s:8s} | HandMAE={g['opp_hand_mae']:.4f} Top5Hit={g['opp_top5_hit_rate']:.3f} "
+                f"HasBr={oh['brier']:.4f} | OppDealTop5={od.get('top5pct_true')} | "
+                f"ShAcc={g['opp_shanten_acc']:.3f} FanMAE={g['opp_fan_mae']} | SinkErr={g['sinkhorn_col_max_err']:.1e}"
+            )
     return report
 
 

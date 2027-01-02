@@ -2,6 +2,7 @@
 
 mod encoder_v7;
 mod encoder_v8;
+mod encoder_v9;
 mod game;
 mod types;
 mod win;
@@ -17,6 +18,9 @@ use crate::encoder_v7::{
 };
 use crate::encoder_v8::{
     encode_v8, encode_v8_into, V8_GLOBAL_DIM, V8_SEQ_LEN, V8_SEQ_META_DIM, V8_TILE_DIM,
+};
+use crate::encoder_v9::{
+    encode_v9, encode_v9_into, V9_GLOBAL_DIM, V9_OPP_DIM, V9_SEQ_LEN, V9_SEQ_META_DIM, V9_TILE_DIM,
 };
 use crate::game::{FastRng, GameEngine};
 use crate::types::{RuleConfig, SelfDrawMode, ACTION_SPACE_SIZE, NUM_TILES};
@@ -118,6 +122,23 @@ impl RustGame {
         let enc = encode_v8(&self.inner, viewer);
         Ok((
             enc.tile_obs,
+            enc.global_obs,
+            enc.seq_tiles,
+            enc.seq_meta,
+            enc.legal_mask,
+        ))
+    }
+
+    /// Encode leak-free v9 Gen6 universal sequential belief observation for `viewer`:
+    /// returns `(tile_obs[1620], opp_obs[84], global_obs[56], seq_tiles[128], seq_meta[2304], legal_mask[637])`.
+    fn encode_v9(&self, viewer: usize) -> PyResult<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<u8>, Vec<f32>, Vec<bool>)> {
+        if viewer >= 4 {
+            return Err(PyValueError::new_err("viewer must be in 0..4"));
+        }
+        let enc = encode_v9(&self.inner, viewer);
+        Ok((
+            enc.tile_obs,
+            enc.opp_obs,
             enc.global_obs,
             enc.seq_tiles,
             enc.seq_meta,
@@ -482,6 +503,118 @@ impl RustVecEnv {
         })
     }
 
+    /// Encode all active tables into leak-free v9 (Gen6) arrays including `opp_obs [N, 3, 28]`.
+    fn encode_active_v9(
+        &self,
+        py: Python<'_>,
+    ) -> (
+        Vec<usize>,
+        Vec<usize>,
+        Vec<f32>,
+        Vec<f32>,
+        Vec<f32>,
+        Vec<u8>,
+        Vec<f32>,
+        Vec<bool>,
+    ) {
+        py.allow_threads(|| {
+            let n = self.envs.len();
+            let mut env_ids = Vec::with_capacity(n);
+            let mut actors = Vec::with_capacity(n);
+            let mut tile_obs = Vec::with_capacity(n * NUM_TILES * V9_TILE_DIM);
+            let mut opp_obs = Vec::with_capacity(n * 3 * V9_OPP_DIM);
+            let mut global_obs = Vec::with_capacity(n * V9_GLOBAL_DIM);
+            let mut seq_tiles = Vec::with_capacity(n * V9_SEQ_LEN);
+            let mut seq_meta = Vec::with_capacity(n * V9_SEQ_LEN * V9_SEQ_META_DIM);
+            let mut legal_mask = Vec::with_capacity(n * ACTION_SPACE_SIZE);
+
+            for (i, env) in self.envs.iter().enumerate() {
+                if let Some(actor) = env.next_actor() {
+                    env_ids.push(i);
+                    actors.push(actor);
+                    encode_v9_into(
+                        env,
+                        actor,
+                        &mut tile_obs,
+                        &mut opp_obs,
+                        &mut global_obs,
+                        &mut seq_tiles,
+                        &mut seq_meta,
+                        &mut legal_mask,
+                    );
+                }
+            }
+            (
+                env_ids,
+                actors,
+                tile_obs,
+                opp_obs,
+                global_obs,
+                seq_tiles,
+                seq_meta,
+                legal_mask,
+            )
+        })
+    }
+
+    /// Encode all active tables with both leak-free v9 Actor tensors AND 144-dim privileged Critic vector.
+    fn encode_active_v9_privileged(
+        &self,
+        py: Python<'_>,
+    ) -> (
+        Vec<usize>,
+        Vec<usize>,
+        Vec<f32>,
+        Vec<f32>,
+        Vec<f32>,
+        Vec<u8>,
+        Vec<f32>,
+        Vec<bool>,
+        Vec<f32>,
+    ) {
+        py.allow_threads(|| {
+            let n = self.envs.len();
+            let mut env_ids = Vec::with_capacity(n);
+            let mut actors = Vec::with_capacity(n);
+            let mut tile_obs = Vec::with_capacity(n * NUM_TILES * V9_TILE_DIM);
+            let mut opp_obs = Vec::with_capacity(n * 3 * V9_OPP_DIM);
+            let mut global_obs = Vec::with_capacity(n * V9_GLOBAL_DIM);
+            let mut seq_tiles = Vec::with_capacity(n * V9_SEQ_LEN);
+            let mut seq_meta = Vec::with_capacity(n * V9_SEQ_LEN * V9_SEQ_META_DIM);
+            let mut legal_mask = Vec::with_capacity(n * ACTION_SPACE_SIZE);
+            let mut priv_obs = Vec::with_capacity(n * V7_PRIV_DIM);
+
+            for (i, env) in self.envs.iter().enumerate() {
+                if let Some(actor) = env.next_actor() {
+                    env_ids.push(i);
+                    actors.push(actor);
+                    encode_v9_into(
+                        env,
+                        actor,
+                        &mut tile_obs,
+                        &mut opp_obs,
+                        &mut global_obs,
+                        &mut seq_tiles,
+                        &mut seq_meta,
+                        &mut legal_mask,
+                    );
+                    encode_v7_privileged_into(env, actor, &mut priv_obs);
+                }
+            }
+            (
+                env_ids,
+                actors,
+                tile_obs,
+                opp_obs,
+                global_obs,
+                seq_tiles,
+                seq_meta,
+                legal_mask,
+                priv_obs,
+            )
+        })
+    }
+
     /// Step only the specified active `env_ids` with their chosen `action_indices`.
     fn step_active(&mut self, env_ids: Vec<usize>, action_indices: Vec<usize>) -> PyResult<()> {
         if env_ids.len() != action_indices.len() {
@@ -650,6 +783,19 @@ fn v8_dims() -> (usize, usize, usize, usize, usize, usize) {
 }
 
 #[pyfunction]
+fn v9_dims() -> (usize, usize, usize, usize, usize, usize, usize) {
+    (
+        NUM_TILES,
+        V9_TILE_DIM,
+        V9_OPP_DIM,
+        V9_GLOBAL_DIM,
+        V9_SEQ_LEN,
+        V9_SEQ_META_DIM,
+        ACTION_SPACE_SIZE,
+    )
+}
+
+#[pyfunction]
 fn v7_priv_dim() -> usize {
     V7_PRIV_DIM
 }
@@ -663,6 +809,7 @@ fn mahjong_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(action_space_size, m)?)?;
     m.add_function(wrap_pyfunction!(v7_dims, m)?)?;
     m.add_function(wrap_pyfunction!(v8_dims, m)?)?;
+    m.add_function(wrap_pyfunction!(v9_dims, m)?)?;
     m.add_function(wrap_pyfunction!(v7_priv_dim, m)?)?;
     Ok(())
 }

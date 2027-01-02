@@ -30,6 +30,12 @@ from learning.models.tile_seq_net import (
     V8_SEQ_LEN,
     V8_SEQ_META_DIM,
     V8_TILE_DIM,
+    V9_GLOBAL_DIM,
+    V9_OPP_DIM,
+    V9_PAD_TILE,
+    V9_SEQ_LEN,
+    V9_SEQ_META_DIM,
+    V9_TILE_DIM,
     TileSeqNet,
     TileSeqNetConfig,
 )
@@ -362,8 +368,325 @@ def encode_v8_from_game(
     return tile_obs, global_obs, seq_tiles, seq_meta, legal_mask
 
 
+def _analyze_v9_public_timeline(state, recorder, viewer: int) -> dict:
+    """Pure-public chronological pass mirroring `rust_engine/src/encoder_v9.rs` bit-for-bit."""
+    evs = list(getattr(recorder, "action_events", None) or [])
+    n_evs = len(evs)
+    has_pending_disc = state.pending_discard is not None
+    void_idx = [SUITS.index(vs) if vs is not None else None for vs in state.void_suits]
+
+    passed_since_ted = [[False] * V7_NUM_TILES for _ in range(4)]
+    same_turn_passed = [[False] * V7_NUM_TILES for _ in range(4)]
+    last_ted_tile: list[int | None] = [None] * 4
+    last_ted_turn = [-1] * 4
+    last_ted_turn_of_tile = [[-1] * V7_NUM_TILES for _ in range(4)]
+    after_meld_ted = [[False] * V7_NUM_TILES for _ in range(4)]
+
+    won_so_far = [False] * 4
+    disc_cnt = [0] * 4
+    ted_cnt = [0] * 4
+    tsu_streak = [0] * 4
+    last_ted_was_mid = [False] * 4
+    last_ted_broke_tsu = [False] * 4
+    after_meld_nv_ted_cnt = [0] * 4
+    void_disc_cnt = [0] * 4
+    first_nv_turn = [0] * 4
+    recent3_void = [[False, False, False] for _ in range(4)]
+    late_void_ted = [False] * 4
+    nv_mid_ted_by_suit = [[0, 0, 0] for _ in range(4)]
+    nv_disc_by_suit = [[0, 0, 0] for _ in range(4)]
+    nv_term_cnt = [0] * 4
+
+    ev_broke_tsu = [False] * n_evs
+    ev_claimed = [False] * n_evs
+    ev_stage_prog = [1.0] * n_evs
+    total_discards_so_far = 0
+
+    for idx, (ev_seat, ev_tile, ev_kind, ev_tsumo, ev_am, _ev_seq) in enumerate(evs):
+        p = int(ev_seat)
+        ti = int(ev_tile)
+        kind = int(ev_kind)
+
+        if kind == 0:
+            total_discards_so_far += 1
+        ev_stage_prog[idx] = 1.0 - min(total_discards_so_far / 72.0, 1.0)
+        same_turn_passed[p] = [False] * V7_NUM_TILES
+
+        if kind == 0 and ti < V7_NUM_TILES:
+            suit = ti // 9
+            rank = (ti % 9) + 1
+            is_void = void_idx[p] == suit
+            cur_turn = disc_cnt[p]
+            disc_cnt[p] += 1
+
+            recent3_void[p][0] = recent3_void[p][1]
+            recent3_void[p][1] = recent3_void[p][2]
+            recent3_void[p][2] = is_void
+
+            if is_void:
+                void_disc_cnt[p] += 1
+            else:
+                if first_nv_turn[p] == 0:
+                    first_nv_turn[p] = cur_turn + 1
+                nv_disc_by_suit[p][suit] += 1
+                if rank == 1 or rank == 9:
+                    nv_term_cnt[p] += 1
+
+            if ev_tsumo:
+                tsu_streak[p] += 1
+            else:
+                broke = tsu_streak[p] >= 2
+                ev_broke_tsu[idx] = broke
+                tsu_streak[p] = 0
+                ted_cnt[p] += 1
+                last_ted_tile[p] = ti
+                last_ted_turn[p] = cur_turn
+                last_ted_turn_of_tile[p][ti] = cur_turn
+                last_ted_was_mid[p] = 3 <= rank <= 7
+                last_ted_broke_tsu[p] = broke
+                passed_since_ted[p] = [False] * V7_NUM_TILES
+                if ev_am:
+                    after_meld_ted[p][ti] = True
+                    if not is_void:
+                        after_meld_nv_ted_cnt[p] += 1
+                if is_void and cur_turn >= 6:
+                    late_void_ted[p] = True
+                if (not is_void) and (3 <= rank <= 7):
+                    nv_mid_ted_by_suit[p][suit] += 1
+
+            claimer: int | None = None
+            if idx + 1 < n_evs:
+                n_seat, n_tile, n_kind, *_ = evs[idx + 1]
+                if int(n_kind) in (1, 2, 5) and int(n_tile) == ti and int(n_seat) != p:
+                    ev_claimed[idx] = True
+                    claimer = int(n_seat)
+
+            is_unresolved = has_pending_disc and (idx + 1 == n_evs)
+            if not is_unresolved:
+                for s in range(4):
+                    if s == p or won_so_far[s] or claimer == s:
+                        continue
+                    passed_since_ted[s][ti] = True
+                    same_turn_passed[s][ti] = True
+        elif kind in (1, 2, 3, 4):
+            passed_since_ted[p] = [False] * V7_NUM_TILES
+            tsu_streak[p] = 0
+        elif kind in (5, 6):
+            won_so_far[p] = True
+
+    swap_done = state.phase != "swap_three"
+    swap_receiver = (viewer - state.swap_direction) % 4
+    swap_giver = (viewer + state.swap_direction) % 4
+
+    recv_seen = [False] * V7_NUM_TILES
+    for rt in state.rivers[swap_receiver]:
+        recv_seen[rt.index] = True
+    for m in state.hands[swap_receiver].melds:
+        if m.tiles:
+            recv_seen[m.tiles[0].index] = True
+
+    swap_given_unseen = [0.0] * V7_NUM_TILES
+    swap_given_unseen_tiles: list[int] = []
+    swap_given_suit: int | None = None
+    if swap_done and state.swap_choices[viewer] is not None:
+        chosen = state.swap_choices[viewer]
+        if chosen:
+            swap_given_suit = chosen[0].index // 9
+            for t in chosen:
+                if not recv_seen[t.index]:
+                    swap_given_unseen[t.index] = 1.0
+                    swap_given_unseen_tiles.append(t.index)
+
+    swap_recv_suit: int | None = None
+    if swap_done and all(c is not None for c in state.swap_choices):
+        recv_tiles = state.swap_choices[swap_giver]
+        if recv_tiles:
+            swap_recv_suit = recv_tiles[0].index // 9
+    giver_nonvoid_swap_suit = (
+        swap_done
+        and swap_recv_suit is not None
+        and void_idx[swap_giver] is not None
+        and void_idx[swap_giver] != swap_recv_suit
+    )
+
+    return {
+        "evs": evs,
+        "void_idx": void_idx,
+        "passed_since_ted": passed_since_ted,
+        "same_turn_passed": same_turn_passed,
+        "last_ted_tile": last_ted_tile,
+        "last_ted_turn": last_ted_turn,
+        "last_ted_turn_of_tile": last_ted_turn_of_tile,
+        "after_meld_ted": after_meld_ted,
+        "disc_cnt": disc_cnt,
+        "ted_cnt": ted_cnt,
+        "tsu_streak": tsu_streak,
+        "last_ted_was_mid": last_ted_was_mid,
+        "last_ted_broke_tsu": last_ted_broke_tsu,
+        "after_meld_nv_ted_cnt": after_meld_nv_ted_cnt,
+        "void_disc_cnt": void_disc_cnt,
+        "first_nv_turn": first_nv_turn,
+        "recent3_void": recent3_void,
+        "late_void_ted": late_void_ted,
+        "nv_mid_ted_by_suit": nv_mid_ted_by_suit,
+        "nv_disc_by_suit": nv_disc_by_suit,
+        "nv_term_cnt": nv_term_cnt,
+        "ev_broke_tsu": ev_broke_tsu,
+        "ev_claimed": ev_claimed,
+        "ev_stage_prog": ev_stage_prog,
+        "swap_done": swap_done,
+        "swap_receiver": swap_receiver,
+        "swap_giver": swap_giver,
+        "swap_given_unseen": swap_given_unseen,
+        "swap_given_unseen_tiles": swap_given_unseen_tiles,
+        "swap_given_suit": swap_given_suit,
+        "swap_recv_suit": swap_recv_suit,
+        "giver_nonvoid_swap_suit": giver_nonvoid_swap_suit,
+    }
+
+
+def encode_v9_from_game(
+    state,
+    recorder,
+    viewer: int,
+    legal_actions: Sequence[Action],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-Python 1:1 mirror of `rust_engine/src/encoder_v9.rs` (Gen6 Universal Sequential Belief).
+
+    100% leak-free. Returns:
+    `(tile_obs [27,60], opp_obs [3,28], global_obs [56], seq_tiles [128], seq_meta [128,18], legal_mask [637])`.
+    """
+    import math
+
+    v8_tile, global_obs, seq_tiles, v8_seq_meta, legal_mask = encode_v8_from_game(
+        state, recorder, viewer, legal_actions
+    )
+    tile_obs = np.zeros((V7_NUM_TILES, V9_TILE_DIM), dtype=np.float32)
+    tile_obs[:, :V8_TILE_DIM] = v8_tile
+    opp_obs = np.zeros((3, V9_OPP_DIM), dtype=np.float32)
+    seq_meta = np.zeros((V9_SEQ_LEN, V9_SEQ_META_DIM), dtype=np.float32)
+    seq_meta[:, :V8_SEQ_META_DIM] = v8_seq_meta
+
+    a = _analyze_v9_public_timeline(state, recorder, viewer)
+    void_idx = a["void_idx"]
+
+    # Fill tile_obs[42..60]
+    for t in range(V7_NUM_TILES):
+        suit = t // 9
+        for r in range(3):
+            op = (viewer + 1 + r) % 4
+            tile_obs[t, 42 + r] = 1.0 if (a["passed_since_ted"][op][t] and not state.won[op]) else 0.0
+            tile_obs[t, 45 + r] = 1.0 if (a["same_turn_passed"][op][t] and not state.won[op]) else 0.0
+            tile_obs[t, 48 + r] = 1.0 if a["last_ted_tile"][op] == t else 0.0
+            lt = a["last_ted_turn_of_tile"][op][t]
+            if lt >= 0 and a["disc_cnt"][op] > 0:
+                delta = max(0, a["disc_cnt"][op] - 1 - lt)
+                tile_obs[t, 51 + r] = float(math.exp(-delta / 4.0))
+            tile_obs[t, 54 + r] = 1.0 if a["after_meld_ted"][op][t] else 0.0
+        tile_obs[t, 57] = a["swap_given_unseen"][t]
+        tile_obs[t, 58] = 1.0 if (a["giver_nonvoid_swap_suit"] and a["swap_recv_suit"] == suit) else 0.0
+        tile_obs[t, 59] = tile_obs[t, 8]
+
+    # Fill opp_obs[3, 28]
+    for r in range(3):
+        op = (viewer + 1 + r) % 4
+        o = opp_obs[r]
+        o[0] = min(a["tsu_streak"][op] / 8.0, 1.5)
+        o[1] = 1.0 if a["tsu_streak"][op] >= 3 else 0.0
+        o[2] = 1.0 if a["tsu_streak"][op] >= 5 else 0.0
+        turns_since_ted = (
+            max(0, a["disc_cnt"][op] - 1 - a["last_ted_turn"][op])
+            if a["last_ted_turn"][op] >= 0
+            else a["disc_cnt"][op]
+        )
+        o[3] = min(turns_since_ted / 8.0, 1.5)
+        o[4] = 1.0 if a["last_ted_was_mid"][op] else 0.0
+        o[5] = 1.0 if a["last_ted_broke_tsu"][op] else 0.0
+        o[6] = a["ted_cnt"][op] / max(1, a["disc_cnt"][op])
+        o[7] = min(a["after_meld_nv_ted_cnt"][op] / 4.0, 1.5)
+
+        o[8] = min(a["void_disc_cnt"][op] / 6.0, 1.5)
+        o[9] = min(a["first_nv_turn"][op] / 12.0, 1.5)
+        o[10] = 1.0 if any(a["recent3_void"][op]) else 0.0
+        o[11] = 1.0 if a["late_void_ted"][op] else 0.0
+        for s in range(3):
+            o[12 + s] = min(a["nv_mid_ted_by_suit"][op][s] / 4.0, 1.5)
+        nv_tot = sum(a["nv_disc_by_suit"][op])
+        nv_max = max(a["nv_disc_by_suit"][op])
+        o[15] = (nv_max / nv_tot) if nv_tot > 0 else 0.0
+        n_melds = len(state.hands[op].melds)
+        o[16] = (a["nv_term_cnt"][op] / nv_tot) if (n_melds == 0 and nv_tot > 0) else 0.0
+
+        is_recv = a["swap_done"] and op == a["swap_receiver"]
+        is_giver = a["swap_done"] and op == a["swap_giver"]
+        o[17] = 1.0 if is_recv else 0.0
+        o[18] = (len(a["swap_given_unseen_tiles"]) / 3.0) if is_recv else 0.0
+        o[19] = 1.0 if (is_recv and a["swap_given_suit"] is not None and void_idx[op] == a["swap_given_suit"]) else 0.0
+        o[20] = 1.0 if is_giver else 0.0
+        o[21] = 1.0 if (is_giver and a["giver_nonvoid_swap_suit"]) else 0.0
+
+        pong_c = sum(1 for m in state.hands[op].melds if m.kind is MeldKind.PONG)
+        kong_c = sum(1 for m in state.hands[op].melds if m.kind is MeldKind.KONG)
+        meld_suits = {m.tiles[0].index // 9 for m in state.hands[op].melds if m.tiles}
+        o[22] = pong_c * 0.25
+        o[23] = kong_c * 0.25
+        o[24] = 1.0 if (n_melds > 0 and len(meld_suits) == 1) else 0.0
+        passed_cnt = 0 if state.won[op] else sum(1 for b in a["passed_since_ted"][op] if b)
+        o[25] = min(passed_cnt / 12.0, 1.5)
+        o[26] = state.hands[op].size / 14.0
+        o[27] = 1.0 if state.won[op] else 0.0
+
+    # Fill seq_meta[14..18]
+    evs = a["evs"]
+    n_evs = len(evs)
+    start = max(0, n_evs - V9_SEQ_LEN)
+    for i, orig_idx in enumerate(range(start, n_evs)):
+        ev_seat, ev_tile, *_ = evs[orig_idx]
+        ti = int(ev_tile)
+        is_void = ti < V7_NUM_TILES and void_idx[int(ev_seat)] == (ti // 9)
+        seq_meta[i, 14] = 1.0 if is_void else 0.0
+        seq_meta[i, 15] = 1.0 if a["ev_broke_tsu"][orig_idx] else 0.0
+        seq_meta[i, 16] = 1.0 if a["ev_claimed"][orig_idx] else 0.0
+        seq_meta[i, 17] = float(a["ev_stage_prog"][orig_idx])
+
+    return tile_obs, opp_obs, global_obs, seq_tiles, seq_meta, legal_mask
+
+
+def extract_public_opponent_evidence_tags(state, recorder, viewer: int) -> dict[int, list[str]]:
+    """Extract concise, 100% public human-readable opponent reading evidence tags per relative seat 1..3."""
+    from assistant.tiles import label as tile_label, suit_label
+    from engine.tiles import Tile
+
+    a = _analyze_v9_public_timeline(state, recorder, viewer)
+    suit_codes = ("W", "T", "B")
+    tags_by_rel: dict[int, list[str]] = {}
+    for r in range(3):
+        op = (viewer + 1 + r) % 4
+        tags: list[str] = []
+        if state.won[op]:
+            tags_by_rel[r + 1] = ["已胡离场"]
+            continue
+        ts = a["tsu_streak"][op]
+        if ts >= 3:
+            tags.append(f"连摸切 {ts} 巡")
+        lt = a["last_ted_tile"][op]
+        if lt is not None and a["last_ted_broke_tsu"][op]:
+            tags.append(f"久摸切后突手切 {tile_label(tile_to_str(Tile.from_index(lt)))}")
+        if a["swap_done"] and op == a["swap_receiver"] and a["swap_given_unseen_tiles"]:
+            s_lbl = suit_label(suit_codes[a["swap_given_suit"]]) if a["swap_given_suit"] is not None else ""
+            tags.append(f"我换出3张{s_lbl}未现{len(a['swap_given_unseen_tiles'])}张")
+        if a["swap_done"] and op == a["swap_giver"] and a["giver_nonvoid_swap_suit"] and a["swap_recv_suit"] is not None:
+            s_lbl = suit_label(suit_codes[a["swap_recv_suit"]])
+            tags.append(f"换给我{s_lbl}却缺他门")
+        passed_tiles = [t for t in range(V7_NUM_TILES) if a["passed_since_ted"][op][t]]
+        if len(passed_tiles) >= 3:
+            tags.append(f"手切后已绕过 {len(passed_tiles)} 种牌")
+        tags_by_rel[r + 1] = tags[:3]
+    return tags_by_rel
+
+
 class TileSeqPolicy:
-    """Policy wrapper for `TileSeqNet` evaluated via lockstep `mahjong_rust.RustGame` (auto v7/v8)."""
+    """Policy wrapper for `TileSeqNet` evaluated via lockstep `mahjong_rust.RustGame` (auto v7/v8/v9)."""
 
     uses_rust_v7 = True
 
@@ -379,20 +702,28 @@ class TileSeqPolicy:
         self.stochastic = bool(stochastic)
         self.temperature = float(temperature)
         self.model, self.meta = load_tile_seq_model(self.checkpoint_path, self.device)
+        self.is_v9 = bool(self.model.config.is_v9)
         self.is_v8 = bool(self.model.config.is_v8)
 
     @torch.no_grad()
     def choose_index_from_rust(self, rs_game, actor: int) -> int:
         """Select a legal 637-action index directly from `mahjong_rust.RustGame`."""
-        if self.is_v8:
+        opp_obs = None
+        if self.is_v9:
+            tile_f, opp_f, glob_f, seq_t, seq_m, mask_b = rs_game.encode_v9(actor)
+            t_dim, g_dim, s_len, s_meta = V9_TILE_DIM, V9_GLOBAL_DIM, V9_SEQ_LEN, V9_SEQ_META_DIM
+            opp_obs = torch.from_numpy(
+                np.asarray(opp_f, dtype=np.float32).reshape(1, 3, V9_OPP_DIM)
+            ).to(self.device)
+        elif self.is_v8:
             tile_f, glob_f, seq_t, seq_m, mask_b = rs_game.encode_v8(actor)
-            g_dim, s_len, s_meta = V8_GLOBAL_DIM, V8_SEQ_LEN, V8_SEQ_META_DIM
+            t_dim, g_dim, s_len, s_meta = V8_TILE_DIM, V8_GLOBAL_DIM, V8_SEQ_LEN, V8_SEQ_META_DIM
         else:
             tile_f, glob_f, seq_t, seq_m, mask_b = rs_game.encode_v7(actor)
-            g_dim, s_len, s_meta = V7_GLOBAL_DIM, V7_SEQ_LEN, V7_SEQ_META_DIM
+            t_dim, g_dim, s_len, s_meta = V7_TILE_DIM, V7_GLOBAL_DIM, V7_SEQ_LEN, V7_SEQ_META_DIM
 
         tile_obs = torch.from_numpy(
-            np.asarray(tile_f, dtype=np.float32).reshape(1, V7_NUM_TILES, V8_TILE_DIM)
+            np.asarray(tile_f, dtype=np.float32).reshape(1, V7_NUM_TILES, t_dim)
         ).to(self.device)
         global_obs = torch.from_numpy(
             np.asarray(glob_f, dtype=np.float32).reshape(1, g_dim)
@@ -407,7 +738,7 @@ class TileSeqPolicy:
             np.asarray(mask_b, dtype=np.bool_).reshape(1, V7_ACTION_SIZE)
         ).to(self.device)
 
-        out = self.model(tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask)
+        out = self.model(tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask, opp_obs=opp_obs)
         logits = out.policy_logits[0]
         if self.stochastic and self.temperature > 0.0:
             probs = torch.softmax(logits / self.temperature, dim=-1)
@@ -415,7 +746,7 @@ class TileSeqPolicy:
         return int(torch.argmax(logits).item())
 
     def choose_from_rust(self, rs_game, actor: int, legal_actions: Sequence[Action]) -> Action:
-        """Select a Python `Action` from `legal_actions` using `RustGame.encode_v7/v8`."""
+        """Select a Python `Action` from `legal_actions` using `RustGame.encode_v7/v8/v9`."""
         if len(legal_actions) == 1:
             return legal_actions[0]
         idx = self.choose_index_from_rust(rs_game, actor)
@@ -435,13 +766,15 @@ class TileSeqPolicy:
         seq_t_np: np.ndarray,
         seq_m_np: np.ndarray,
         mask_np: np.ndarray,
+        opp_np: np.ndarray | None = None,
     ) -> tuple[torch.Tensor, float]:
         tile_obs = torch.from_numpy(tile_np).unsqueeze(0).to(self.device)
         global_obs = torch.from_numpy(glob_np).unsqueeze(0).to(self.device)
         seq_tiles = torch.from_numpy(seq_t_np).unsqueeze(0).to(self.device)
         seq_meta = torch.from_numpy(seq_m_np).unsqueeze(0).to(self.device)
         legal_mask = torch.from_numpy(mask_np).unsqueeze(0).to(self.device)
-        out = self.model(tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask)
+        opp_obs = torch.from_numpy(opp_np).unsqueeze(0).to(self.device) if opp_np is not None else None
+        out = self.model(tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask, opp_obs=opp_obs)
         return out.policy_logits[0], float(out.value[0].item())
 
     def choose_from_game(
@@ -454,9 +787,13 @@ class TileSeqPolicy:
         """Select a Python `Action` directly from Python `GameState` + `PublicRecorder`."""
         if len(legal_actions) == 1:
             return legal_actions[0]
-        enc_fn = encode_v8_from_game if self.is_v8 else encode_v7_from_game
-        tensors = enc_fn(engine_state, recorder, actor, legal_actions)
-        logits, _val = self._infer_tensors(*tensors)
+        if self.is_v9:
+            t_np, o_np, g_np, st_np, sm_np, m_np = encode_v9_from_game(engine_state, recorder, actor, legal_actions)
+            logits, _val = self._infer_tensors(t_np, g_np, st_np, sm_np, m_np, opp_np=o_np)
+        else:
+            enc_fn = encode_v8_from_game if self.is_v8 else encode_v7_from_game
+            tensors = enc_fn(engine_state, recorder, actor, legal_actions)
+            logits, _val = self._infer_tensors(*tensors)
         if self.stochastic and self.temperature > 0.0:
             probs = torch.softmax(logits / self.temperature, dim=-1)
             idx = int(torch.multinomial(probs, 1).item())
@@ -480,9 +817,13 @@ class TileSeqPolicy:
         """Return Top-K legal action probabilities + expected score (pts) for the advisor UI."""
         if not legal_actions:
             return {}
-        enc_fn = encode_v8_from_game if self.is_v8 else encode_v7_from_game
-        tensors = enc_fn(engine_state, recorder, actor, legal_actions)
-        logits, val_norm = self._infer_tensors(*tensors)
+        if self.is_v9:
+            t_np, o_np, g_np, st_np, sm_np, m_np = encode_v9_from_game(engine_state, recorder, actor, legal_actions)
+            logits, val_norm = self._infer_tensors(t_np, g_np, st_np, sm_np, m_np, opp_np=o_np)
+        else:
+            enc_fn = encode_v8_from_game if self.is_v8 else encode_v7_from_game
+            tensors = enc_fn(engine_state, recorder, actor, legal_actions)
+            logits, val_norm = self._infer_tensors(*tensors)
         probs = torch.softmax(logits, dim=-1).cpu().numpy()
 
         by_idx: dict[int, Action] = {}

@@ -862,12 +862,34 @@ function opponentsPanel() {
     const nn=nnAdvisor();
     const nnTenpai=nn?.opp_tenpai?.[String(id)];
     const nnPureRow=nn?.opp_pure_suit?.[String(id)];
+    const oppProf=nn?.opponent_profiles?.[String(id)] || null;
+    const evTagsHtml=oppProf?.evidence_tags?.length
+      ? `<div class="chip-row">${oppProf.evidence_tags.map(t=>`<span class="chip">${esc(t)}</span>`).join("")}</div>`
+      : "";
+    const gen6ProgHtml=(()=>{
+      if (!oppProf || oppProf.won) return "";
+      const parts=[];
+      if (oppProf.shanten_probs) {
+        const sp=oppProf.shanten_probs;
+        parts.push(`向听分布：听 ${pct(sp["0"],0)} / 1向 ${pct(sp["1"],0)} / 2向 ${pct(sp["2"],0)} / 3+向 ${pct(sp["3+"],0)}`);
+      }
+      if (typeof oppProf.expected_fan_if_tenpai==="number") {
+        parts.push(`若听预计 ${oppProf.expected_fan_if_tenpai.toFixed(1)} 番`);
+      }
+      if (oppProf.suspected_waits?.length) {
+        parts.push("疑听张：" + oppProf.suspected_waits.map(x=>`${tileName(x.tile)} ${pct(x.prob,0)}`).join(" · "));
+      }
+      if (oppProf.suspected_hand_tiles?.length) {
+        parts.push("疑暗持：" + oppProf.suspected_hand_tiles.map(x=>`${tileName(x.tile)}×${x.exp_copies.toFixed(1)}`).join(" · "));
+      }
+      return parts.length ? hint("【Gen6 递进读牌】" + parts.join(" ｜ ")) : "";
+    })();
     const tenpaiVal=confirmedUnready
       ? "0% · 未听"
       : (typeof nnTenpai==="number"
           ? `${pct(nnTenpai,0)}<small class="sub-metric">规 ${pct(w.tenpai_probability,0)}</small>`
           : pct(w.tenpai_probability));
-    return head+knownVoidNote+unreadyNote+rhythmAlert+isoNote+flushMeterHtml+knownChips+passedChips+recentStrip+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌(NN)",tenpaiVal],["换听",confirmedUnready?"0%":pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
+    return head+knownVoidNote+unreadyNote+rhythmAlert+isoNote+flushMeterHtml+evTagsHtml+gen6ProgHtml+knownChips+passedChips+recentStrip+(known?hint(`已暗杠 ${known}，每种四张均已计入已见。`):"")+metrics([["听牌(NN)",tenpaiVal],["换听",confirmedUnready?"0%":pct(w.changed_wait_probability)],["七对",pct(b.seven_pairs)],["碰碰胡",pct(b.all_triplets)]])+
       grid(["花色","弃出","暗手占比",...(Array.isArray(nnPureRow)?["NN清一色"]:[]),"规则清"],Object.values(suits).map((name,i)=>[name,ev.suit_counts[i],pct(st.suit_distribution[i]),...(Array.isArray(nnPureRow)?[pct(nnPureRow[i],1)]:[]),pct(b.pure_suit[i])]))+
       hint(`手切 ${ev.tedashi_count} 次 · 摸切 ${ev.tsumogiri_count} 次 · 重复打出 ${ev.repeated_tile_count} 次`)+
       (retained.length && ev.discard_count>=4?hint(`前 ${Math.min(6,ev.discard_count)} 次出牌没有打过${retained.join("、")}。`):"")+
