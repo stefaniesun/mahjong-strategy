@@ -16,6 +16,7 @@ import torch
 from engine.actions import Action
 from engine.tiles import SUITS
 from play.ai import DEFAULT_V7_PPO
+from policies.exact_endgame_arbiter import arbitrate_with_exact_endgame
 from policies.tile_seq_policy import (
     encode_v7_from_game,
     encode_v8_from_game,
@@ -26,9 +27,14 @@ from state.action_space import action_to_index
 from play.session import action_to_dict
 
 ROOT = Path(__file__).resolve().parents[1]
+_V9_SL_BELIEF = ROOT / "training_artifacts" / "v9_gen5_closed_loop" / "best_v7_sl.pt"
 _V8_SL_BELIEF = ROOT / "training_artifacts" / "v8_gen4_multirule" / "best_v7_sl.pt"
 _V7_SL_BELIEF = ROOT / "training_artifacts" / "v7_gen3_cross_attn" / "best_v7_sl.pt"
-DEFAULT_V7_SL_BELIEF = _V8_SL_BELIEF if _V8_SL_BELIEF.is_file() else _V7_SL_BELIEF
+DEFAULT_V7_SL_BELIEF = (
+    _V9_SL_BELIEF
+    if _V9_SL_BELIEF.is_file()
+    else (_V8_SL_BELIEF if _V8_SL_BELIEF.is_file() else _V7_SL_BELIEF)
+)
 SUIT_CODES = ("W", "T", "B")
 
 
@@ -114,7 +120,13 @@ class NeuralGen2Advisor:
         upd = self.ppo_meta.get("update")
         ep = self.sl_meta.get("epoch")
         ppo_cfg = self.ppo_model.config if self.ppo_model is not None else None
-        if ppo_cfg is not None and getattr(ppo_cfg, "enable_gen4_aux_heads", False):
+        if ppo_cfg is not None and (
+            getattr(ppo_cfg, "enable_belief_feedback", False)
+            or getattr(ppo_cfg, "enable_qidu_aux_head", False)
+        ):
+            gen_tag = "Gen5"
+            arch_note = "闭环·7头"
+        elif ppo_cfg is not None and getattr(ppo_cfg, "enable_gen4_aux_heads", False):
             gen_tag = "Gen4"
             arch_note = "Cross-Attn·6头"
         elif ppo_cfg is not None and getattr(ppo_cfg, "enable_cross_attn", False):
@@ -136,6 +148,8 @@ class NeuralGen2Advisor:
             ),
             "value_pts": None,
             "recommended_action_id": None,
+            "raw_neural_action_id": None,
+            "endgame_arbiter": None,
             "agrees_with_strategy": None,
             "top_actions": [],
             "action_probs": {},
@@ -175,14 +189,32 @@ class NeuralGen2Advisor:
             ]
             if ranked_ids:
                 best_id = ranked_ids[0]
+                out["raw_neural_action_id"] = best_id
+                if engine_state.phase == "play" and enumeration is not None:
+                    snap_cands = (snapshot_dict.get("candidates") or {}).get("table", {}).get("candidates") or []
+                    arb_id, arb_rsn, arb_det = arbitrate_with_exact_endgame(
+                        lead_action_id=best_id,
+                        action_probs=out["action_probs"],
+                        candidates=snap_cands,
+                        endgame=enumeration,
+                        wall_count=len(engine_state.wall),
+                    )
+                    if arb_rsn is not None and arb_id in seen_ids and arb_id != best_id:
+                        out["endgame_arbiter"] = {
+                            "from_action_id": best_id,
+                            "to_action_id": arb_id,
+                            "reason": arb_rsn,
+                            "detail": arb_det,
+                        }
+                        best_id = arb_id
                 strat_ids = strategy_dict.get("recommended_action_ids") or []
                 out["recommended_action_id"] = best_id
                 out["agrees_with_strategy"] = bool(strat_ids and strat_ids[0] == best_id)
             out["value_pts"] = val_pts
 
-        # 2. Calibrated 4/6-head Oracle Beliefs (only active during play phase)
+        # 2. Calibrated 4/6/7-head Oracle Beliefs (only active during play phase)
         if engine_state.phase == "play":
-            dealin_raw = loc_raw = tenpai_raw = pure_raw = pong_trap_raw = big_dealin_raw = None
+            dealin_raw = loc_raw = tenpai_raw = pure_raw = pong_trap_raw = big_dealin_raw = qidu_raw = None
             if unified_aux is not None and unified_aux.dealin_logits is not None:
                 dealin_raw = torch.sigmoid(unified_aux.dealin_logits)[0].cpu().numpy()
                 loc_raw = torch.softmax(unified_aux.tile_loc_logits, dim=-1)[0].cpu().numpy()
@@ -192,6 +224,8 @@ class NeuralGen2Advisor:
                     pong_trap_raw = torch.sigmoid(unified_aux.pong_trap_logits)[0].cpu().numpy()
                 if getattr(unified_aux, "big_dealin_logits", None) is not None:
                     big_dealin_raw = torch.sigmoid(unified_aux.big_dealin_logits)[0].cpu().numpy()
+                if getattr(unified_aux, "opp_qidu_logits", None) is not None:
+                    qidu_raw = torch.sigmoid(unified_aux.opp_qidu_logits)[0].cpu().numpy()
             else:
                 belief_model = self.sl_model
                 if (
@@ -210,6 +244,8 @@ class NeuralGen2Advisor:
                         pong_trap_raw = raw["pong_trap_prob"][0].cpu().numpy()
                     if "big_dealin_prob" in raw:
                         big_dealin_raw = raw["big_dealin_prob"][0].cpu().numpy()
+                    if "opp_qidu_prob" in raw:
+                        qidu_raw = raw["opp_qidu_prob"][0].cpu().numpy()
 
             if dealin_raw is not None:
                 out.update(
@@ -222,6 +258,7 @@ class NeuralGen2Advisor:
                         pure_raw=pure_raw,
                         pong_trap_raw=pong_trap_raw,
                         big_dealin_raw=big_dealin_raw,
+                        qidu_raw=qidu_raw,
                         snapshot_dict=snapshot_dict,
                         enumeration=enumeration,
                         winner_beliefs=winner_beliefs or [],
@@ -242,6 +279,7 @@ def _apply_public_conservation_guards(
     pure_raw: np.ndarray,
     pong_trap_raw: np.ndarray | None = None,
     big_dealin_raw: np.ndarray | None = None,
+    qidu_raw: np.ndarray | None = None,
     snapshot_dict: dict[str, Any],
     enumeration: dict[str, Any] | None,
     winner_beliefs: list[dict[str, Any]],
@@ -555,8 +593,15 @@ def _apply_public_conservation_guards(
         dead_only = (not impossible) and (pair_slots == 6)
 
         base_sp = float((ht_by_seat.get(seat) or {}).get("seven_pairs", 0.0))
+        nn_qd_p = float(np.clip(qidu_raw[off - 1], 0.0, 1.0)) if qidu_raw is not None else None
         if impossible:
             sp_prob = 0.0
+        elif nn_qd_p is not None:
+            pool_cap = 0.25 if dead_only else (0.65 if pair_slots <= 8 else 1.0)
+            fused_qd = 0.65 * nn_qd_p + 0.35 * base_sp
+            if nn_qd_p >= 0.45:
+                fused_qd = max(fused_qd, nn_qd_p)
+            sp_prob = round(float(np.clip(fused_qd * pool_cap, 0.0, 0.96)), 4)
         else:
             # Apply tighter winner-certain-adjusted pool factor
             pool_cap = 0.22 if dead_only else (0.55 if pair_slots <= 8 else (0.80 if pair_slots <= 10 else 1.0))

@@ -242,10 +242,14 @@ function adviceHero() {
       reason=probTxt||"由神经网络冠军综合全桌信息直接推荐。";
     }
     select=swap||discard;
+    const arb=nn?.endgame_arbiter;
+    const arbNote=arb && byId(arb.from_action_id)
+      ? `<div class="hero-cross ok">🛡️ 尾局精确穷举仲裁：原神经直觉选 <b>${label(byId(arb.from_action_id).action)}</b>，经全合法世界精确验证改为更优安全解 <b>${label(pick.action)}</b></div>`
+      : "";
     if (rulePick && rulePick.action_id!==pick.action_id) {
-      crossNote=`<div class="hero-cross diff">⚡ 与规则底座分歧：规则首选 <b>${label(rulePick.action)}</b>（可点右上角切换对照）</div>`;
+      crossNote=arbNote+`<div class="hero-cross diff">⚡ 与规则底座分歧：规则首选 <b>${label(rulePick.action)}</b>（可点右上角切换对照）</div>`;
     } else if (rulePick) {
-      crossNote=`<div class="hero-cross ok">✓ 双核共识：${gTag} 冠军与规则底座一致首选 <b>${label(pick.action)}</b></div>`;
+      crossNote=arbNote+`<div class="hero-cross ok">✓ 双核共识：${gTag} 冠军与规则底座一致首选 <b>${label(pick.action)}</b></div>`;
     }
   } else if (ctx.strategy && a) {
     const discard=a.kind==="discard";

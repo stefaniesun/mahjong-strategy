@@ -153,6 +153,102 @@ def _apply_env_rule(vec_env, env_idx: int, rule_mix: list[tuple[RuleConfig, floa
     )
 
 
+def _seat_persona_id(seed: int, seat: int, archetype_prob: float) -> int:
+    """Deterministic per-(deal_seed, seat) opponent persona: 0=champ, 1=flush, 2=qidu, 3=greed, 4=pong."""
+    if archetype_prob <= 0.0:
+        return 0
+    # SplitMix64 hash on (seed, seat) for exact cross-rotation deal symmetry
+    x = ((int(seed) * 0x9E3779B97F4A7C15) ^ (int(seat + 1) * 0xBF58476D1CE4E5B9)) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    x = x ^ (x >> 31)
+    u = (x & 0xFFFFFFFF) / float(0x100000000)
+    if u >= archetype_prob:
+        return 0
+    return 1 + int((x >> 32) % 4)
+
+
+@torch.no_grad()
+def _apply_gpu_archetype_logits(
+    logits: torch.Tensor,
+    tile_t: torch.Tensor,
+    glob_t: torch.Tensor,
+    mask_t: torch.Tensor,
+    persona_np: np.ndarray,
+) -> torch.Tensor:
+    """Vectorized GPU opponent style perturbation (1=flush, 2=qidu, 3=greed, 4=pong).
+
+    Consumes strictly the opponent's own observation tensor `(tile_t, glob_t, mask_t)` — zero leakage.
+    """
+    if not np.any(persona_np > 0):
+        return logits
+    p_t = torch.from_numpy(persona_np).to(logits.device, dtype=torch.long)
+    out = logits.clone()
+    counts = torch.round(tile_t[:, :, 4] * 4.0)             # [N, 27] own concealed counts 0..4
+    own_meld = (tile_t[:, :, 10] > 0.1).float()             # [N, 27] own meld presence
+    is_void = tile_t[:, :, 26] > 0.5                        # [N, 27] own void suit mask
+    has_melds = own_meld.sum(dim=-1) > 0.5                  # [N]
+
+    # 1 = human_flush (清一色狂: push dominant non-void suit when >=7 tiles & 0 off-suit melds)
+    m1 = p_t == 1
+    if m1.any():
+        out[m1] = out[m1] * 0.74
+        c_s = counts.view(-1, 3, 9).sum(dim=-1) + 3.0 * own_meld.view(-1, 3, 9).sum(dim=-1)  # [N, 3]
+        v_s = is_void.view(-1, 3, 9)[:, :, 0]                                                 # [N, 3]
+        m_s = own_meld.view(-1, 3, 9).sum(dim=-1) > 0.5                                       # [N, 3]
+        score_s = c_s.masked_fill(v_s, -99.0)
+        dom_s = score_s.argmax(dim=-1)                                                        # [N]
+        dom_cnt = score_s.gather(1, dom_s.unsqueeze(-1)).squeeze(-1)
+        meld_cnt_suits = m_s.long().sum(dim=-1)
+        dom_has_meld = m_s.gather(1, dom_s.unsqueeze(-1)).squeeze(-1)
+        no_off_meld = (meld_cnt_suits == 0) | ((meld_cnt_suits == 1) & dom_has_meld)
+        active_f = m1 & (dom_cnt >= 7.0) & no_off_meld
+        if active_f.any():
+            tile_suits = (torch.arange(27, device=logits.device) // 9).unsqueeze(0)           # [1, 27]
+            is_dom = tile_suits == dom_s.unsqueeze(1)                                         # [N, 27]
+            is_off_nv = (~is_dom) & (~is_void)
+            disc_bias = torch.where(is_off_nv, 1.15, torch.where(is_dom, -1.05, 0.0))
+            pong_bias = torch.where(is_dom, 1.35, -1.50)
+            af = active_f.unsqueeze(1)
+            out[:, 0:27] = out[:, 0:27] + torch.where(af, disc_bias, 0.0)
+            out[:, 27:54] = out[:, 27:54] + torch.where(af, pong_bias, 0.0)
+
+    # 2 = human_qidu (七对党: 0 melds & >=4 pairs -> keep pairs, shed singletons, refuse pongs)
+    m2 = (p_t == 2) & (~has_melds)
+    if m2.any():
+        pair_slots = ((counts >= 2.0).long() + (counts >= 4.0).long()).sum(dim=-1)
+        aq = m2 & (pair_slots >= 4)
+        if aq.any():
+            out[aq] = out[aq] * 0.76
+            is_single = (counts == 1.0) & (~is_void)
+            is_pair = counts == 2.0
+            q_disc = torch.where(is_single, 1.15, torch.where(is_pair, -1.35, 0.0))
+            aq2 = aq.unsqueeze(1)
+            out[:, 0:27] = out[:, 0:27] + torch.where(aq2, q_disc, 0.0)
+            out[aq, 27:54] -= 2.20
+            out[aq, 58:85] -= 2.20
+
+    # 3 = human_greed (贪牌怪: pass discard win when wall >= 18 to chase zimo / higher fan)
+    m3 = p_t == 3
+    if m3.any():
+        out[m3] = out[m3] * 0.85
+        wall_rem = glob_t[:, 5] * 108.0
+        can_greed = m3 & (wall_rem >= 18.0) & mask_t[:, 54] & mask_t[:, 57]
+        if can_greed.any():
+            out[can_greed, 57] += 1.75
+
+    # 4 = human_pong (碰碰胡狂: aggressive pong/kong + pair retention)
+    m4 = p_t == 4
+    if m4.any():
+        out[m4] = out[m4] * 0.80
+        out[m4, 27:54] += 1.45
+        out[m4, 58:139] += 1.05
+        p_disc = torch.where((counts == 1.0) & (~is_void), 0.65, torch.where(counts == 2.0, -0.85, 0.0))
+        out[:, 0:27] = out[:, 0:27] + torch.where(m4.unsqueeze(1), p_disc, 0.0)
+
+    return out.masked_fill(~mask_t, -1e9)
+
+
 @torch.no_grad()
 def _batch_infer(
     model: TileSeqNet,
@@ -167,6 +263,7 @@ def _batch_infer(
     greedy: bool = False,
     priv_critic: PrivilegedCritic | None = None,
     priv_np: np.ndarray | None = None,
+    persona_np: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Run one batched forward pass; returns `(actions_int, logp_f32, value_f32)` on CPU.
 
@@ -188,6 +285,8 @@ def _batch_infer(
             out = model(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
             values = out.value.float()
     logits = out.policy_logits.float()
+    if persona_np is not None:
+        logits = _apply_gpu_archetype_logits(logits, tile_t, glob_t, mask_t, persona_np)
 
     log_probs = F.log_softmax(logits, dim=-1)
     if greedy:
@@ -294,7 +393,9 @@ def extract_oracle_targets_from_privileged(
     priv_t: torch.Tensor,
     tile_t: torch.Tensor,
     glob_t: torch.Tensor,
-) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    *,
+    include_qidu: bool = False,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
     """Reconstruct exact 4-head Oracle targets directly from GPU `(priv_t [B,144], tile_t [B,27,42], glob_t [B,48])`.
 
     Zero privileged leakage to Actor inputs: used strictly as training loss targets for `aux_*` heads.
@@ -321,6 +422,7 @@ def extract_oracle_targets_from_privileged(
 
     is_pure = priv_t[:, [136, 139, 142]] > 0.5
     o_pure = torch.zeros((bsz, 3, 3), dtype=torch.float32, device=dev)
+    o_qidu = torch.zeros((bsz, 3), dtype=torch.float32, device=dev)
     for rel_idx in range(3):
         hand_counts = priv_t[:, rel_idx * 27 : (rel_idx + 1) * 27]
         meld_vals = tile_t[:, :, 11 + rel_idx]
@@ -329,7 +431,18 @@ def extract_oracle_targets_from_privileged(
             has_suit = (hand_counts[:, s_lo:s_hi].sum(dim=-1) + meld_vals[:, s_lo:s_hi].sum(dim=-1)) > 1e-4
             o_pure[:, rel_idx, s_idx] = (is_pure[:, rel_idx] & has_suit).float()
 
-    return ph_t, (o_dealin, o_loc, o_tenpai, o_pure, o_active)
+        counts_int = torch.round(hand_counts * 4.0).long()
+        has_melds = meld_vals.abs().sum(dim=-1) > 1e-4
+        void_mask = (tile_t[:, :, 27 + rel_idx] > 0.5).long()
+        has_void = (counts_int * void_mask).sum(dim=-1) > 0
+        pair_slots = torch.div(counts_int, 2, rounding_mode="floor").sum(dim=-1)
+        o_qidu[:, rel_idx] = ((o_active[:, rel_idx] > 0.5) & (~has_melds) & (~has_void) & (pair_slots >= 5)).float()
+
+    if not include_qidu:
+        return ph_t, (o_dealin, o_loc, o_tenpai, o_pure, o_active)
+    z27 = torch.zeros((bsz, 27), dtype=torch.float32, device=dev)
+    neg1 = torch.full((bsz,), -1, dtype=torch.long, device=dev)
+    return ph_t, (o_dealin, o_loc, o_tenpai, o_pure, o_active, z27, z27, neg1, o_qidu)
 
 
 @torch.no_grad()
@@ -351,6 +464,7 @@ def _collect_paired_rollout_games(
     priv_critic: PrivilegedCritic | None = None,
     collect_priv: bool = False,
     rule_mix: list[tuple[RuleConfig, float]] | None = None,
+    archetype_prob: float = 0.0,
 ) -> tuple[dict[str, np.ndarray], dict, int]:
     """Mirrored same-deal paired rollouts in `RustVecEnv` for sharp variance-reduced PPO gradients."""
     learner.eval()
@@ -384,6 +498,7 @@ def _collect_paired_rollout_games(
     total_target = len(schedule)
     active_envs = min(num_envs, total_target)
     seat_is_learner = np.zeros((num_envs, 4), dtype=np.bool_)
+    env_opp_personas = np.zeros((num_envs, 4), dtype=np.int64)
     env_meta: list[tuple[int, int] | None] = [None] * num_envs
 
     cursor = 0
@@ -395,6 +510,8 @@ def _collect_paired_rollout_games(
             vec_env.reset_one(e, seed, dealer)
             env_meta[e] = (d, r_idx)
             seat_is_learner[e, :] = rot_patterns[r_idx]
+            for s in range(4):
+                env_opp_personas[e, s] = _seat_persona_id(seed, s, archetype_prob)
         else:
             env_meta[e] = None
 
@@ -536,6 +653,11 @@ def _collect_paired_rollout_games(
 
         o_idx = np.nonzero(~is_l)[0]
         if len(o_idx) > 0:
+            o_pers = (
+                np.array([env_opp_personas[env_ids[pos], actors[pos]] for pos in o_idx], dtype=np.int64)
+                if archetype_prob > 0.0
+                else None
+            )
             o_act, _, _ = _batch_infer(
                 opponent,
                 o_tile_np[o_idx],
@@ -547,6 +669,7 @@ def _collect_paired_rollout_games(
                 use_amp,
                 amp_dtype,
                 greedy=False,
+                persona_np=o_pers,
             )
             actions_all[o_idx] = o_act
 
@@ -596,6 +719,8 @@ def _collect_paired_rollout_games(
                     vec_env.reset_one(e, nseed, ndealer)
                     env_meta[e] = (nd, nr_idx)
                     seat_is_learner[e, :] = rot_patterns[nr_idx]
+                    for s in range(4):
+                        env_opp_personas[e, s] = _seat_persona_id(nseed, s, archetype_prob)
                 else:
                     env_meta[e] = None
 
@@ -666,6 +791,7 @@ def _collect_rollout_games(
     priv_critic: PrivilegedCritic | None = None,
     collect_priv: bool = False,
     rule_mix: list[tuple[RuleConfig, float]] | None = None,
+    archetype_prob: float = 0.0,
 ) -> tuple[dict[str, np.ndarray], dict, int]:
     """Run vectorized Rust games until `target_games` complete; return flat PPO batch."""
     learner.eval()
@@ -1105,6 +1231,18 @@ def main() -> None:
         default="",
         help="Optional mixed room rules during V8 PPO rollouts (e.g. '3:add_di:0.70,4:add_di:0.20,3:add_fan:0.10')",
     )
+    parser.add_argument(
+        "--archetype-prob",
+        type=float,
+        default=0.0,
+        help="Prob (0..1) that an opponent seat plays a GPU human archetype (flush/qidu/greed/pong) to break echo chamber",
+    )
+    parser.add_argument(
+        "--ema-decay",
+        type=float,
+        default=0.0,
+        help="Exponential moving average shadow weight decay (e.g. 0.995; 0 disables EMA)",
+    )
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--resume", action="store_true")
@@ -1128,6 +1266,7 @@ def main() -> None:
     (args.out / "reports").mkdir(parents=True, exist_ok=True)
 
     best_path = args.out / "best_v7_ppo.pt"
+    ema_path = args.out / "ema_v7_ppo.pt"
     state_path = args.out / "latest_v7_ppo_trainstate.pt"
     hist_path = args.out / "reports" / "v7_ppo_history.json"
 
@@ -1198,9 +1337,20 @@ def main() -> None:
     snapshot_paths: list[str] = []
     history: list[dict] = []
 
+    ema_learner: TileSeqNet | None = None
+    if 0.0 < args.ema_decay < 1.0:
+        ema_learner = copy.deepcopy(learner).to(device).eval()
+        for p in ema_learner.parameters():
+            p.requires_grad_(False)
+
     if args.resume and state_path.is_file():
         st = torch.load(state_path, map_location=device, weights_only=False)
         learner.load_state_dict(st["model_state_dict"])
+        if ema_learner is not None:
+            if st.get("ema_model_state_dict") is not None:
+                ema_learner.load_state_dict(st["ema_model_state_dict"])
+            else:
+                ema_learner.load_state_dict(st["model_state_dict"])
         optimizer.load_state_dict(st["optimizer_state_dict"])
         if priv_critic is not None and st.get("priv_critic_state_dict") is not None:
             priv_critic.load_state_dict(st["priv_critic_state_dict"])
@@ -1299,6 +1449,7 @@ def main() -> None:
                 priv_critic=priv_critic,
                 collect_priv=use_ppo_aux,
                 rule_mix=rule_mix,
+                archetype_prob=args.archetype_prob,
             )
         else:
             batch, r_stats, seed_cursor = _collect_rollout_games(
@@ -1423,7 +1574,10 @@ def main() -> None:
 
                     loss = pg_loss + args.vf_coef * vf_loss - args.ent_coef * ent + args.ref_kl_coef * ref_kl
                     if use_ppo_aux and out_aux is not None and priv_t is not None:
-                        ph_t, oracle_t = extract_oracle_targets_from_privileged(priv_t, tile_t, glob_t)
+                        want_qd = bool(getattr(learner.config, "enable_qidu_aux_head", False))
+                        ph_t, oracle_t = extract_oracle_targets_from_privileged(
+                            priv_t, tile_t, glob_t, include_qidu=want_qd
+                        )
                         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                             aux_loss, _ = _compute_aux_loss(
                                 out_aux,
@@ -1433,6 +1587,7 @@ def main() -> None:
                                 w_loc=0.6,
                                 w_tenpai=0.5,
                                 w_pure=0.5,
+                                w_qidu=0.5 if want_qd else 0.0,
                             )
                         loss = loss + args.ppo_aux_coef * aux_loss.float()
                         aux_losses.append(float(aux_loss.item()))
@@ -1460,13 +1615,20 @@ def main() -> None:
 
                 scaler.update()
 
+        if ema_learner is not None and not is_warmup:
+            with torch.no_grad():
+                d_ema = float(args.ema_decay)
+                for p_ema, p_cur in zip(ema_learner.parameters(), learner.parameters()):
+                    p_ema.mul_(d_ema).add_(p_cur, alpha=1.0 - d_ema)
+
         t_opt = time.time() - t_opt0
         gps = r_stats["games"] / max(1e-6, t_roll)
 
         eval_m = None
         if upd % args.eval_every == 0 or upd == args.updates:
+            cand_model = ema_learner if ema_learner is not None else learner
             eval_m = _evaluate_paired_vs_anchor(
-                learner=learner,
+                learner=cand_model,
                 anchor=anchor,
                 num_deals=args.eval_deals,
                 eval_envs=args.num_envs,
@@ -1476,9 +1638,12 @@ def main() -> None:
                 use_amp=use_amp,
                 amp_dtype=amp_dtype,
             )
+            if ema_learner is not None:
+                eval_m["source"] = "ema"
+                _save_policy_ckpt(ema_path, ema_learner, upd, eval_m)
             if eval_m["score_vs_sl"] > best_eval_score:
                 best_eval_score = eval_m["score_vs_sl"]
-                _save_policy_ckpt(best_path, learner, upd, eval_m)
+                _save_policy_ckpt(best_path, cand_model, upd, eval_m)
 
         if upd % args.snapshot_every == 0:
             sp = snap_dir / f"v7_ppo_upd_{upd:04d}.pt"
@@ -1536,6 +1701,8 @@ def main() -> None:
             state_payload["priv_critic_config"] = priv_critic.config.to_dict()
             state_payload["priv_critic_state_dict"] = priv_critic.state_dict()
             state_payload["priv_optimizer_state_dict"] = priv_optimizer.state_dict()
+        if ema_learner is not None:
+            state_payload["ema_model_state_dict"] = ema_learner.state_dict()
         torch.save(state_payload, tmp_st)
         os.replace(tmp_st, state_path)
         hist_path.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")

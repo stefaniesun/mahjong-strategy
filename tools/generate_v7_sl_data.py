@@ -188,6 +188,28 @@ def extract_oracle_labels(
     return dealin, tile_loc, opp_tenpai, opp_pure, opp_active
 
 
+def extract_qidu_oracle_labels(state, actor: int) -> np.ndarray:
+    """Extract exact Seven-Pairs (`>=5` pair-slots, 0 melds, 0 void tiles) ground-truth `[3]` uint8."""
+    opp_qidu = np.zeros((3,), dtype=np.uint8)
+    if state.phase != "play":
+        return opp_qidu
+    for rel_idx, offset in enumerate((1, 2, 3)):
+        opp = (actor + offset) % 4
+        if state.won[opp]:
+            continue
+        h = state.hands[opp]
+        if len(h.melds) > 0:
+            continue
+        void_suit = state.void_suits[opp]
+        void_idx = SUITS.index(void_suit) if void_suit is not None else None
+        if void_idx is not None and any(h.counts[void_idx * 9 + r] > 0 for r in range(9)):
+            continue
+        pair_slots = sum(int(c) // 2 for c in h.counts)
+        if pair_slots >= 5:
+            opp_qidu[rel_idx] = 1
+    return opp_qidu
+
+
 def extract_gen4_oracle_labels(
     state,
     actor: int,
@@ -276,7 +298,7 @@ def _init_worker(teacher_names: list[str]) -> None:
     from policies.tile_seq_policy import TileSeqPolicy
 
     if any(
-        n in ("v7_ppo", "v7_ppo_rand", "gen1_ppo", "human_flush", "human_qidu", "human_greed", "human_pong")
+        n in ("v7_ppo", "exact_v7_ppo", "v7_ppo_rand", "gen1_ppo", "human_flush", "human_qidu", "human_greed", "human_pong")
         or n.startswith("v7_ppo:")
         for n in teacher_names
     ):
@@ -297,6 +319,10 @@ def _init_worker(teacher_names: list[str]) -> None:
             _WORKER_TEACHERS[name] = _TeacherV1Policy()
         elif name == "v7_ppo":
             _WORKER_TEACHERS[name] = _get_shared_v7()
+        elif name == "exact_v7_ppo":
+            from policies.exact_endgame_arbiter import ExactEndgameNeuralPolicy
+
+            _WORKER_TEACHERS[name] = ExactEndgameNeuralPolicy(DEFAULT_V7_PPO, device="cpu")
         elif name == "v7_ppo_rand":
             _WORKER_TEACHERS[name] = TileSeqPolicy(DEFAULT_V7_PPO, device="cpu", stochastic=True, temperature=0.45)
         elif name in ("human_flush", "human_qidu", "human_greed", "human_pong"):
@@ -445,6 +471,7 @@ def _generate_shard(args: tuple) -> dict:
     oracle_active_list: list[np.ndarray] = []
     oracle_pong_trap_list: list[np.ndarray] = []
     oracle_big_dealin_list: list[np.ndarray] = []
+    oracle_qidu_list: list[np.ndarray] = []
     oracle_next_opp_list: list[int] = []
 
     rs_cache: dict[tuple, object] = {}
@@ -549,6 +576,7 @@ def _generate_shard(args: tuple) -> dict:
                     oracle_tenpai_list.append(o_tp)
                     oracle_pure_list.append(o_pure)
                     oracle_active_list.append(o_act)
+                    oracle_qidu_list.append(extract_qidu_oracle_labels(py_game.state, actor))
                     if with_gen4_oracle:
                         o_pt, o_bd = extract_gen4_oracle_labels(py_game.state, actor, cfg)
                         oracle_pong_trap_list.append(o_pt)
@@ -589,6 +617,7 @@ def _generate_shard(args: tuple) -> dict:
         arrays["oracle_opp_tenpai"] = np.stack(oracle_tenpai_list, axis=0) if n else np.zeros((0, 3), dtype=np.uint8)
         arrays["oracle_opp_pure"] = np.stack(oracle_pure_list, axis=0) if n else np.zeros((0, 3, 3), dtype=np.uint8)
         arrays["oracle_opp_active"] = np.stack(oracle_active_list, axis=0) if n else np.zeros((0, 3), dtype=np.uint8)
+        arrays["oracle_opp_qidu"] = np.stack(oracle_qidu_list, axis=0) if n else np.zeros((0, 3), dtype=np.uint8)
         if with_gen4_oracle:
             arrays["oracle_pong_trap"] = np.stack(oracle_pong_trap_list, axis=0) if n else np.zeros((0, V7_NUM_TILES), dtype=np.uint8)
             arrays["oracle_big_dealin"] = np.stack(oracle_big_dealin_list, axis=0) if n else np.zeros((0, V7_NUM_TILES), dtype=np.uint8)

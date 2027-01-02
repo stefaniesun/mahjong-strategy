@@ -35,7 +35,11 @@ from engine.config import active_rule_config
 from engine.game import Game
 from play.session import next_actor
 from policies.tile_seq_policy import encode_v7_from_game, encode_v8_from_game, load_tile_seq_model
-from tools.generate_v7_sl_data import extract_gen4_oracle_labels, extract_oracle_labels
+from tools.generate_v7_sl_data import (
+    extract_gen4_oracle_labels,
+    extract_oracle_labels,
+    extract_qidu_oracle_labels,
+)
 
 
 def _public_events(events: list[dict], kong_income: dict | None = None) -> list[PublicEvent]:
@@ -111,8 +115,11 @@ def evaluate_beliefs(
     bots = [AssistantPolicy(stochastic=False) for _ in range(4)]
 
     has_gen4 = bool(getattr(model.config, "enable_gen4_aux_heads", False))
-    keys = ("dealin", "wall_all", "wall_dead_iso", "tenpai", "pure") + (
-        ("pong_trap", "big_dealin") if has_gen4 else ()
+    has_qidu = bool(getattr(model.config, "enable_qidu_aux_head", False))
+    keys = (
+        ("dealin", "wall_all", "wall_dead_iso", "tenpai", "pure")
+        + (("pong_trap", "big_dealin") if has_gen4 else ())
+        + (("qidu",) if has_qidu else ())
     )
     nn_acc = {k: _Accum() for k in keys}
     dc_acc = {k: _Accum() for k in keys}
@@ -132,6 +139,7 @@ def evaluate_beliefs(
             if st.phase == "play" and actor == 0 and st.pending_discard is None and st.pending_rob_kong is None and len(legal) > 1:
                 o_dealin, o_loc, o_tenpai, o_pure, o_active = extract_oracle_labels(st, actor)
                 o_pt, o_bd = extract_gen4_oracle_labels(st, actor, cfg) if has_gen4 else (None, None)
+                o_qd = extract_qidu_oracle_labels(st, actor) if has_qidu else None
 
                 # 1) Neural predictions (pure public v7/v8 tensors matching checkpoint schema)
                 enc_fn = encode_v8_from_game if model.config.is_v8 else encode_v7_from_game
@@ -148,6 +156,7 @@ def evaluate_beliefs(
                 nn_pure = bel["opp_pure_prob"][0].cpu().numpy()
                 nn_pt = bel["pong_trap_prob"][0].cpu().numpy() if has_gen4 and "pong_trap_prob" in bel else None
                 nn_bd = bel["big_dealin_prob"][0].cpu().numpy() if has_gen4 and "big_dealin_prob" in bel else None
+                nn_qd = bel["opp_qidu_prob"][0].cpu().numpy() if has_qidu and "opp_qidu_prob" in bel else None
 
                 # 2) decision_core predictions (exact same public snapshot)
                 uniq = list(dict.fromkeys(legal))
@@ -205,6 +214,9 @@ def evaluate_beliefs(
                         for s_idx in range(3):
                             nn_acc["pure"].add(float(nn_pure[rel_idx, s_idx]), float(o_pure[rel_idx, s_idx]))
                             dc_acc["pure"].add(float(h_b.pure_suit[s_idx]), float(o_pure[rel_idx, s_idx]))
+                        if has_qidu and nn_qd is not None and o_qd is not None:
+                            nn_acc["qidu"].add(float(nn_qd[rel_idx]), float(o_qd[rel_idx]))
+                            dc_acc["qidu"].add(float(h_b.seven_pairs), float(o_qd[rel_idx]))
 
             act = bots[actor].choose_from_game(st, rec, actor, legal)
             rec.step(actor, act)

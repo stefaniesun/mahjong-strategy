@@ -57,6 +57,10 @@ class TileSeqAuxOutput(NamedTuple):
     pong_trap_logits: torch.Tensor | None = None
     big_dealin_logits: torch.Tensor | None = None
     next_opp_logits: torch.Tensor | None = None
+    opp_qidu_logits: torch.Tensor | None = None
+
+
+V9_BELIEF_FB_DIM = 22  # 7 per-tile probs (dealin, big_dealin, pong_trap, loc4) + 15 opp probs (tenpai3, pure9, qidu3)
 
 
 @dataclass(frozen=True)
@@ -78,6 +82,8 @@ class TileSeqNetConfig:
     enable_cross_attn: bool = False
     enable_gen4_aux_heads: bool = False
     enable_next_opp_head: bool = False
+    enable_qidu_aux_head: bool = False
+    enable_belief_feedback: bool = False
 
     @property
     def is_v8(self) -> bool:
@@ -262,6 +268,10 @@ class TileSeqNet(nn.Module):
                 self.aux_next_opp_discard_head = None
                 self.aux_next_opp_claim_head = None
                 self.aux_next_opp_win_head = None
+            if c.enable_qidu_aux_head:
+                self.aux_opp_qidu_head = nn.Linear(c.d_model * 2, 3)      # [B, 3] P(opp rel 1..3 >=5 pairs 0-meld)
+            else:
+                self.aux_opp_qidu_head = None
         else:
             self.aux_dealin_head = None
             self.aux_tile_loc_head = None
@@ -272,6 +282,29 @@ class TileSeqNet(nn.Module):
             self.aux_next_opp_discard_head = None
             self.aux_next_opp_claim_head = None
             self.aux_next_opp_win_head = None
+            self.aux_opp_qidu_head = None
+
+        # 7. Gen5 Explicit Eye-to-Hand Belief-Feedback Loop (Flamingo tanh(0) gated residual)
+        if c.enable_aux_heads and c.enable_belief_feedback:
+            self.belief_tile_mlp = nn.Sequential(
+                nn.Linear(V9_BELIEF_FB_DIM, c.d_model // 2),
+                nn.LayerNorm(c.d_model // 2),
+                nn.GELU(),
+                nn.Linear(c.d_model // 2, c.d_model),
+            )
+            self.belief_tile_gate = nn.Parameter(torch.zeros(1))
+            self.belief_glob_mlp = nn.Sequential(
+                nn.Linear(V9_BELIEF_FB_DIM, c.d_model),
+                nn.LayerNorm(c.d_model),
+                nn.GELU(),
+                nn.Linear(c.d_model, c.d_model * 2),
+            )
+            self.belief_glob_gate = nn.Parameter(torch.zeros(1))
+        else:
+            self.belief_tile_mlp = None
+            self.belief_tile_gate = None
+            self.belief_glob_mlp = None
+            self.belief_glob_gate = None
 
     def _encode_sequence_full(
         self, seq_tiles: torch.Tensor, seq_meta: torch.Tensor
@@ -372,6 +405,92 @@ class TileSeqNet(nn.Module):
         value = self.value_head(g).squeeze(-1)
         return policy_logits, value
 
+    def _compute_aux_logits(
+        self, h: torch.Tensor, g: torch.Tensor
+    ) -> tuple[
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        if self.aux_dealin_head is None:
+            return None, None, None, None, None, None, None, None
+        bsz = h.shape[0]
+        dealin_logits = self.aux_dealin_head(h).squeeze(-1)
+        tile_loc_logits = self.aux_tile_loc_head(h)
+        opp_tenpai_logits = self.aux_opp_tenpai_head(g)
+        opp_pure_logits = self.aux_opp_pure_head(g).view(bsz, 3, 3)
+        pong_trap_logits = self.aux_pong_trap_head(h).squeeze(-1) if self.aux_pong_trap_head is not None else None
+        big_dealin_logits = self.aux_big_dealin_head(h).squeeze(-1) if self.aux_big_dealin_head is not None else None
+        next_opp_logits = (
+            torch.cat(
+                [
+                    self.aux_next_opp_discard_head(h).squeeze(-1),
+                    self.aux_next_opp_claim_head(h).squeeze(-1),
+                    self.aux_next_opp_win_head(g),
+                ],
+                dim=-1,
+            )
+            if self.aux_next_opp_discard_head is not None
+            else None
+        )
+        opp_qidu_logits = self.aux_opp_qidu_head(g) if self.aux_opp_qidu_head is not None else None
+        return (
+            dealin_logits,
+            tile_loc_logits,
+            opp_tenpai_logits,
+            opp_pure_logits,
+            pong_trap_logits,
+            big_dealin_logits,
+            next_opp_logits,
+            opp_qidu_logits,
+        )
+
+    def _apply_belief_feedback(
+        self,
+        h: torch.Tensor,
+        g: torch.Tensor,
+        aux_logits: tuple[torch.Tensor | None, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.belief_tile_mlp is None or aux_logits[0] is None:
+            return h, g
+        (
+            dealin_l,
+            loc_l,
+            tenpai_l,
+            pure_l,
+            pong_l,
+            big_l,
+            _next_l,
+            qidu_l,
+        ) = aux_logits
+        bsz = h.shape[0]
+        dt = h.dtype
+        dev = h.device
+        with torch.no_grad():
+            p_dealin = torch.sigmoid(dealin_l).unsqueeze(-1)
+            p_big = torch.sigmoid(big_l).unsqueeze(-1) if big_l is not None else torch.zeros((bsz, V7_NUM_TILES, 1), dtype=dt, device=dev)
+            p_pong = torch.sigmoid(pong_l).unsqueeze(-1) if pong_l is not None else torch.zeros((bsz, V7_NUM_TILES, 1), dtype=dt, device=dev)
+            p_loc = torch.softmax(loc_l, dim=-1)
+            tile_probs = torch.cat([p_dealin, p_big, p_pong, p_loc], dim=-1).to(dt)  # [B, 27, 7]
+
+            p_tenpai = torch.sigmoid(tenpai_l)                                        # [B, 3]
+            p_pure = torch.sigmoid(pure_l).reshape(bsz, 9)                            # [B, 9]
+            p_qidu = torch.sigmoid(qidu_l) if qidu_l is not None else torch.zeros((bsz, 3), dtype=dt, device=dev)
+            opp_probs = torch.cat([p_tenpai, p_pure, p_qidu], dim=-1).to(dt)          # [B, 15]
+
+            opp_broad = opp_probs.unsqueeze(1).expand(-1, V7_NUM_TILES, -1)
+            tile_fb = torch.cat([tile_probs, opp_broad], dim=-1)                      # [B, 27, 22]
+            glob_fb = torch.cat([tile_probs.max(dim=1).values, opp_probs], dim=-1)    # [B, 22]
+
+        h_act = h + torch.tanh(self.belief_tile_gate) * self.belief_tile_mlp(tile_fb)
+        g_act = g + torch.tanh(self.belief_glob_gate) * self.belief_glob_mlp(glob_fb)
+        return h_act, g_act
+
     def forward(
         self,
         tile_obs: torch.Tensor,
@@ -381,6 +500,9 @@ class TileSeqNet(nn.Module):
         legal_mask: torch.Tensor | None = None,
     ) -> TileSeqOutput:
         h, g = self._encode_backbone(tile_obs, global_obs, seq_tiles, seq_meta)
+        if self.belief_tile_mlp is not None:
+            aux = self._compute_aux_logits(h, g)
+            h, g = self._apply_belief_feedback(h, g, aux)
         policy_logits, value = self._policy_and_value(h, g, legal_mask=legal_mask)
         return TileSeqOutput(policy_logits=policy_logits, value=value)
 
@@ -394,6 +516,9 @@ class TileSeqNet(nn.Module):
     ) -> tuple[TileSeqOutput, torch.Tensor]:
         """Single forward pass returning `(TileSeqOutput, pooled_g [B, 2*d_model])` for Asymmetric Critic."""
         h, g = self._encode_backbone(tile_obs, global_obs, seq_tiles, seq_meta)
+        if self.belief_tile_mlp is not None:
+            aux = self._compute_aux_logits(h, g)
+            h, g = self._apply_belief_feedback(h, g, aux)
         policy_logits, value = self._policy_and_value(h, g, legal_mask=legal_mask)
         return TileSeqOutput(policy_logits=policy_logits, value=value), g
 
@@ -407,37 +532,23 @@ class TileSeqNet(nn.Module):
     ) -> tuple[TileSeqAuxOutput, torch.Tensor]:
         """Single pass returning `(TileSeqAuxOutput, pooled_g)` for joint Asymmetric Critic + Online Oracle PPO."""
         h, g = self._encode_backbone(tile_obs, global_obs, seq_tiles, seq_meta)
-        policy_logits, value = self._policy_and_value(h, g, legal_mask=legal_mask)
-        if self.aux_dealin_head is None:
-            return TileSeqAuxOutput(policy_logits, value, None, None, None, None), g
-        bsz = h.shape[0]
-        pong_trap_logits = self.aux_pong_trap_head(h).squeeze(-1) if self.aux_pong_trap_head is not None else None
-        big_dealin_logits = self.aux_big_dealin_head(h).squeeze(-1) if self.aux_big_dealin_head is not None else None
-        next_opp_logits = (
-            torch.cat(
-                [
-                    self.aux_next_opp_discard_head(h).squeeze(-1),
-                    self.aux_next_opp_claim_head(h).squeeze(-1),
-                    self.aux_next_opp_win_head(g),
-                ],
-                dim=-1,
-            )
-            if self.aux_next_opp_discard_head is not None
-            else None
-        )
+        aux = self._compute_aux_logits(h, g)
+        h_act, g_act = self._apply_belief_feedback(h, g, aux)
+        policy_logits, value = self._policy_and_value(h_act, g_act, legal_mask=legal_mask)
         return (
             TileSeqAuxOutput(
                 policy_logits=policy_logits,
                 value=value,
-                dealin_logits=self.aux_dealin_head(h).squeeze(-1),
-                tile_loc_logits=self.aux_tile_loc_head(h),
-                opp_tenpai_logits=self.aux_opp_tenpai_head(g),
-                opp_pure_logits=self.aux_opp_pure_head(g).view(bsz, 3, 3),
-                pong_trap_logits=pong_trap_logits,
-                big_dealin_logits=big_dealin_logits,
-                next_opp_logits=next_opp_logits,
+                dealin_logits=aux[0],
+                tile_loc_logits=aux[1],
+                opp_tenpai_logits=aux[2],
+                opp_pure_logits=aux[3],
+                pong_trap_logits=aux[4],
+                big_dealin_logits=aux[5],
+                next_opp_logits=aux[6],
+                opp_qidu_logits=aux[7],
             ),
-            g,
+            g_act,
         )
 
     def forward_with_aux(
@@ -448,40 +559,10 @@ class TileSeqNet(nn.Module):
         seq_meta: torch.Tensor,
         legal_mask: torch.Tensor | None = None,
     ) -> TileSeqAuxOutput:
-        h, g = self._encode_backbone(tile_obs, global_obs, seq_tiles, seq_meta)
-        policy_logits, value = self._policy_and_value(h, g, legal_mask=legal_mask)
-        if self.aux_dealin_head is None:
-            return TileSeqAuxOutput(policy_logits, value, None, None, None, None)
-        bsz = h.shape[0]
-        dealin_logits = self.aux_dealin_head(h).squeeze(-1)                    # [B, 27]
-        tile_loc_logits = self.aux_tile_loc_head(h)                            # [B, 27, 4]
-        opp_tenpai_logits = self.aux_opp_tenpai_head(g)                        # [B, 3]
-        opp_pure_logits = self.aux_opp_pure_head(g).view(bsz, 3, 3)            # [B, 3, 3]
-        pong_trap_logits = self.aux_pong_trap_head(h).squeeze(-1) if self.aux_pong_trap_head is not None else None
-        big_dealin_logits = self.aux_big_dealin_head(h).squeeze(-1) if self.aux_big_dealin_head is not None else None
-        next_opp_logits = (
-            torch.cat(
-                [
-                    self.aux_next_opp_discard_head(h).squeeze(-1),
-                    self.aux_next_opp_claim_head(h).squeeze(-1),
-                    self.aux_next_opp_win_head(g),
-                ],
-                dim=-1,
-            )
-            if self.aux_next_opp_discard_head is not None
-            else None
+        out, _ = self.forward_with_features_and_aux(
+            tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask
         )
-        return TileSeqAuxOutput(
-            policy_logits=policy_logits,
-            value=value,
-            dealin_logits=dealin_logits,
-            tile_loc_logits=tile_loc_logits,
-            opp_tenpai_logits=opp_tenpai_logits,
-            opp_pure_logits=opp_pure_logits,
-            pong_trap_logits=pong_trap_logits,
-            big_dealin_logits=big_dealin_logits,
-            next_opp_logits=next_opp_logits,
-        )
+        return out
 
     @torch.no_grad()
     def predict_beliefs(
@@ -507,6 +588,8 @@ class TileSeqNet(nn.Module):
             res["big_dealin_prob"] = torch.sigmoid(out.big_dealin_logits)
         if out.next_opp_logits is not None:
             res["next_opp_prob"] = torch.softmax(out.next_opp_logits, dim=-1)
+        if out.opp_qidu_logits is not None:
+            res["opp_qidu_prob"] = torch.sigmoid(out.opp_qidu_logits)
         return res
 
 

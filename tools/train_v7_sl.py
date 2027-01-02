@@ -94,6 +94,8 @@ def _load_shard(path: Path) -> dict[str, np.ndarray]:
                 out["oracle_big_dealin"] = data["oracle_big_dealin"]
             if "oracle_next_opp_act" in data.files:
                 out["oracle_next_opp_act"] = data["oracle_next_opp_act"]
+            if "oracle_opp_qidu" in data.files:
+                out["oracle_opp_qidu"] = data["oracle_opp_qidu"]
         return out
 
 
@@ -106,6 +108,7 @@ def _shard_schema(path: Path) -> dict:
             "has_oracle": "oracle_dealin" in data.files,
             "has_gen4_oracle": "oracle_pong_trap" in data.files and "oracle_big_dealin" in data.files,
             "has_next_opp": "oracle_next_opp_act" in data.files,
+            "has_qidu_oracle": "oracle_opp_qidu" in data.files,
         }
 
 
@@ -147,6 +150,10 @@ def _iter_shard_batches(
                 items.append(torch.zeros((len(sl), 27), dtype=torch.float32))
             if "oracle_next_opp_act" in shard:
                 items.append(torch.from_numpy(shard["oracle_next_opp_act"][sl].astype(np.int64)))
+            else:
+                items.append(torch.full((len(sl),), -1, dtype=torch.int64))
+            if "oracle_opp_qidu" in shard:
+                items.append(torch.from_numpy(shard["oracle_opp_qidu"][sl].astype(np.float32)))
             oracle_batch = tuple(items)
         yield (
             torch.from_numpy(shard["tile_obs"][sl].astype(np.float32)),
@@ -174,10 +181,12 @@ def _compute_aux_loss(
     w_pong_trap: float = 0.0,
     w_big_dealin: float = 0.0,
     w_next_opp: float = 0.0,
+    w_qidu: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     o_dealin, o_loc, o_tenpai, o_pure, o_active = oracle_tensors[:5]
     has_gen4 = len(oracle_tensors) >= 7
     has_next_opp = len(oracle_tensors) >= 8
+    has_qidu = len(oracle_tensors) >= 9
     zero = out.policy_logits.new_zeros(())
     play_mask = ph_t >= 2
     discard_mask = ph_t == 2
@@ -252,6 +261,15 @@ def _compute_aux_loss(
         )
         aux_total = aux_total + w_next_opp * l_no
         parts["next_opp"] = float(l_no.item())
+    if has_qidu and getattr(out, "opp_qidu_logits", None) is not None and w_qidu > 0.0:
+        o_qd = oracle_tensors[8]
+        l_qd = (
+            F.binary_cross_entropy_with_logits(out.opp_qidu_logits[act_mask], o_qd[act_mask])
+            if act_mask.any()
+            else zero
+        )
+        aux_total = aux_total + w_qidu * l_qd
+        parts["qidu"] = float(l_qd.item())
 
     return aux_total, parts
 
@@ -273,6 +291,7 @@ def _evaluate(
     w_pong_trap: float = 0.0,
     w_big_dealin: float = 0.0,
     w_next_opp: float = 0.0,
+    w_qidu: float = 0.0,
 ) -> dict:
     model.eval()
     rng = np.random.default_rng(0)
@@ -301,6 +320,8 @@ def _evaluate(
     pong_trap_brier = 0.0
     big_dealin_n = 0
     big_dealin_brier = 0.0
+    qidu_n = 0
+    qidu_brier = 0.0
     next_opp_n = 0
     next_opp_correct = 0
     use_aux = bool(model.config.enable_aux_heads and aux_weight > 0.0)
@@ -330,6 +351,7 @@ def _evaluate(
                         out, ph_t, oracle_t,
                         w_dealin=w_dealin, w_loc=w_loc, w_tenpai=w_tenpai, w_pure=w_pure,
                         w_pong_trap=w_pong_trap, w_big_dealin=w_big_dealin, w_next_opp=w_next_opp,
+                        w_qidu=w_qidu,
                     )
                     loss = ploss + value_weight * vloss + aux_weight * auxloss
                 else:
@@ -404,6 +426,11 @@ def _evaluate(
                     yp = o_pure[pure_mask].float()
                     pure_n += int(yp.numel())
                     pure_brier += float(((pp - yp) ** 2).sum().item())
+                    if len(oracle_t) >= 9 and out.opp_qidu_logits is not None and w_qidu > 0.0:
+                        pqd = torch.sigmoid(out.opp_qidu_logits[act_mask].float())
+                        yqd = oracle_t[8][act_mask].float()
+                        qidu_n += int(yqd.numel())
+                        qidu_brier += float(((pqd - yqd) ** 2).sum().item())
 
     denom = max(1, total_n)
     phase_acc = {
@@ -430,6 +457,7 @@ def _evaluate(
             "pure_brier": round(pure_brier / max(1, pure_n), 5) if pure_n else None,
             "pong_trap_brier": round(pong_trap_brier / max(1, pong_trap_n), 5) if pong_trap_n else None,
             "big_dealin_brier": round(big_dealin_brier / max(1, big_dealin_n), 5) if big_dealin_n else None,
+            "qidu_brier": round(qidu_brier / max(1, qidu_n), 5) if qidu_n else None,
             "next_opp_acc": round(next_opp_correct / max(1, next_opp_n), 4) if next_opp_n else None,
         }
     return res
@@ -471,6 +499,7 @@ def main() -> None:
     parser.add_argument("--w-pong-trap", type=float, default=0.5)
     parser.add_argument("--w-big-dealin", type=float, default=0.8)
     parser.add_argument("--w-next-opp", type=float, default=0.35)
+    parser.add_argument("--w-qidu", type=float, default=0.5)
     parser.add_argument(
         "--enable-gen4-aux",
         action="store_true",
@@ -480,6 +509,16 @@ def main() -> None:
         "--enable-next-opp",
         action="store_true",
         help="Enable V8 GPT-style next-opponent-action prediction head (55 classes); requires v8 shards",
+    )
+    parser.add_argument(
+        "--enable-qidu-aux",
+        action="store_true",
+        help="Enable Gen5 7th Oracle head (opponent Seven-Pairs >=5 pairs 0-meld); requires shards with oracle_opp_qidu",
+    )
+    parser.add_argument(
+        "--enable-belief-feedback",
+        action="store_true",
+        help="Enable Gen5 explicit eye-to-hand Belief-Feedback policy loop (Flamingo tanh(0) gated residual)",
     )
     parser.add_argument("--label-smoothing", type=float, default=0.0)
     parser.add_argument("--grad-clip", type=float, default=1.0)
@@ -536,10 +575,14 @@ def main() -> None:
     enable_aux = bool(has_oracle and args.aux_weight > 0.0)
     enable_gen4_aux = bool(enable_aux and args.enable_gen4_aux)
     enable_next_opp = bool(enable_aux and args.enable_next_opp)
+    enable_qidu_aux = bool(enable_aux and args.enable_qidu_aux)
+    enable_belief_fb = bool(enable_aux and args.enable_belief_feedback)
     if enable_gen4_aux and not schema["has_gen4_oracle"]:
         raise ValueError("--enable-gen4-aux requires shards generated with --with-gen4-oracle")
     if enable_next_opp and not schema["has_next_opp"]:
         raise ValueError("--enable-next-opp requires v8 shards containing oracle_next_opp_act")
+    if enable_qidu_aux and not schema["has_qidu_oracle"]:
+        raise ValueError("--enable-qidu-aux requires shards containing oracle_opp_qidu")
     cfg = TileSeqNetConfig(
         global_dim=schema["global_dim"],
         seq_len=schema["seq_len"],
@@ -554,6 +597,8 @@ def main() -> None:
         enable_cross_attn=args.enable_cross_attn,
         enable_gen4_aux_heads=enable_gen4_aux,
         enable_next_opp_head=enable_next_opp,
+        enable_qidu_aux_head=enable_qidu_aux,
+        enable_belief_feedback=enable_belief_fb,
     )
     model = TileSeqNet(cfg).to(device)
     if args.init_weights is not None and not (args.resume and state_path.is_file()):
@@ -654,6 +699,7 @@ def main() -> None:
                             w_pong_trap=args.w_pong_trap if enable_gen4_aux else 0.0,
                             w_big_dealin=args.w_big_dealin if enable_gen4_aux else 0.0,
                             w_next_opp=args.w_next_opp if enable_next_opp else 0.0,
+                            w_qidu=args.w_qidu if enable_qidu_aux else 0.0,
                         )
                         loss = ploss + args.value_weight * vloss + args.aux_weight * auxloss
                     else:
@@ -702,6 +748,7 @@ def main() -> None:
             w_pong_trap=args.w_pong_trap if enable_gen4_aux else 0.0,
             w_big_dealin=args.w_big_dealin if enable_gen4_aux else 0.0,
             w_next_opp=args.w_next_opp if enable_next_opp else 0.0,
+            w_qidu=args.w_qidu if enable_qidu_aux else 0.0,
         )
         elapsed = time.time() - t0
         tr_acc = tr_correct / max(1, tr_n)
@@ -754,6 +801,8 @@ def main() -> None:
             g4_str = ""
             if om.get("pong_trap_brier") is not None and om.get("big_dealin_brier") is not None:
                 g4_str += f" ptBr={om['pong_trap_brier']:.4f} bdBr={om['big_dealin_brier']:.4f}"
+            if om.get("qidu_brier") is not None:
+                g4_str += f" qdBr={om['qidu_brier']:.4f}"
             if om.get("next_opp_acc") is not None:
                 g4_str += f" noAcc={om['next_opp_acc']:.3f}"
             aux_str = (

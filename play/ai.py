@@ -11,9 +11,14 @@ from policies.rule_policy import RulePolicy
 
 ROOT = Path(__file__).resolve().parents[1]
 S4_POLICY = ROOT / "training_artifacts" / "S4" / "v5_20260718_encoder_v4" / "checkpoints" / "policy_s4.pt"
+_V9_GEN5_PPO = ROOT / "training_artifacts" / "v9_gen5_closed_loop" / "best_v7_ppo.pt"
 _V8_GEN4_PPO = ROOT / "training_artifacts" / "v8_gen4_multirule" / "best_v7_ppo.pt"
 _V7_GEN3_PPO = ROOT / "training_artifacts" / "v7_gen3_cross_attn" / "best_v7_ppo.pt"
-DEFAULT_V7_PPO = _V8_GEN4_PPO if _V8_GEN4_PPO.is_file() else _V7_GEN3_PPO
+DEFAULT_V7_PPO = (
+    _V9_GEN5_PPO
+    if _V9_GEN5_PPO.is_file()
+    else (_V8_GEN4_PPO if _V8_GEN4_PPO.is_file() else _V7_GEN3_PPO)
+)
 
 # 仅保留万局实测头部强策略(完全剔除 s3_rule / s3_plus / s4_v5 / v2 等弱策略)
 TOP_MIX_ROSTER: tuple[tuple[str, bool, str], ...] = (
@@ -84,6 +89,16 @@ def load_ai(kind: str, checkpoint: Path | None = None, s4_policy: Path = S4_POLI
         pol = TileSeqPolicy(path, device="cpu", stochastic=False)
         upd = pol.meta.get("update")
         tag = f"v7 PPO ({upd}轮自博弈)" if upd else f"v7 PPO ({path.stem})"
+        return pol, tag
+    if kind == "exact_v7_ppo":
+        from policies.exact_endgame_arbiter import ExactEndgameNeuralPolicy
+
+        path = checkpoint or DEFAULT_V7_PPO
+        if not path.is_file():
+            raise FileNotFoundError(f"未找到神经权重文件: {path}")
+        pol = ExactEndgameNeuralPolicy(path, device="cpu")
+        upd = pol.meta.get("update")
+        tag = f"神经冠军+尾局精确仲裁 ({upd}轮)" if upd else "神经冠军+尾局精确仲裁"
         return pol, tag
     if kind == "v7_ppo_rand":
         from policies.tile_seq_policy import TileSeqPolicy
