@@ -108,6 +108,8 @@ def _load_shard(path: Path) -> dict[str, np.ndarray]:
                 out["oracle_opp_pong_trap"] = data["oracle_opp_pong_trap"]
                 out["oracle_opp_shanten"] = data["oracle_opp_shanten"]
                 out["oracle_opp_fan"] = data["oracle_opp_fan"]
+                if "oracle_opp_dealin_pay" in data.files:
+                    out["oracle_opp_dealin_pay"] = data["oracle_opp_dealin_pay"]
         return out
 
 
@@ -177,6 +179,8 @@ def _iter_shard_batches(
                 items.append(torch.from_numpy(shard["oracle_opp_pong_trap"][sl].astype(np.float32)))
                 items.append(torch.from_numpy(shard["oracle_opp_shanten"][sl].astype(np.int64)))
                 items.append(torch.from_numpy(shard["oracle_opp_fan"][sl].astype(np.int64)))
+                if "oracle_opp_dealin_pay" in shard:
+                    items.append(torch.from_numpy(shard["oracle_opp_dealin_pay"][sl].astype(np.float32)))
             oracle_batch = tuple(items)
         opp_b = torch.from_numpy(shard["opp_obs"][sl].astype(np.float32)) if "opp_obs" in shard else None
         yield (
@@ -231,6 +235,7 @@ def _compute_aux_loss(
     w_gen6_opp_pong: float = 0.0,
     w_gen6_shanten: float = 0.0,
     w_gen6_fan: float = 0.0,
+    w_gen6_pay: float = 0.0,
     stage_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     o_dealin, o_loc, o_tenpai, o_pure, o_active = oracle_tensors[:5]
@@ -395,6 +400,22 @@ def _compute_aux_loss(
             aux_total = aux_total + w_gen6_fan * l_fn
             parts["opp_fan"] = float(l_fn.item())
 
+        if (
+            len(oracle_tensors) >= 15
+            and w_gen6_pay > 0.0
+            and getattr(out, "opp_dealin_pay", None) is not None
+        ):
+            o_pay = oracle_tensors[14].float()
+            pay_mask = disc_3x27 & (o_od > 0.5) & (o_pay > 0.0)
+            if pay_mask.any():
+                l_pay = _wmean(
+                    F.smooth_l1_loss(out.opp_dealin_pay.float(), o_pay, reduction="none"),
+                    pay_mask,
+                    sw_3x27,
+                )
+                aux_total = aux_total + w_gen6_pay * l_pay
+                parts["opp_pay"] = float(l_pay.item())
+
     return aux_total, parts
 
 
@@ -438,6 +459,7 @@ def _evaluate(
     w_gen6_opp_pong: float = 0.0,
     w_gen6_shanten: float = 0.0,
     w_gen6_fan: float = 0.0,
+    w_gen6_pay: float = 0.0,
 ) -> dict:
     model.eval()
     rng = np.random.default_rng(0)
@@ -515,6 +537,7 @@ def _evaluate(
                         w_qidu=w_qidu,
                         w_gen6_hand=w_gen6_hand, w_gen6_opp_dealin=w_gen6_opp_dealin,
                         w_gen6_opp_pong=w_gen6_opp_pong, w_gen6_shanten=w_gen6_shanten, w_gen6_fan=w_gen6_fan,
+                        w_gen6_pay=w_gen6_pay,
                     )
                     loss = ploss + value_weight * vloss + aux_weight * auxloss
                 else:
@@ -728,6 +751,7 @@ def main() -> None:
     parser.add_argument("--w-gen6-opp-pong", type=float, default=0.5)
     parser.add_argument("--w-gen6-shanten", type=float, default=0.6)
     parser.add_argument("--w-gen6-fan", type=float, default=0.4)
+    parser.add_argument("--w-gen6-pay", type=float, default=0.5)
     parser.add_argument(
         "--override-loss-weight",
         type=float,
@@ -990,6 +1014,7 @@ def main() -> None:
                             w_gen6_opp_pong=args.w_gen6_opp_pong if enable_gen6_beliefs else 0.0,
                             w_gen6_shanten=args.w_gen6_shanten if enable_gen6_beliefs else 0.0,
                             w_gen6_fan=args.w_gen6_fan if enable_gen6_beliefs else 0.0,
+                            w_gen6_pay=args.w_gen6_pay if enable_gen6_beliefs else 0.0,
                             stage_weights=sw_t,
                         )
                         loss = ploss + args.value_weight * vloss + args.aux_weight * auxloss
@@ -1051,6 +1076,7 @@ def main() -> None:
             w_gen6_opp_pong=args.w_gen6_opp_pong if enable_gen6_beliefs else 0.0,
             w_gen6_shanten=args.w_gen6_shanten if enable_gen6_beliefs else 0.0,
             w_gen6_fan=args.w_gen6_fan if enable_gen6_beliefs else 0.0,
+            w_gen6_pay=args.w_gen6_pay if enable_gen6_beliefs else 0.0,
         )
         elapsed = time.time() - t0
         tr_acc = tr_correct / max(1, tr_n)

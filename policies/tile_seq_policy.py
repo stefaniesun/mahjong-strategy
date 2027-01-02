@@ -545,6 +545,74 @@ def _analyze_v9_public_timeline(state, recorder, viewer: int) -> dict:
     }
 
 
+def compute_v9_physical_accounting(state, viewer: int) -> tuple[list[int], list[int], list[int]]:
+    """Exact 108-tile physical conservation accounting for `encoder.v9` (100% leak-free).
+
+    Separates physical tiles into:
+    - `pub_visible[27]`: viewer's own concealed hand + all 4 melds + all 4 rivers
+      + each non-viewer self-draw winning tile (+1 once)
+      + active pending rob-kong tile if kong_player != viewer (+1 once)
+      + each unique resolved rob-kong `(from_player, tile)` (+1 once across multi-robbers).
+      Discard wins (incl. multi-ron) are already counted once in `rivers[discarder]`.
+    - `opp_public_in_hand[4]`: count of publicly-known tiles still stored inside `hands[p]`
+      (1 for non-viewer self-draw winner, 1 for non-viewer pending rob-kong player).
+    - `public_in_hand_tile[4]`: tile index (`-1` if none) corresponding to `opp_public_in_hand[p]`.
+      Used by v9 Oracle label extraction to subtract the exact already-public tile from unknown labels.
+    """
+    pub_visible = [0] * V7_NUM_TILES
+    viewer_counts = state.hands[viewer].counts
+    for t in range(V7_NUM_TILES):
+        pub_visible[t] += int(viewer_counts[t])
+
+    for p in range(4):
+        for m in state.hands[p].melds:
+            if not m.tiles:
+                continue
+            ti = m.tiles[0].index
+            if m.kind is MeldKind.PONG:
+                pub_visible[ti] += 3
+            elif m.kind is MeldKind.KONG:
+                pub_visible[ti] += 4
+            else:
+                pub_visible[ti] += 1
+        for rt in state.rivers[p]:
+            pub_visible[rt.index] += 1
+
+    opp_public_in_hand = [0, 0, 0, 0]
+    public_in_hand_tile = [-1, -1, -1, -1]
+    for p in range(4):
+        if p == viewer:
+            continue
+        wr = state.win_records[p]
+        if wr is not None and wr.kind == "self_draw" and wr.tile is not None:
+            wt = wr.tile.index
+            pub_visible[wt] += 1
+            opp_public_in_hand[p] += 1
+            public_in_hand_tile[p] = wt
+
+    active_prk: tuple[int, int] | None = None
+    if state.pending_rob_kong is not None:
+        kp = int(state.pending_rob_kong.kong_player)
+        pt = int(state.pending_rob_kong.tile.index)
+        active_prk = (kp, pt)
+        if kp != viewer:
+            pub_visible[pt] += 1
+            opp_public_in_hand[kp] += 1
+            public_in_hand_tile[kp] = pt
+
+    seen_rob_kongs: set[tuple[int, int]] = set()
+    for p in range(4):
+        wr = state.win_records[p]
+        if wr is not None and wr.kind == "rob_kong" and wr.tile is not None and wr.from_player is not None:
+            key = (int(wr.from_player), int(wr.tile.index))
+            if active_prk == key or key in seen_rob_kongs:
+                continue
+            seen_rob_kongs.add(key)
+            pub_visible[key[1]] += 1
+
+    return pub_visible, opp_public_in_hand, public_in_hand_tile
+
+
 def encode_v9_from_game(
     state,
     recorder,
@@ -553,7 +621,8 @@ def encode_v9_from_game(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Pure-Python 1:1 mirror of `rust_engine/src/encoder_v9.rs` (Gen6 Universal Sequential Belief).
 
-    100% leak-free. Returns:
+    100% leak-free with exact 108-tile physical conservation (`sum(4 - pub_visible) == wall + sum(unk_opp)`).
+    Returns:
     `(tile_obs [27,60], opp_obs [3,28], global_obs [56], seq_tiles [128], seq_meta [128,18], legal_mask [637])`.
     """
     import math
@@ -567,11 +636,19 @@ def encode_v9_from_game(
     seq_meta = np.zeros((V9_SEQ_LEN, V9_SEQ_META_DIM), dtype=np.float32)
     seq_meta[:, :V8_SEQ_META_DIM] = v8_seq_meta
 
+    pub_visible, opp_public_in_hand, _ = compute_v9_physical_accounting(state, viewer)
     a = _analyze_v9_public_timeline(state, recorder, viewer)
     void_idx = a["void_idx"]
 
-    # Fill tile_obs[42..60]
+    # Overwrite exact visible/unknown counts in tile_obs[5..10] and fill tile_obs[42..60]
     for t in range(V7_NUM_TILES):
+        vc = min(4, pub_visible[t])
+        tile_obs[t, 5] = 1.0 if vc >= 1 else 0.0
+        tile_obs[t, 6] = 1.0 if vc >= 2 else 0.0
+        tile_obs[t, 7] = 1.0 if vc >= 3 else 0.0
+        tile_obs[t, 8] = 1.0 if vc >= 4 else 0.0
+        tile_obs[t, 9] = (4 - vc) * 0.25
+
         suit = t // 9
         for r in range(3):
             op = (viewer + 1 + r) % 4
@@ -633,7 +710,10 @@ def encode_v9_from_game(
         o[24] = 1.0 if (n_melds > 0 and len(meld_suits) == 1) else 0.0
         passed_cnt = 0 if state.won[op] else sum(1 for b in a["passed_since_ted"][op] if b)
         o[25] = min(passed_cnt / 12.0, 1.5)
-        o[26] = state.hands[op].size / 14.0
+        unk_sz = max(0, state.hands[op].size - opp_public_in_hand[op])
+        unk_sz_norm = unk_sz / 14.0
+        global_obs[20 + r] = unk_sz_norm
+        o[26] = unk_sz_norm
         o[27] = 1.0 if state.won[op] else 0.0
 
     # Fill seq_meta[14..18]
@@ -777,6 +857,37 @@ class TileSeqPolicy:
         out = self.model(tile_obs, global_obs, seq_tiles, seq_meta, legal_mask=legal_mask, opp_obs=opp_obs)
         return out.policy_logits[0], float(out.value[0].item())
 
+    def encode_from_game(
+        self,
+        engine_state,
+        recorder,
+        actor: int,
+        legal_actions: Sequence[Action],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+        """Unified v7/v8/v9 encoding returning `(tile, glob, seq_t, seq_m, mask, opp_or_None)`."""
+        if self.is_v9:
+            t_np, o_np, g_np, st_np, sm_np, m_np = encode_v9_from_game(
+                engine_state, recorder, actor, legal_actions
+            )
+            return t_np, g_np, st_np, sm_np, m_np, o_np
+        enc_fn = encode_v8_from_game if self.is_v8 else encode_v7_from_game
+        t_np, g_np, st_np, sm_np, m_np = enc_fn(engine_state, recorder, actor, legal_actions)
+        return t_np, g_np, st_np, sm_np, m_np, None
+
+    @torch.no_grad()
+    def infer_from_game(
+        self,
+        engine_state,
+        recorder,
+        actor: int,
+        legal_actions: Sequence[Action],
+    ) -> tuple[torch.Tensor, float]:
+        """Unified v7/v8/v9 single-state inference returning `(policy_logits [637], value_norm)`."""
+        t_np, g_np, st_np, sm_np, m_np, o_np = self.encode_from_game(
+            engine_state, recorder, actor, legal_actions
+        )
+        return self._infer_tensors(t_np, g_np, st_np, sm_np, m_np, opp_np=o_np)
+
     def choose_from_game(
         self,
         engine_state,
@@ -787,13 +898,7 @@ class TileSeqPolicy:
         """Select a Python `Action` directly from Python `GameState` + `PublicRecorder`."""
         if len(legal_actions) == 1:
             return legal_actions[0]
-        if self.is_v9:
-            t_np, o_np, g_np, st_np, sm_np, m_np = encode_v9_from_game(engine_state, recorder, actor, legal_actions)
-            logits, _val = self._infer_tensors(t_np, g_np, st_np, sm_np, m_np, opp_np=o_np)
-        else:
-            enc_fn = encode_v8_from_game if self.is_v8 else encode_v7_from_game
-            tensors = enc_fn(engine_state, recorder, actor, legal_actions)
-            logits, _val = self._infer_tensors(*tensors)
+        logits, _val = self.infer_from_game(engine_state, recorder, actor, legal_actions)
         if self.stochastic and self.temperature > 0.0:
             probs = torch.softmax(logits / self.temperature, dim=-1)
             idx = int(torch.multinomial(probs, 1).item())
@@ -817,13 +922,7 @@ class TileSeqPolicy:
         """Return Top-K legal action probabilities + expected score (pts) for the advisor UI."""
         if not legal_actions:
             return {}
-        if self.is_v9:
-            t_np, o_np, g_np, st_np, sm_np, m_np = encode_v9_from_game(engine_state, recorder, actor, legal_actions)
-            logits, val_norm = self._infer_tensors(t_np, g_np, st_np, sm_np, m_np, opp_np=o_np)
-        else:
-            enc_fn = encode_v8_from_game if self.is_v8 else encode_v7_from_game
-            tensors = enc_fn(engine_state, recorder, actor, legal_actions)
-            logits, val_norm = self._infer_tensors(*tensors)
+        logits, val_norm = self.infer_from_game(engine_state, recorder, actor, legal_actions)
         probs = torch.softmax(logits, dim=-1).cpu().numpy()
 
         by_idx: dict[int, Action] = {}

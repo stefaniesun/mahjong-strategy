@@ -59,7 +59,11 @@ from learning.models.tile_seq_net import (
 )
 from play.session import action_to_dict, next_actor
 from policies.decision_boundary import choose_policy_action
-from policies.tile_seq_policy import encode_v9_from_game, engine_action_to_index
+from policies.tile_seq_policy import (
+    compute_v9_physical_accounting,
+    encode_v9_from_game,
+    engine_action_to_index,
+)
 from state.action_space import action_to_index
 
 _WORKER_TEACHERS: dict[str, object] = {}
@@ -114,6 +118,7 @@ def _verify_resumed_shard(
     expected_with_gen4_oracle: bool,
     expected_keep_forced: bool,
     expected_with_gen6_oracle: bool = False,
+    expected_exact_physical_conservation: bool | None = None,
     allow_teacher_switch: bool = False,
 ) -> dict:
     """Strictly verify a resumed shard's on-disk integrity, teacher weight SHA-256, and generation config."""
@@ -158,6 +163,12 @@ def _verify_resumed_shard(
         ("with_gen6_oracle", bool(prov.get("with_gen6_oracle", False)), bool(expected_with_gen6_oracle)),
         ("keep_forced", bool(prov.get("keep_forced")), bool(expected_keep_forced)),
     ]
+    if expected_exact_physical_conservation is not None:
+        strict_checks.append((
+            "exact_physical_conservation",
+            bool(prov.get("exact_physical_conservation", False)),
+            bool(expected_exact_physical_conservation),
+        ))
     if not allow_teacher_switch:
         strict_checks.append(("teachers", prov.get("teachers"), list(expected_teachers)))
         strict_checks.append(("record_teachers", prov.get("record_teachers"), list(expected_record_teachers)))
@@ -236,15 +247,14 @@ class _TeacherV1Policy:
 def extract_oracle_labels(
     state,
     actor: int,
+    *,
+    exact_unknown_v9: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Extract 100% exact engine ground-truth labels strictly for SL auxiliary heads.
 
-    Never fed into model inputs. Returns:
-    - `oracle_dealin`     [27]    uint8 (0/1: discarding tile t deals in to >=1 active opponent)
-    - `oracle_tile_loc`   [27, 4] uint8 (true unseen counts in wall / next / across / previous)
-    - `oracle_opp_tenpai` [3]     uint8 (0/1: relative opponent 1..3 is currently tenpai)
-    - `oracle_opp_pure`   [3, 3]  uint8 (0/1: relative opponent 1..3 is pure W/T/B)
-    - `oracle_opp_active` [3]     uint8 (0/1: relative opponent 1..3 is active / non-won in play)
+    Never fed into model inputs. When `exact_unknown_v9=True`, subtracts any publicly-known
+    tile still stored inside an opponent's hand (self-draw winning tile / pending rob-kong tile)
+    so `tile_loc` matches `encoder.v9`'s exact 108-tile unknown conservation with 0 error.
     """
     dealin = np.zeros((V7_NUM_TILES,), dtype=np.uint8)
     tile_loc = np.zeros((V7_NUM_TILES, 4), dtype=np.uint8)
@@ -254,6 +264,10 @@ def extract_oracle_labels(
 
     if state.phase != "play":
         return dealin, tile_loc, opp_tenpai, opp_pure, opp_active
+
+    pub_in_hand_tile = [-1, -1, -1, -1]
+    if exact_unknown_v9:
+        _, _, pub_in_hand_tile = compute_v9_physical_accounting(state, actor)
 
     for wt in state.wall:
         tile_loc[wt.index, 0] += 1
@@ -265,6 +279,10 @@ def extract_oracle_labels(
             c = h.counts[ti]
             if c > 0:
                 tile_loc[ti, offset] = c
+        if exact_unknown_v9 and pub_in_hand_tile[opp] >= 0:
+            pt = pub_in_hand_tile[opp]
+            if tile_loc[pt, offset] > 0:
+                tile_loc[pt, offset] -= 1
         if state.won[opp]:
             continue
         opp_active[rel_idx] = 1
@@ -395,35 +413,47 @@ def extract_gen6_oracle_labels(
     state,
     actor: int,
     cfg=None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Extract Gen6 dense per-opponent Oracle ground truth strictly for SL auxiliary heads.
 
-    Never fed into model inputs. Returns:
-    - `opp_hand_counts` [3, 27] uint8 (0..4 concealed tile counts for relative opp 1..3)
-    - `opp_dealin`      [3, 27] uint8 (0/1: discarding tile t deals into relative opp r)
-    - `opp_pong_trap`   [3, 27] uint8 (0/1: discarding tile t lets unready opp r pong into tenpai)
-    - `opp_shanten`     [3]     uint8 (0..3: min(3, exact shanten incl. remaining void tiles))
-    - `opp_fan`         [3]     uint8 (0..3: min(3, max wait fan) when tenpai, else 0)
+    Never fed into model inputs. Returns 6-tuple:
+    - `opp_hand_counts` [3, 27] uint8   (0..4 unknown concealed counts matching v9 physical conservation)
+    - `opp_dealin`      [3, 27] uint8   (0/1: discarding tile t deals into relative opp r)
+    - `opp_pong_trap`   [3, 27] uint8   (0/1: discarding tile t lets unready opp r pong into tenpai)
+    - `opp_shanten`     [3]     uint8   (0..3: min(3, exact shanten incl. remaining void tiles))
+    - `opp_fan`         [3]     uint8   (0..3: min(3, max wait fan) when tenpai, else 0)
+    - `opp_dealin_pay`  [3, 27] float16 (exact discard deal-in payout in pts for (opp r, tile t), incl. haidi/after_kong)
     """
     opp_hand = np.zeros((3, V7_NUM_TILES), dtype=np.uint8)
     opp_dealin = np.zeros((3, V7_NUM_TILES), dtype=np.uint8)
     opp_pong_trap = np.zeros((3, V7_NUM_TILES), dtype=np.uint8)
     opp_shanten = np.full((3,), 3, dtype=np.uint8)
     opp_fan = np.zeros((3,), dtype=np.uint8)
+    opp_dealin_pay = np.zeros((3, V7_NUM_TILES), dtype=np.float16)
 
     if state.phase != "play":
-        return opp_hand, opp_dealin, opp_pong_trap, opp_shanten, opp_fan
+        return opp_hand, opp_dealin, opp_pong_trap, opp_shanten, opp_fan, opp_dealin_pay
     rule_cfg = cfg if cfg is not None else active_rule_config()
+    _, _, pub_in_hand_tile = compute_v9_physical_accounting(state, actor)
+    disc_ctx = WinContext(
+        self_draw=False,
+        after_kong=bool(getattr(state, "current_draw_after_kong", False)),
+        haidi=bool(getattr(state, "current_draw_last_wall", False)),
+    )
 
     for rel_idx, offset in enumerate((1, 2, 3)):
         opp = (actor + offset) % 4
-        if state.won[opp]:
-            continue
         h = state.hands[opp]
         for ti in range(V7_NUM_TILES):
             c = int(h.counts[ti])
             if c > 0:
                 opp_hand[rel_idx, ti] = min(4, c)
+        if pub_in_hand_tile[opp] >= 0:
+            pt = pub_in_hand_tile[opp]
+            if opp_hand[rel_idx, pt] > 0:
+                opp_hand[rel_idx, pt] -= 1
+        if state.won[opp]:
+            continue
 
         void_suit = state.void_suits[opp]
         void_idx = SUITS.index(void_suit) if void_suit is not None else None
@@ -445,7 +475,9 @@ def extract_gen6_oracle_labels(
                     opp_dealin[rel_idx, wi] = 1
                     trial = Hand(counts=list(h.counts), melds=list(h.melds))
                     trial.add(Tile.from_index(wi))
-                    f_val = int(calculate_fan(trial, WinContext(), rule_cfg).fan)
+                    f_val = int(calculate_fan(trial, disc_ctx, rule_cfg).fan)
+                    capped_f = min(int(rule_cfg.max_fan), f_val)
+                    opp_dealin_pay[rel_idx, wi] = np.float16(float(rule_cfg.base_score) * float(1 << capped_f))
                     if f_val > max_f:
                         max_f = f_val
                 opp_fan[rel_idx] = min(3, max_f)
@@ -475,94 +507,7 @@ def extract_gen6_oracle_labels(
                             break
                 c_work[ti] += 2
 
-    return opp_hand, opp_dealin, opp_pong_trap, opp_shanten, opp_fan
-
-
-def extract_gen6_oracle_labels(
-    state,
-    actor: int,
-    cfg=None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Extract Gen6 dense per-opponent Oracle ground truth strictly for SL auxiliary heads.
-
-    Never fed into model inputs. Returns:
-    - `opp_hand_counts` [3, 27] uint8 (0..4 concealed tile counts for relative opp 1..3)
-    - `opp_dealin`      [3, 27] uint8 (0/1: discarding tile t deals into relative opp r)
-    - `opp_pong_trap`   [3, 27] uint8 (0/1: discarding tile t lets unready opp r pong into tenpai)
-    - `opp_shanten`     [3]     uint8 (0..3: min(3, exact shanten incl. remaining void tiles))
-    - `opp_fan`         [3]     uint8 (0..3: min(3, max wait fan) when tenpai, else 0)
-    """
-    opp_hand = np.zeros((3, V7_NUM_TILES), dtype=np.uint8)
-    opp_dealin = np.zeros((3, V7_NUM_TILES), dtype=np.uint8)
-    opp_pong_trap = np.zeros((3, V7_NUM_TILES), dtype=np.uint8)
-    opp_shanten = np.full((3,), 3, dtype=np.uint8)
-    opp_fan = np.zeros((3,), dtype=np.uint8)
-
-    if state.phase != "play":
-        return opp_hand, opp_dealin, opp_pong_trap, opp_shanten, opp_fan
-    rule_cfg = cfg if cfg is not None else active_rule_config()
-
-    for rel_idx, offset in enumerate((1, 2, 3)):
-        opp = (actor + offset) % 4
-        if state.won[opp]:
-            continue
-        h = state.hands[opp]
-        for ti in range(V7_NUM_TILES):
-            c = int(h.counts[ti])
-            if c > 0:
-                opp_hand[rel_idx, ti] = min(4, c)
-
-        void_suit = state.void_suits[opp]
-        void_idx = SUITS.index(void_suit) if void_suit is not None else None
-        void_cnt = sum(int(h.counts[void_idx * 9 + r]) for r in range(9)) if void_idx is not None else 0
-        n_melds = len(h.melds)
-
-        sh = fast_shanten_hand(h.counts, n_melds, void_idx)
-        eff_sh = max(int(sh), int(void_cnt))
-        opp_shanten[rel_idx] = min(3, max(0, eff_sh))
-
-        is_tenpai = False
-        if void_cnt == 0 and sum(h.counts) % 3 == 1 and sh == 0:
-            waits = list(fast_useful_indices(h.counts, n_melds, void_idx, 0))
-            if waits:
-                is_tenpai = True
-                opp_shanten[rel_idx] = 0
-                max_f = 0
-                for wi in waits:
-                    opp_dealin[rel_idx, wi] = 1
-                    trial = Hand(counts=list(h.counts), melds=list(h.melds))
-                    trial.add(Tile.from_index(wi))
-                    f_val = int(calculate_fan(trial, WinContext(), rule_cfg).fan)
-                    if f_val > max_f:
-                        max_f = f_val
-                opp_fan[rel_idx] = min(3, max_f)
-        if not is_tenpai and sum(h.counts) >= 4:
-            c_work = list(h.counts)
-            for ti in range(V7_NUM_TILES):
-                if c_work[ti] < 2:
-                    continue
-                if void_idx is not None and (ti // 9) == void_idx:
-                    continue
-                c_work[ti] -= 2
-                v_rem = sum(c_work[void_idx * 9 + r] for r in range(9)) if void_idx is not None else 0
-                if v_rem <= 1:
-                    found = False
-                    for di in range(V7_NUM_TILES):
-                        if c_work[di] <= 0:
-                            continue
-                        if v_rem == 1 and (void_idx is None or (di // 9) != void_idx):
-                            continue
-                        c_work[di] -= 1
-                        if fast_shanten_hand(c_work, n_melds + 1, void_idx) == 0:
-                            if fast_useful_indices(c_work, n_melds + 1, void_idx, 0):
-                                found = True
-                        c_work[di] += 1
-                        if found:
-                            opp_pong_trap[rel_idx, ti] = 1
-                            break
-                c_work[ti] += 2
-
-    return opp_hand, opp_dealin, opp_pong_trap, opp_shanten, opp_fan
+    return opp_hand, opp_dealin, opp_pong_trap, opp_shanten, opp_fan, opp_dealin_pay
 
 
 def _init_worker(teacher_names: list[str], teacher_ckpt_str: str = "") -> None:
@@ -779,6 +724,7 @@ def _generate_shard(args: tuple) -> dict:
     oracle_opp_pong_trap_list: list[np.ndarray] = []
     oracle_opp_shanten_list: list[np.ndarray] = []
     oracle_opp_fan_list: list[np.ndarray] = []
+    oracle_opp_dealin_pay_list: list[np.ndarray] = []
 
     rs_cache: dict[tuple, object] = {}
 
@@ -917,7 +863,9 @@ def _generate_shard(args: tuple) -> dict:
                 phase_list.append(ph)
                 game_ev_markers.append((actor, len(rec.action_events), ph))
                 if with_oracle:
-                    o_deal, o_loc, o_tp, o_pure, o_act = extract_oracle_labels(py_game.state, actor)
+                    o_deal, o_loc, o_tp, o_pure, o_act = extract_oracle_labels(
+                        py_game.state, actor, exact_unknown_v9=is_v9
+                    )
                     oracle_dealin_list.append(o_deal)
                     oracle_loc_list.append(o_loc)
                     oracle_tenpai_list.append(o_tp)
@@ -929,12 +877,13 @@ def _generate_shard(args: tuple) -> dict:
                         oracle_pong_trap_list.append(o_pt)
                         oracle_big_dealin_list.append(o_bd)
                     if with_gen6_oracle:
-                        o_hc, o_od, o_opt, o_sh, o_fn = extract_gen6_oracle_labels(py_game.state, actor, cfg)
+                        o_hc, o_od, o_opt, o_sh, o_fn, o_pay = extract_gen6_oracle_labels(py_game.state, actor, cfg)
                         oracle_opp_hand_list.append(o_hc)
                         oracle_opp_dealin_list.append(o_od)
                         oracle_opp_pong_trap_list.append(o_opt)
                         oracle_opp_shanten_list.append(o_sh)
                         oracle_opp_fan_list.append(o_fn)
+                        oracle_opp_dealin_pay_list.append(o_pay)
 
             rec.step(actor, act)
             rs_game.step_index(actor, act_idx)
@@ -992,11 +941,17 @@ def _generate_shard(args: tuple) -> dict:
             arrays["oracle_opp_pong_trap"] = np.stack(oracle_opp_pong_trap_list, axis=0) if n else np.zeros((0, 3, V7_NUM_TILES), dtype=np.uint8)
             arrays["oracle_opp_shanten"] = np.stack(oracle_opp_shanten_list, axis=0) if n else np.zeros((0, 3), dtype=np.uint8)
             arrays["oracle_opp_fan"] = np.stack(oracle_opp_fan_list, axis=0) if n else np.zeros((0, 3), dtype=np.uint8)
+            arrays["oracle_opp_dealin_pay"] = (
+                np.stack(oracle_opp_dealin_pay_list, axis=0)
+                if n
+                else np.zeros((0, 3, V7_NUM_TILES), dtype=np.float16)
+            )
     shard_provenance = {
         "shard_idx": int(shard_idx),
         "seed_start": int(seed_start),
         "games": int(num_games),
         "encoder_version": f"rust.encoder.{encoder_version}",
+        "exact_physical_conservation": bool(is_v9),
         "rule_mix": rule_mix_spec or "default",
         "base_rule_config": _base_rule_dict(base_cfg),
         "teachers": list(teacher_names),
@@ -1191,6 +1146,7 @@ def main() -> None:
                         expected_with_oracle=with_oracle,
                         expected_with_gen4_oracle=with_gen4_oracle,
                         expected_with_gen6_oracle=with_gen6_oracle,
+                        expected_exact_physical_conservation=(True if args.encoder_version == "v9" else None),
                         expected_keep_forced=args.keep_forced,
                         allow_teacher_switch=args.allow_teacher_switch,
                     )

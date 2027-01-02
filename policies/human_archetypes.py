@@ -487,9 +487,7 @@ class HumanArchetypePolicy(BasePolicy):
         if len(legal_actions) == 1:
             return legal_actions[0]
 
-        enc_fn = encode_v8_from_game if self.base_policy.is_v8 else encode_v7_from_game
-        tensors = enc_fn(engine_state, recorder, actor, legal_actions)
-        logits_t, _val = self.base_policy._infer_tensors(*tensors)
+        logits_t, _val = self.base_policy.infer_from_game(engine_state, recorder, actor, legal_actions)
         logits = logits_t.float().cpu().numpy().copy() * self.spec.base_logit_scale
 
         # Apply human archetype logit modulation

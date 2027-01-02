@@ -15,7 +15,7 @@
 //! - `legal_mask`: [637]     (identical to `encoder.v8`)
 
 use crate::encoder_v8::{encode_v8_into, V8_GLOBAL_DIM, V8_SEQ_LEN, V8_SEQ_META_DIM, V8_TILE_DIM};
-use crate::game::GameEngine;
+use crate::game::{GameEngine, WinKind};
 use crate::types::{MeldKind, Phase, ACTION_SPACE_SIZE, NUM_TILES};
 
 pub const V9_TILE_DIM: usize = 60;
@@ -44,6 +44,7 @@ pub fn encode_v9_into(
     seq_meta_out: &mut Vec<f32>,
     mask_out: &mut Vec<bool>,
 ) {
+    let global_base = global_out.len();
     // 1. Reuse exact v8 base encoding into temporary v8 buffers, then expand losslessly into v9.
     let mut v8_tile = Vec::with_capacity(NUM_TILES * V8_TILE_DIM);
     let mut v8_seq_meta = Vec::with_capacity(V8_SEQ_LEN * V8_SEQ_META_DIM);
@@ -56,6 +57,7 @@ pub fn encode_v9_into(
         &mut v8_seq_meta,
         mask_out,
     );
+    let gbuf = &mut global_out[global_base..];
 
     let tile_base = tile_out.len();
     tile_out.resize(tile_base + NUM_TILES * V9_TILE_DIM, 0.0);
@@ -258,9 +260,81 @@ pub fn encode_v9_into(
         && engine.void_suits[swap_giver].is_some()
         && engine.void_suits[swap_giver] != swap_recv_suit;
 
-    // 4. Fill new tile_obs[42..60]
+    // 3b. Exact 108-tile physical conservation accounting (fixes v8 double-counting on discard/multi-ron
+    //     and self-draw/rob-kong capacity mismatch without touching v8 for Gen3-5 compatibility).
+    let mut pub_visible = [0u8; NUM_TILES];
+    for t in 0..NUM_TILES {
+        pub_visible[t] = pub_visible[t].saturating_add(engine.hands[viewer].counts[t]);
+    }
+    for p in 0..4 {
+        for m in &engine.hands[p].melds {
+            let ti = m.tile as usize;
+            let cnt = match m.kind {
+                MeldKind::Pong => 3u8,
+                MeldKind::Kong => 4u8,
+                MeldKind::Chow => 1u8,
+            };
+            pub_visible[ti] = pub_visible[ti].saturating_add(cnt);
+        }
+        for &rt in &engine.rivers[p] {
+            pub_visible[rt as usize] = pub_visible[rt as usize].saturating_add(1);
+        }
+    }
+    let mut opp_public_in_hand = [0usize; 4];
+    for p in 0..4 {
+        if p == viewer {
+            continue;
+        }
+        if let Some(wr) = engine.win_records[p] {
+            if wr.kind == WinKind::SelfDraw {
+                if let Some(wt) = wr.tile {
+                    pub_visible[wt as usize] = pub_visible[wt as usize].saturating_add(1);
+                    opp_public_in_hand[p] += 1;
+                }
+            }
+        }
+    }
+    let active_prk: Option<(usize, u8)> = engine
+        .pending_rob_kong
+        .as_ref()
+        .map(|prk| (prk.kong_player, prk.tile));
+    if let Some((kp, pt)) = active_prk {
+        if kp != viewer {
+            pub_visible[pt as usize] = pub_visible[pt as usize].saturating_add(1);
+            opp_public_in_hand[kp] += 1;
+        }
+    }
+    // Deduplicate resolved rob-kong physical tiles by (from_player, tile)
+    let mut seen_rob_kongs: [(usize, u8); 4] = [(usize::MAX, u8::MAX); 4];
+    let mut n_seen_rk = 0usize;
+    for p in 0..4 {
+        if let Some(wr) = engine.win_records[p] {
+            if wr.kind == WinKind::RobKong {
+                if let (Some(fp), Some(wt)) = (wr.from_player, wr.tile) {
+                    if active_prk == Some((fp, wt)) {
+                        continue;
+                    }
+                    let already = seen_rob_kongs[..n_seen_rk].iter().any(|&x| x == (fp, wt));
+                    if !already {
+                        seen_rob_kongs[n_seen_rk] = (fp, wt);
+                        n_seen_rk += 1;
+                        pub_visible[wt as usize] = pub_visible[wt as usize].saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Overwrite exact visible/unknown counts in tile_obs[5..10] and fill tile_obs[42..60]
     for t in 0..NUM_TILES {
         let row = &mut tbuf[t * V9_TILE_DIM..(t + 1) * V9_TILE_DIM];
+        let vc = pub_visible[t].min(4);
+        row[5] = if vc >= 1 { 1.0 } else { 0.0 };
+        row[6] = if vc >= 2 { 1.0 } else { 0.0 };
+        row[7] = if vc >= 3 { 1.0 } else { 0.0 };
+        row[8] = if vc >= 4 { 1.0 } else { 0.0 };
+        row[9] = ((4 - vc) as f32) * 0.25;
+
         let suit = (t / 9) as u8;
         for r in 0..3 {
             let op = (viewer + 1 + r) % 4;
@@ -288,7 +362,6 @@ pub fn encode_v9_into(
         } else {
             0.0
         };
-        // row[8] from v8 is `1.0 if visible[t] >= 4`
         row[59] = row[8];
     }
 
@@ -382,7 +455,10 @@ pub fn encode_v9_into(
             passed_since_ted[op].iter().filter(|&&b| b).count()
         };
         o[25] = ((passed_cnt as f32) / 12.0).min(1.5);
-        o[26] = (engine.hands[op].size() as f32) / 14.0;
+        let unk_sz = engine.hands[op].size().saturating_sub(opp_public_in_hand[op]);
+        let unk_sz_norm = (unk_sz as f32) / 14.0;
+        gbuf[20 + r] = unk_sz_norm;
+        o[26] = unk_sz_norm;
         o[27] = if engine.won[op] { 1.0 } else { 0.0 };
     }
 

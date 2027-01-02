@@ -33,7 +33,8 @@ from decision_core.types import PublicEvent
 from decision_review.neural_advisor import NeuralGen2Advisor
 from engine.config import active_rule_config
 from engine.game import Game
-from engine.tiles import Tile
+from engine.state import PendingRobKong, WinRecord
+from engine.tiles import Suit, Tile, full_wall
 from learning.models.tile_seq_net import (
     V7_ACTION_SIZE,
     V7_NUM_TILES,
@@ -52,6 +53,8 @@ from learning.models.tile_seq_net import (
 )
 from play.session import next_actor
 from policies.tile_seq_policy import (
+    TileSeqPolicy,
+    compute_v9_physical_accounting,
     encode_v9_from_game,
     engine_action_to_index,
     extract_public_opponent_evidence_tags,
@@ -62,6 +65,7 @@ from tools.generate_v7_sl_data import (
     _init_worker,
     _verify_resumed_shard,
     extract_gen6_oracle_labels,
+    extract_oracle_labels,
 )
 from tools.train_v7_ppo import _AuxShardReplayBuffer, extract_oracle_targets_from_privileged
 from tools.train_v7_sl import _compute_aux_loss, _stage_weights_from_wall
@@ -159,7 +163,14 @@ def test_v9_rust_python_bit_parity():
     pol = AssistantPolicy(stochastic=False, exact_swap_live=False)
     checked = 0
     for seed in (8801, 8802, 8803):
-        py_game = Game(seed=seed, dealer=seed % 4, config=cfg)
+        dealer = seed % 4
+        py_rng_clone = random.Random(seed)
+        raw_wall = full_wall()
+        py_rng_clone.shuffle(raw_wall)
+        raw_wall_indices = [t.index for t in raw_wall]
+        dice = (py_rng_clone.randint(1, 6), py_rng_clone.randint(1, 6))
+
+        py_game = Game(seed=seed, dealer=dealer, config=cfg)
         py_game.reset()
         rec = PublicRecorder(py_game)
         rs_game = mahjong_rust.RustGame(
@@ -169,7 +180,7 @@ def test_v9_rust_python_bit_parity():
             ming_gang_each=cfg.ming_gang_each,
             buji_gang_each=cfg.buji_gang_each,
         )
-        rs_game.reset(seed, seed % 4)
+        rs_game.reset_from_wall(raw_wall_indices, dealer, dice)
         while not py_game.state.finished:
             actor = next_actor(py_game)
             legal = py_game.legal_actions(actor)
@@ -216,7 +227,7 @@ def test_gen6_sinkhorn_conservation_and_gradient_flow():
     viewer = next_actor(game)
     legal = game.legal_actions(viewer)
     t_np, o_np, g_np, st_np, sm_np, m_np = encode_v9_from_game(game.state, rec, viewer, legal)
-    o_hc, o_od, o_opt, o_sh, o_fn = extract_gen6_oracle_labels(game.state, viewer, game.config)
+    o_hc, o_od, o_opt, o_sh, o_fn, o_pay = extract_gen6_oracle_labels(game.state, viewer, game.config)
 
     cfg = TileSeqNetConfig(
         tile_dim=V9_TILE_DIM,
@@ -263,6 +274,7 @@ def test_gen6_sinkhorn_conservation_and_gradient_flow():
     assert out.opp_pong_trap_logits is not None and out.opp_pong_trap_logits.shape == (2, 3, 27)
     assert out.opp_shanten_logits is not None and out.opp_shanten_logits.shape == (2, 3, 4)
     assert out.opp_fan_logits is not None and out.opp_fan_logits.shape == (2, 3, 4)
+    assert out.opp_dealin_pay is not None and out.opp_dealin_pay.shape == (2, 3, 27)
 
     # Column conservation: wall_exp + sum_opp(opp_hand_exp) == unseen_count (within 1e-4)
     unseen = (tile_t[:, :, 9] * 4.0).clamp(min=0.0, max=4.0)
@@ -284,6 +296,7 @@ def test_gen6_sinkhorn_conservation_and_gradient_flow():
         + out.value.pow(2).mean()
         + out.opp_hand_exp.pow(2).mean()
         + out.opp_dealin_logits.pow(2).mean()
+        + out.opp_dealin_pay.pow(2).mean()
         + out.opp_pong_trap_logits.pow(2).mean()
         + out.opp_shanten_logits.pow(2).mean()
         + out.opp_fan_logits.pow(2).mean()
@@ -295,6 +308,7 @@ def test_gen6_sinkhorn_conservation_and_gradient_flow():
         "belief_v2_glob_gate",
         "risk_dealin_scale",
         "risk_pong_scale",
+        "opp_dealin_pay_head",
         "rel_geom_bias",
         "rel_act_bias",
         "tile_opp_bi.t_gate",
@@ -404,10 +418,11 @@ def test_gen6_end_to_end_shard_train_eval_replay_and_advisor(tmp_path: Path):
             "oracle_opp_pong_trap",
             "oracle_opp_shanten",
             "oracle_opp_fan",
+            "oracle_opp_dealin_pay",
         ):
             assert k in d.files, f"Missing Gen6 oracle key {k}"
 
-    # Verify resume provenance guard catches with_gen6_oracle mismatch
+    # Verify resume provenance guard catches with_gen6_oracle & exact_physical_conservation mismatches
     common_kw = dict(
         expected_shard_idx=0,
         expected_seed_start=910000,
@@ -422,17 +437,20 @@ def test_gen6_end_to_end_shard_train_eval_replay_and_advisor(tmp_path: Path):
         expected_with_oracle=True,
         expected_with_gen4_oracle=True,
         expected_with_gen6_oracle=True,
+        expected_exact_physical_conservation=True,
         expected_keep_forced=False,
     )
     _verify_resumed_shard(sp0, res0, **common_kw)
     with pytest.raises(ValueError, match="with_gen6_oracle"):
         _verify_resumed_shard(sp0, res0, **{**common_kw, "expected_with_gen6_oracle": False})
+    with pytest.raises(ValueError, match="exact_physical_conservation"):
+        _verify_resumed_shard(sp0, res0, **{**common_kw, "expected_exact_physical_conservation": False})
 
-    # Verify PPO _AuxShardReplayBuffer loads Gen6 v9 shard cleanly
+    # Verify PPO _AuxShardReplayBuffer loads Gen6 v9 shard cleanly (15-tuple incl. opp_dealin_pay)
     buf = _AuxShardReplayBuffer(data_dir, seed=7, exclude_val_shards=1)
     r_tile, r_glob, r_st, r_sm, r_ph, r_oracle, r_opp, r_flags = buf.sample_batch(8, torch.device("cpu"))
     assert r_opp is not None and r_opp.shape == (8, 3, V9_OPP_DIM)
-    assert r_flags["has_gen6"] is True and len(r_oracle) == 14
+    assert r_flags["has_gen6"] is True and len(r_oracle) == 15
 
     # Train mini Gen6 SL model (2 epochs, CPU)
     cmd_sl = [
@@ -486,12 +504,69 @@ def test_gen6_end_to_end_shard_train_eval_replay_and_advisor(tmp_path: Path):
     assert set(g6_stages.keys()) == {"early", "mid", "late", "endgame"}
     for st_name, st_val in g6_stages.items():
         if st_val["opp_has_tile"].get("n", 0) > 0:
+            assert st_val["pre_proj_int_diff_max"] == 0, f"Pre-projection int diff != 0 in {st_name}"
             assert st_val["sinkhorn_col_max_err"] < 1e-3, f"Sinkhorn error too high in {st_name}"
 
-    # Verify NeuralGen2Advisor loads Gen6 checkpoint and emits opponent_profiles + public evidence_tags
+    # Verify ALL 4 strategy wrappers work seamlessly with Gen6 v9 checkpoint (P0-2.1)
+    from policies.belief_rollout_search import BeliefRolloutPolicy, SearchConfig
+    from policies.exact_endgame_arbiter import ExactEndgameNeuralPolicy
+    from policies.human_archetypes import HumanArchetypeLeaguePool, HumanArchetypePolicy
+
     game, rec = _advance_to_midgame(seed=7715, target_steps=45)
     viewer = next_actor(game)
     legal = game.legal_actions(viewer)
+
+    pol_plain = TileSeqPolicy(ckpt_path, device="cpu", stochastic=False)
+    assert pol_plain.choose_from_game(game.state, rec, viewer, legal) in legal
+    pol_human = HumanArchetypePolicy("human_flush", base_policy=pol_plain, seed=11)
+    assert pol_human.choose_from_game(game.state, rec, viewer, legal) in legal
+    pol_league = HumanArchetypeLeaguePool(ckpt_path, device="cpu", seed=12)
+    assert pol_league.choose_from_game(game.state, rec, viewer, legal) in legal
+    pol_arb = ExactEndgameNeuralPolicy(ckpt_path, device="cpu")
+    assert pol_arb.choose_from_game(game.state, rec, viewer, legal) in legal
+    pol_search = BeliefRolloutPolicy(ckpt_path, device="cpu", config=SearchConfig())
+    probs_s, val_s, bels_s = pol_search._infer_policy_and_beliefs(game.state, rec, viewer, legal)
+    assert probs_s.shape == (V7_ACTION_SIZE,) and np.isfinite(val_s) and "dealin_prob" in bels_s
+    assert pol_search._batch_policy_actions([(game.state, rec, viewer, list(legal))])[0] in legal
+    assert pol_search._batch_value([(game.state, rec)], viewer).shape == (1,)
+
+    # Also verify Gen5 v8 checkpoint still runs cleanly on all 4 strategy wrappers (backward compat)
+    gen5_ckpt = ROOT / "training_artifacts" / "v9_gen5_closed_loop" / "best_v7_ppo.pt"
+    if gen5_ckpt.is_file():
+        g5_plain = TileSeqPolicy(gen5_ckpt, device="cpu", stochastic=False)
+        assert g5_plain.choose_from_game(game.state, rec, viewer, legal) in legal
+        assert HumanArchetypePolicy("human_qidu", base_policy=g5_plain, seed=13).choose_from_game(game.state, rec, viewer, legal) in legal
+        assert ExactEndgameNeuralPolicy(gen5_ckpt, device="cpu").choose_from_game(game.state, rec, viewer, legal) in legal
+        g5_search = BeliefRolloutPolicy(gen5_ckpt, device="cpu", config=SearchConfig())
+        assert g5_search._batch_value([(game.state, rec)], viewer).shape == (1,)
+
+    # Verify frozen-trajectory ref comparison + gate JSON in eval_v7_oracle_beliefs (P1-3.2)
+    gate_json = tmp_path / "gate_verdict.json"
+    eval_frozen_json = tmp_path / "eval_frozen_hl.json"
+    cmd_ev_hl = [
+        sys.executable,
+        str(ROOT / "tools" / "eval_v7_oracle_beliefs.py"),
+        "--ckpt", str(ckpt_path),
+        "--ref-ckpt", str(ckpt_path),
+        "--behavior-ckpt", str(ckpt_path),
+        "--games", "2",
+        "--seed-start", "921000",
+        "--all-seats",
+        "--table-mode", "human_league",
+        "--device", "cpu",
+        "--out-json", str(eval_frozen_json),
+        "--gate-json", str(gate_json),
+    ]
+    proc_hl = subprocess.run(cmd_ev_hl, cwd=str(ROOT), capture_output=True, text=True, check=False)
+    assert proc_hl.returncode == 0, f"frozen human_league eval failed:\n{proc_hl.stdout}\n{proc_hl.stderr}"
+    ev_hl = json.loads(eval_frozen_json.read_text(encoding="utf-8"))
+    assert ev_hl["paired_vs_ref"] is not None and ev_hl["gate_verdict"] is not None
+    assert gate_json.is_file()
+    gv = json.loads(gate_json.read_text(encoding="utf-8"))
+    assert gv["status"] in ("PASS", "FAIL", "INSUFFICIENT")
+    assert gv["pre_proj_int_diff_max"] == 0
+
+    # Verify NeuralGen2Advisor loads Gen6 checkpoint and emits opponent_profiles + public evidence_tags
     tags = extract_public_opponent_evidence_tags(game.state, rec, viewer)
     assert isinstance(tags, dict) and len(tags) == 3
 
@@ -541,3 +616,181 @@ def test_gen6_end_to_end_shard_train_eval_replay_and_advisor(tmp_path: Path):
                     assert not row["tile"].endswith(vs.value)
                 for row in p["suspected_hand_tiles"]:
                     assert not row["tile"].endswith(vs.value)
+
+
+def _assert_zero_conservation_error(state, rec, viewer: int, legal, label: str) -> None:
+    """Assert exact 0 integer discrepancy between public unknown tiles, capacities, and Oracle labels."""
+    t_np, o_np, g_np, _st, _sm, _m = encode_v9_from_game(state, rec, viewer, legal)
+    u_pub = np.round(t_np[:, 9].astype(np.float64) * 4.0).astype(np.int64)
+    c_wall = int(round(float(g_np[5]) * 108.0))
+    c_opp = [int(round(float(g_np[20 + r]) * 14.0)) for r in range(3)]
+    assert int(u_pub.sum()) == c_wall + sum(c_opp), (
+        f"[{label}] sum(u_pub)={int(u_pub.sum())} != wall({c_wall})+opp({c_opp})"
+    )
+    for r in range(3):
+        assert abs(float(o_np[r, 26]) - float(g_np[20 + r])) < 1e-6
+
+    _, o_loc, _, _, _ = extract_oracle_labels(state, viewer, exact_unknown_v9=True)
+    assert np.array_equal(o_loc.sum(axis=-1), u_pub), f"[{label}] o_loc col sum != u_pub"
+    assert int(o_loc[:, 0].sum()) == c_wall, f"[{label}] o_loc wall sum != c_wall"
+    for r in range(3):
+        assert int(o_loc[:, 1 + r].sum()) == c_opp[r], f"[{label}] o_loc opp[{r}] sum != c_opp[{r}]"
+
+    o_hc, *_ = extract_gen6_oracle_labels(state, viewer, state.rule_config)
+    for r in range(3):
+        assert np.array_equal(o_hc[r], o_loc[:, 1 + r]), f"[{label}] opp_hand_counts[{r}] != o_loc"
+
+
+def test_v9_exact_physical_conservation_all_win_types():
+    """P0-2.2: Verify exact 0 integer conservation error across no-win, self-draw, discard, multi-ron, rob-kong, and 2-winners."""
+    game, rec = _advance_to_midgame(seed=7721, target_steps=45)
+    viewer = next_actor(game)
+    legal = game.legal_actions(viewer)
+
+    # 1. No winners (normal play after swap_three)
+    _assert_zero_conservation_error(game.state, rec, viewer, legal, "no_winners")
+
+    # 2. Single self-draw winner (opp 1 won by self_draw; win tile stays in hands[opp1] AND is publicly known)
+    st_sd = copy.deepcopy(game.state)
+    opp1 = (viewer + 1) % 4
+    sd_ti = next(ti for ti, c in enumerate(st_sd.hands[opp1].counts) if c > 0)
+    st_sd.won[opp1] = True
+    st_sd.win_order.append(opp1)
+    st_sd.win_records[opp1] = WinRecord(tile=Tile.from_index(sd_ti), kind="self_draw", from_player=None)
+    _assert_zero_conservation_error(st_sd, rec, viewer, legal, "one_self_draw")
+
+    # 3. Single discard win AND multi-ron (一炮双响 sharing ONE river tile!)
+    st_mr = copy.deepcopy(game.state)
+    opp2 = (viewer + 2) % 4
+    # Ensure viewer has a river tile to act as the shared discard win tile
+    if not st_mr.rivers[viewer]:
+        d_ti = next(ti for ti, c in enumerate(st_mr.hands[viewer].counts) if c > 0)
+        st_mr.hands[viewer].counts[d_ti] -= 1
+        st_mr.rivers[viewer].append(Tile.from_index(d_ti))
+    shared_wt = st_mr.rivers[viewer][-1]
+    st_mr.won[opp1] = True
+    st_mr.won[opp2] = True
+    st_mr.win_order.extend([opp1, opp2])
+    st_mr.win_records[opp1] = WinRecord(tile=shared_wt, kind="discard", from_player=viewer)
+    st_mr.win_records[opp2] = WinRecord(tile=shared_wt, kind="discard", from_player=viewer)
+    _assert_zero_conservation_error(st_mr, rec, viewer, legal, "multi_ron_two_discard_winners")
+
+    # 4. Pending rob-kong (tile still in kong_player's hand, publicly declared)
+    st_prk = copy.deepcopy(game.state)
+    opp3 = (viewer + 3) % 4
+    rk_ti = next(ti for ti, c in enumerate(st_prk.hands[opp3].counts) if c > 0)
+    st_prk.pending_rob_kong = PendingRobKong(
+        kong_player=opp3, tile=Tile.from_index(rk_ti), winners=[opp1], robbers=[opp2], immediate=True
+    )
+    st_prk.won[opp2] = True
+    st_prk.win_records[opp2] = WinRecord(tile=Tile.from_index(rk_ti), kind="rob_kong", from_player=opp3)
+    _assert_zero_conservation_error(st_prk, rec, viewer, legal, "pending_rob_kong_in_flight")
+
+    # 5. Resolved rob-kong (2 robbers share 1 robbed tile removed from kong_player's hand!)
+    st_rrk = copy.deepcopy(game.state)
+    st_rrk.hands[opp3].counts[rk_ti] -= 1  # matches _resolve_rob_kong removal
+    st_rrk.won[opp1] = True
+    st_rrk.won[opp2] = True
+    st_rrk.win_records[opp1] = WinRecord(tile=Tile.from_index(rk_ti), kind="rob_kong", from_player=opp3)
+    st_rrk.win_records[opp2] = WinRecord(tile=Tile.from_index(rk_ti), kind="rob_kong", from_player=opp3)
+    _assert_zero_conservation_error(st_rrk, rec, viewer, legal, "resolved_multi_rob_kong")
+
+    # 6. Mixed 2 winners (1 self-draw + 1 discard win)
+    st_mix = copy.deepcopy(st_sd)
+    st_mix.won[opp2] = True
+    st_mix.win_order.append(opp2)
+    st_mix.win_records[opp2] = WinRecord(tile=shared_wt, kind="discard", from_player=viewer)
+    if not st_mix.rivers[viewer]:
+        st_mix.rivers[viewer].append(shared_wt)
+        st_mix.hands[viewer].counts[shared_wt.index] -= 1
+    _assert_zero_conservation_error(st_mix, rec, viewer, legal, "two_winners_self_draw_plus_discard")
+
+
+def test_gen6_won_and_void_risk_mask_invariance():
+    """P0-2.3: Won seats & opp void suits must have 0.000000 effect on aggregate risk & discard coupling,
+    while unvoided seats' concealed hand beliefs (`opp_hand_exp`) are never forcibly zeroed."""
+    torch.manual_seed(123)
+    game, rec = _advance_to_midgame(seed=7727, target_steps=50)
+    viewer = next_actor(game)
+    legal = game.legal_actions(viewer)
+    t_np, o_np, g_np, st_np, sm_np, m_np = encode_v9_from_game(game.state, rec, viewer, legal)
+
+    cfg = TileSeqNetConfig(
+        tile_dim=V9_TILE_DIM,
+        opp_dim=V9_OPP_DIM,
+        global_dim=V9_GLOBAL_DIM,
+        seq_len=V9_SEQ_LEN,
+        seq_meta_dim=V9_SEQ_META_DIM,
+        d_model=64,
+        d_seq=48,
+        conv_blocks=1,
+        transformer_layers=1,
+        seq_layers=1,
+        num_heads=4,
+        enable_cross_attn=True,
+        enable_aux_heads=True,
+        enable_gen4_aux_heads=True,
+        enable_qidu_aux_head=True,
+        enable_belief_feedback=True,
+        enable_next_opp_head=True,
+        enable_relational_seq=True,
+        enable_opp_entity=True,
+        enable_gen6_belief_heads=True,
+        enable_structural_risk_coupling=True,
+    )
+    model = TileSeqNet(cfg).eval()
+
+    tile_t = torch.from_numpy(t_np).unsqueeze(0).clone()
+    opp_t = torch.from_numpy(o_np).unsqueeze(0).clone()
+    glob_t = torch.from_numpy(g_np).unsqueeze(0).clone()
+    seq_tt = torch.from_numpy(st_np).unsqueeze(0)
+    seq_mt = torch.from_numpy(sm_np).unsqueeze(0)
+    mask_t = torch.from_numpy(m_np).unsqueeze(0)
+
+    # Mark relative seat 1 as WON (glob_t[0, 16] = 1.0); relative seat 2 & 3 as active & void in Wan (0..9)
+    glob_t[0, 16] = 1.0
+    glob_t[0, 17] = 0.0
+    glob_t[0, 18] = 0.0
+    tile_t[0, 0:9, 28] = 1.0  # rel seat 2 void in Wan
+    tile_t[0, 0:9, 29] = 1.0  # rel seat 3 void in Wan
+
+    with torch.no_grad():
+        h, g, opp_tokens = model._encode_backbone(tile_t, glob_t, seq_tt, seq_mt, opp_obs=opp_t)
+        aux_base = model._compute_aux_logits(h, g, opp_tokens, tile_t, glob_t)
+
+        # All active opponents are void in Wan (0..9), so union deal-in risk on Wan must be ~0!
+        wan_dealin_p = torch.sigmoid(aux_base["dealin_logits"][0, 0:9])
+        assert float(wan_dealin_p.max().item()) < 1e-4, f"Void suit dealin not masked: {wan_dealin_p}"
+
+        # Concealed hand belief `opp_hand_exp` for active opp 2 on void suit Wan must NOT be forcibly zeroed
+        # (unvoided opponents may still hold void tiles!).
+        wan_unseen = (tile_t[0, 0:9, 9] * 4.0).sum().item()
+        if wan_unseen > 0.5:
+            assert float(aux_base["opp_hand_exp"][0, 1, 0:9].sum().item()) > 0.0
+
+        # Perturb WON opponent (rel seat 0)'s risk/shanten/fan/payout predictions wildly -> MUST cause 0.000000 change!
+        h_a, g_a, risk_a = model._apply_belief_feedback(h, g, aux_base, tile_t, glob_t)
+        pol_a, _ = model._policy_and_value(h_a, g_a, legal_mask=mask_t, risk_discard_shift=risk_a)
+
+        aux_pert = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in aux_base.items()}
+        aux_pert["opp_dealin_logits"][:, 0, :] += 50.0
+        aux_pert["opp_pong_trap_logits"][:, 0, :] += 50.0
+        aux_pert["opp_dealin_pay"][:, 0, :] += 100.0
+        aux_pert["opp_shanten_logits"][:, 0, :] += 20.0
+        aux_pert["opp_fan_logits"][:, 0, :] += 20.0
+        aux_pert["opp_tenpai_logits"][:, 0] += 50.0
+        aux_pert["opp_pure_logits"][:, 0, :] += 50.0
+        aux_pert["opp_qidu_logits"][:, 0] += 50.0
+
+        h_b, g_b, risk_b = model._apply_belief_feedback(h, g, aux_pert, tile_t, glob_t)
+        pol_b, _ = model._policy_and_value(h_b, g_b, legal_mask=mask_t, risk_discard_shift=risk_b)
+
+        assert float((risk_a - risk_b).abs().max().item()) == 0.0, "Won opponent leaked into risk_shift!"
+        assert float((h_a - h_b).abs().max().item()) == 0.0, "Won opponent leaked into tile belief feedback!"
+        assert float((g_a - g_b).abs().max().item()) == 0.0, "Won opponent leaked into global belief feedback!"
+        assert float((pol_a - pol_b).abs().max().item()) == 0.0, "Won opponent leaked into policy logits!"
+
+        # Diagnostic ablation switches work cleanly
+        out_no_risk = model.forward(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t, opp_obs=opp_t, disable_risk_coupling=True)
+        out_full = model.forward(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t, opp_obs=opp_t)
+        assert out_no_risk.policy_logits.shape == out_full.policy_logits.shape

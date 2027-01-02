@@ -394,10 +394,8 @@ class ExactEndgameNeuralPolicy(BasePolicy):
         if len(actions) == 1:
             return actions[0]
 
-        # Single neural forward pass for both top-1 pick and tie-breaking priors
-        enc_fn = encode_v8_from_game if self.base.is_v8 else encode_v7_from_game
-        tensors = enc_fn(engine_state, recorder, actor, actions)
-        logits, _val = self.base._infer_tensors(*tensors)
+        # Single neural forward pass for both top-1 pick and tie-breaking priors (supports v7/v8/v9)
+        logits, _val = self.base.infer_from_game(engine_state, recorder, actor, actions)
         lead_idx = int(torch.argmax(logits).item())
         lead_act = next((a for a in actions if engine_action_to_index(a) == lead_idx), actions[0])
 

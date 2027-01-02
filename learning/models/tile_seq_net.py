@@ -81,6 +81,7 @@ class TileSeqAuxOutput(NamedTuple):
     opp_pong_trap_logits: torch.Tensor | None = None  # [B, 3, 27] P(discard t lets unready opp r pong->tenpai)
     opp_shanten_logits: torch.Tensor | None = None    # [B, 3, 4]  0/1/2/3+ shanten class logits
     opp_fan_logits: torch.Tensor | None = None        # [B, 3, 4]  0/1/2/3+ expected fan when tenpai
+    opp_dealin_pay: torch.Tensor | None = None        # [B, 3, 27] conditional discard deal-in payout (pts)
 
 
 @dataclass(frozen=True)
@@ -695,6 +696,7 @@ class TileSeqNet(nn.Module):
             self.sinkhorn = _SinkhornConservation(n_iters=6)
             self.opp_has_tile_head = nn.Linear(pair_h + 1, 1)       # [B, 3, 27] (conditioned on conserved exp count!)
             self.opp_dealin_head = nn.Linear(pair_h + 1, 1)         # [B, 3, 27]
+            self.opp_dealin_pay_head = nn.Linear(pair_h + 1, 1)     # [B, 3, 27] conditional payout (pts)
             self.opp_pong_trap_head = nn.Linear(pair_h + 1, 1)      # [B, 3, 27]
             opp_feat_dim = c.d_model if c.enable_opp_entity else (c.d_model * 2)
             self.opp_shanten_head = nn.Linear(opp_feat_dim, 4 if c.enable_opp_entity else 12)
@@ -717,6 +719,7 @@ class TileSeqNet(nn.Module):
             self.sinkhorn = None
             self.opp_has_tile_head = None
             self.opp_dealin_head = None
+            self.opp_dealin_pay_head = None
             self.opp_pong_trap_head = None
             self.opp_shanten_head = None
             self.opp_fan_head = None
@@ -968,6 +971,7 @@ class TileSeqNet(nn.Module):
             "opp_pong_trap_logits": None,
             "opp_shanten_logits": None,
             "opp_fan_logits": None,
+            "opp_dealin_pay": None,
         }
 
         if self.sinkhorn is not None:
@@ -976,6 +980,16 @@ class TileSeqNet(nn.Module):
             assert self.opp_pot_head is not None and self.opp_has_tile_head is not None
             assert self.opp_dealin_head is not None and self.opp_pong_trap_head is not None
             assert self.opp_shanten_head is not None and self.opp_fan_head is not None
+
+            # Public legal risk masks (never mask concealed hand distribution opp_hand_exp!):
+            # - Won opponents (global_obs[:, 16:19] > 0.5) cannot win or pong any tile.
+            # - Opponent declared void suit (tile_obs[:, :, 27:30] > 0.5) cannot be won or ponged by that opp.
+            opp_active = global_obs[:, 16:19].float() < 0.5                                 # [B, 3]
+            opp_not_void = (tile_obs[:, :, 27:30].float() < 0.5).transpose(1, 2)            # [B, 3, 27]
+            can_win_mask = opp_active.unsqueeze(-1) & opp_not_void                          # [B, 3, 27]
+            u_t_int = torch.round(tile_obs[:, :, 9].float() * 4.0)                          # [B, 27]
+            opp_sz_ge2 = torch.round(global_obs[:, 20:23].float() * 14.0) >= 2.0            # [B, 3]
+            can_pong_mask = can_win_mask & opp_sz_ge2.unsqueeze(-1) & (u_t_int.unsqueeze(1) >= 1.5)
 
             # Pairwise interaction [B, 3, 27, pair_h]
             if opp_tokens is None:
@@ -999,10 +1013,15 @@ class TileSeqNet(nn.Module):
 
             opp_has_tile_logits = self.opp_has_tile_head(pair_plus).squeeze(-1)   # [B, 3, 27]
             opp_dealin_logits = self.opp_dealin_head(pair_plus).squeeze(-1)       # [B, 3, 27]
+            opp_dealin_pay = (
+                F.softplus(self.opp_dealin_pay_head(pair_plus).squeeze(-1).float()) + 0.5
+                if self.opp_dealin_pay_head is not None
+                else None
+            )
             opp_pong_trap_logits = self.opp_pong_trap_head(pair_plus).squeeze(-1) # [B, 3, 27]
 
             # Derive conserved tile_loc_logits directly from Sinkhorn proportions so tile_loc obeys conservation!
-            u_t = torch.round(tile_obs[:, :, 9].float() * 4.0).clamp(min=1e-4)
+            u_t = u_t_int.clamp(min=1e-4)
             loc_probs = (conserved.transpose(1, 2) / u_t.unsqueeze(-1)).clamp(min=1e-6)
             out["tile_loc_logits"] = torch.log(loc_probs).to(h.dtype)
 
@@ -1018,21 +1037,30 @@ class TileSeqNet(nn.Module):
                 opp_shanten_logits = self.opp_shanten_head(g).view(bsz, 3, 4)
                 opp_fan_logits = self.opp_fan_head(g).view(bsz, 3, 4)
 
-            # Fuse per-opponent dealin union into aggregate dealin_logits for guaranteed coherence
-            p_opp_d = torch.sigmoid(opp_dealin_logits.float())
+            # Strictly mask won seats & opponent void suits before aggregating union dealin / pong_trap risk!
+            p_opp_d = torch.sigmoid(opp_dealin_logits.float()) * can_win_mask.float()
             p_union = (1.0 - torch.prod(1.0 - p_opp_d, dim=1)).clamp(1e-5, 1.0 - 1e-5)
             union_logit = torch.logit(p_union).to(dealin_logits.dtype)
-            out["dealin_logits"] = 0.5 * dealin_logits + 0.5 * union_logit
+            any_can_win = can_win_mask.any(dim=1)
+            fused_dealin = 0.5 * dealin_logits + 0.5 * union_logit
+            out["dealin_logits"] = torch.where(
+                any_can_win, fused_dealin, torch.full_like(fused_dealin, -12.0)
+            )
 
             if pong_trap_logits is not None:
-                p_opp_pt = torch.sigmoid(opp_pong_trap_logits.float())
+                p_opp_pt = torch.sigmoid(opp_pong_trap_logits.float()) * can_pong_mask.float()
                 p_pt_u = (1.0 - torch.prod(1.0 - p_opp_pt, dim=1)).clamp(1e-5, 1.0 - 1e-5)
-                out["pong_trap_logits"] = 0.5 * pong_trap_logits + 0.5 * torch.logit(p_pt_u).to(pong_trap_logits.dtype)
+                any_can_pong = can_pong_mask.any(dim=1)
+                fused_pt = 0.5 * pong_trap_logits + 0.5 * torch.logit(p_pt_u).to(pong_trap_logits.dtype)
+                out["pong_trap_logits"] = torch.where(
+                    any_can_pong, fused_pt, torch.full_like(fused_pt, -12.0)
+                )
 
             out["opp_hand_exp"] = opp_hand_exp
             out["wall_exp"] = wall_exp
             out["opp_has_tile_logits"] = opp_has_tile_logits
             out["opp_dealin_logits"] = opp_dealin_logits
+            out["opp_dealin_pay"] = opp_dealin_pay
             out["opp_pong_trap_logits"] = opp_pong_trap_logits
             out["opp_shanten_logits"] = opp_shanten_logits
             out["opp_fan_logits"] = opp_fan_logits
@@ -1044,8 +1072,12 @@ class TileSeqNet(nn.Module):
         h: torch.Tensor,
         g: torch.Tensor,
         aux: dict[str, torch.Tensor | None],
+        tile_obs: torch.Tensor,
+        global_obs: torch.Tensor,
         *,
         direct_drop_prob: float = 0.0,
+        disable_belief_feedback: bool = False,
+        disable_risk_coupling: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         risk_shift: torch.Tensor | None = None
         if not aux or aux.get("dealin_logits") is None:
@@ -1055,24 +1087,43 @@ class TileSeqNet(nn.Module):
         dt = h.dtype
         dev = h.device
 
+        # Shared public legal risk masks (excludes won seats & opp void suits from risk feedback & logit penalty)
+        opp_active = (global_obs[:, 16:19].float() < 0.5)                                   # [B, 3]
+        opp_not_void = (tile_obs[:, :, 27:30].float() < 0.5).transpose(1, 2)                # [B, 3, 27]
+        can_win_mask = (opp_active.unsqueeze(-1) & opp_not_void).float()                    # [B, 3, 27]
+        u_t_int = torch.round(tile_obs[:, :, 9].float() * 4.0)                              # [B, 27]
+        opp_sz_ge2 = (torch.round(global_obs[:, 20:23].float() * 14.0) >= 2.0)              # [B, 3]
+        can_pong_mask = (
+            (opp_active.unsqueeze(-1) & opp_not_void & opp_sz_ge2.unsqueeze(-1) & (u_t_int.unsqueeze(1) >= 1.5))
+        ).float()
+
         # Optional direct-path feature dropout during SL belief-warmup epochs to defeat shortcut learning
         if self.training and direct_drop_prob > 0.0:
             h = F.dropout(h, p=direct_drop_prob, training=True)
 
         # Gen6 Active Structured Belief Feedback v2 + Structural Payout Risk Coupling
-        if self.belief_v2_tile_mlp is not None and aux.get("opp_dealin_logits") is not None:
+        if (
+            not disable_belief_feedback
+            and self.belief_v2_tile_mlp is not None
+            and aux.get("opp_dealin_logits") is not None
+        ):
             with torch.no_grad():
-                p_opp_d = torch.sigmoid(aux["opp_dealin_logits"].float())          # [B, 3, 27]
-                p_opp_pt = torch.sigmoid(aux["opp_pong_trap_logits"].float())      # [B, 3, 27]
-                p_opp_has = torch.sigmoid(aux["opp_has_tile_logits"].float())      # [B, 3, 27]
-                exp_norm = (aux["opp_hand_exp"].float() / 4.0).clamp(0.0, 1.0)     # [B, 3, 27]
-                p_sh = torch.softmax(aux["opp_shanten_logits"].float(), dim=-1)    # [B, 3, 4]
-                p_fan = torch.softmax(aux["opp_fan_logits"].float(), dim=-1)       # [B, 3, 4]
-                fan_w = self.fan_payout_weights.to(dev, dtype=torch.float32)       # [4]
-                exp_payout = (p_fan * fan_w.view(1, 1, 4)).sum(dim=-1)             # [B, 3]
-                w_dealin = p_opp_d * exp_payout.unsqueeze(-1)                      # [B, 3, 27]
-                p_wall = torch.softmax(aux["tile_loc_logits"].float(), dim=-1)[:, :, 0:1]  # [B, 27, 1]
-                p_d_union = torch.sigmoid(aux["dealin_logits"].float()).unsqueeze(-1)      # [B, 27, 1]
+                p_opp_d = torch.sigmoid(aux["opp_dealin_logits"].float()) * can_win_mask      # [B, 3, 27]
+                p_opp_pt = torch.sigmoid(aux["opp_pong_trap_logits"].float()) * can_pong_mask # [B, 3, 27]
+                p_opp_has = torch.sigmoid(aux["opp_has_tile_logits"].float())                 # [B, 3, 27] (unmasked hand!)
+                exp_norm = (aux["opp_hand_exp"].float() / 4.0).clamp(0.0, 1.0)                # [B, 3, 27] (unmasked hand!)
+                act_3 = opp_active.float()                                                    # [B, 3]
+                p_sh = torch.softmax(aux["opp_shanten_logits"].float(), dim=-1) * act_3.unsqueeze(-1)
+                p_fan = torch.softmax(aux["opp_fan_logits"].float(), dim=-1) * act_3.unsqueeze(-1)
+                if aux.get("opp_dealin_pay") is not None:
+                    pay_scale = (aux["opp_dealin_pay"].float().clamp(0.0, 32.0) / 4.0) * can_win_mask
+                    w_dealin = p_opp_d * pay_scale                                            # [B, 3, 27]
+                else:
+                    fan_w = self.fan_payout_weights.to(dev, dtype=torch.float32)              # [4]
+                    exp_payout = (p_fan * fan_w.view(1, 1, 4)).sum(dim=-1)                    # [B, 3]
+                    w_dealin = p_opp_d * exp_payout.unsqueeze(-1)                             # [B, 3, 27]
+                p_wall = torch.softmax(aux["tile_loc_logits"].float(), dim=-1)[:, :, 0:1]     # [B, 27, 1]
+                p_d_union = torch.sigmoid(aux["dealin_logits"].float()).unsqueeze(-1)         # [B, 27, 1]
 
                 tile_fb = torch.cat(
                     [
@@ -1087,13 +1138,13 @@ class TileSeqNet(nn.Module):
                     dim=-1,
                 ).to(dt)  # [B, 27, 17]
 
-                p_pure = torch.sigmoid(aux["opp_pure_logits"].float()).reshape(bsz, 9)
+                p_pure = (torch.sigmoid(aux["opp_pure_logits"].float()) * act_3.unsqueeze(-1)).reshape(bsz, 9)
                 p_qidu = (
-                    torch.sigmoid(aux["opp_qidu_logits"].float())
+                    torch.sigmoid(aux["opp_qidu_logits"].float()) * act_3
                     if aux.get("opp_qidu_logits") is not None
                     else torch.zeros((bsz, 3), device=dev)
                 )
-                p_tp = torch.sigmoid(aux["opp_tenpai_logits"].float())
+                p_tp = torch.sigmoid(aux["opp_tenpai_logits"].float()) * act_3
                 glob_fb = torch.cat(
                     [p_sh.reshape(bsz, 12), p_fan.reshape(bsz, 12), p_pure, p_qidu, p_tp],
                     dim=-1,
@@ -1103,7 +1154,7 @@ class TileSeqNet(nn.Module):
             g = g + torch.tanh(self.belief_v2_glob_gate) * self.belief_v2_glob_mlp(glob_fb)
 
         # Legacy Gen5 Belief Feedback (preserved bit-for-bit for Gen5 checkpoints!)
-        elif self.belief_tile_mlp is not None:
+        elif not disable_belief_feedback and self.belief_tile_mlp is not None:
             dealin_l = aux["dealin_logits"]
             loc_l = aux["tile_loc_logits"]
             tenpai_l = aux["opp_tenpai_logits"]
@@ -1130,16 +1181,25 @@ class TileSeqNet(nn.Module):
             h = h + torch.tanh(self.belief_tile_gate) * self.belief_tile_mlp(tile_fb)
             g = g + torch.tanh(self.belief_glob_gate) * self.belief_glob_mlp(glob_fb)
 
-        # Explicit Structural Payout-Weighted Risk Coupling on Discard Logits
-        if self.risk_dealin_scale is not None and aux.get("opp_dealin_logits") is not None:
+        # Explicit Structural Payout-Weighted Risk Coupling on Discard Logits (masked for won/void seats!)
+        if (
+            not disable_risk_coupling
+            and self.risk_dealin_scale is not None
+            and aux.get("opp_dealin_logits") is not None
+        ):
             with torch.no_grad():
-                p_opp_d = torch.sigmoid(aux["opp_dealin_logits"].float())
-                p_opp_pt = torch.sigmoid(aux["opp_pong_trap_logits"].float())
-                p_fan = torch.softmax(aux["opp_fan_logits"].float(), dim=-1)
-                fan_w = self.fan_payout_weights.to(dev, dtype=torch.float32)
-                exp_payout = (p_fan * fan_w.view(1, 1, 4)).sum(dim=-1)          # [B, 3]
-                exp_dealin_cost = (p_opp_d * exp_payout.unsqueeze(-1)).sum(dim=1)  # [B, 27]
-                exp_pong_risk = p_opp_pt.max(dim=1).values                      # [B, 27]
+                p_opp_d = torch.sigmoid(aux["opp_dealin_logits"].float()) * can_win_mask
+                p_opp_pt = torch.sigmoid(aux["opp_pong_trap_logits"].float()) * can_pong_mask
+                if aux.get("opp_dealin_pay") is not None:
+                    # Exact additive multi-ron expected payout loss (normalized by 4 pts)
+                    pay_scale = (aux["opp_dealin_pay"].float().clamp(0.0, 32.0) / 4.0) * can_win_mask
+                    exp_dealin_cost = (p_opp_d * pay_scale).sum(dim=1)              # [B, 27]
+                else:
+                    p_fan = torch.softmax(aux["opp_fan_logits"].float(), dim=-1)
+                    fan_w = self.fan_payout_weights.to(dev, dtype=torch.float32)
+                    exp_payout = (p_fan * fan_w.view(1, 1, 4)).sum(dim=-1)          # [B, 3]
+                    exp_dealin_cost = (p_opp_d * exp_payout.unsqueeze(-1)).sum(dim=1)  # [B, 27]
+                exp_pong_risk = p_opp_pt.max(dim=1).values                          # [B, 27]
             risk_shift = (
                 F.softplus(self.risk_dealin_scale) * exp_dealin_cost
                 + F.softplus(self.risk_pong_scale) * exp_pong_risk
@@ -1157,12 +1217,23 @@ class TileSeqNet(nn.Module):
         opp_obs: torch.Tensor | None = None,
         *,
         direct_drop_prob: float = 0.0,
+        disable_belief_feedback: bool = False,
+        disable_risk_coupling: bool = False,
     ) -> TileSeqOutput:
         h, g, opp_tokens = self._encode_backbone(tile_obs, global_obs, seq_tiles, seq_meta, opp_obs=opp_obs)
         risk_shift: torch.Tensor | None = None
         if self.belief_tile_mlp is not None or self.belief_v2_tile_mlp is not None or self.risk_dealin_scale is not None:
             aux = self._compute_aux_logits(h, g, opp_tokens, tile_obs, global_obs)
-            h, g, risk_shift = self._apply_belief_feedback(h, g, aux, direct_drop_prob=direct_drop_prob)
+            h, g, risk_shift = self._apply_belief_feedback(
+                h,
+                g,
+                aux,
+                tile_obs,
+                global_obs,
+                direct_drop_prob=direct_drop_prob,
+                disable_belief_feedback=disable_belief_feedback,
+                disable_risk_coupling=disable_risk_coupling,
+            )
         policy_logits, value = self._policy_and_value(h, g, legal_mask=legal_mask, risk_discard_shift=risk_shift)
         return TileSeqOutput(policy_logits=policy_logits, value=value)
 
@@ -1180,7 +1251,7 @@ class TileSeqNet(nn.Module):
         risk_shift: torch.Tensor | None = None
         if self.belief_tile_mlp is not None or self.belief_v2_tile_mlp is not None or self.risk_dealin_scale is not None:
             aux = self._compute_aux_logits(h, g, opp_tokens, tile_obs, global_obs)
-            h, g, risk_shift = self._apply_belief_feedback(h, g, aux)
+            h, g, risk_shift = self._apply_belief_feedback(h, g, aux, tile_obs, global_obs)
         policy_logits, value = self._policy_and_value(h, g, legal_mask=legal_mask, risk_discard_shift=risk_shift)
         return TileSeqOutput(policy_logits=policy_logits, value=value), g
 
@@ -1194,11 +1265,22 @@ class TileSeqNet(nn.Module):
         opp_obs: torch.Tensor | None = None,
         *,
         direct_drop_prob: float = 0.0,
+        disable_belief_feedback: bool = False,
+        disable_risk_coupling: bool = False,
     ) -> tuple[TileSeqAuxOutput, torch.Tensor]:
         """Single pass returning `(TileSeqAuxOutput, pooled_g)` for joint Asymmetric Critic + Online Oracle PPO."""
         h, g, opp_tokens = self._encode_backbone(tile_obs, global_obs, seq_tiles, seq_meta, opp_obs=opp_obs)
         aux = self._compute_aux_logits(h, g, opp_tokens, tile_obs, global_obs)
-        h_act, g_act, risk_shift = self._apply_belief_feedback(h, g, aux, direct_drop_prob=direct_drop_prob)
+        h_act, g_act, risk_shift = self._apply_belief_feedback(
+            h,
+            g,
+            aux,
+            tile_obs,
+            global_obs,
+            direct_drop_prob=direct_drop_prob,
+            disable_belief_feedback=disable_belief_feedback,
+            disable_risk_coupling=disable_risk_coupling,
+        )
         policy_logits, value = self._policy_and_value(h_act, g_act, legal_mask=legal_mask, risk_discard_shift=risk_shift)
         return (
             TileSeqAuxOutput(
@@ -1219,6 +1301,7 @@ class TileSeqNet(nn.Module):
                 opp_pong_trap_logits=aux.get("opp_pong_trap_logits"),
                 opp_shanten_logits=aux.get("opp_shanten_logits"),
                 opp_fan_logits=aux.get("opp_fan_logits"),
+                opp_dealin_pay=aux.get("opp_dealin_pay"),
             ),
             g_act,
         )
@@ -1233,6 +1316,8 @@ class TileSeqNet(nn.Module):
         opp_obs: torch.Tensor | None = None,
         *,
         direct_drop_prob: float = 0.0,
+        disable_belief_feedback: bool = False,
+        disable_risk_coupling: bool = False,
     ) -> TileSeqAuxOutput:
         out, _ = self.forward_with_features_and_aux(
             tile_obs,
@@ -1242,6 +1327,8 @@ class TileSeqNet(nn.Module):
             legal_mask=legal_mask,
             opp_obs=opp_obs,
             direct_drop_prob=direct_drop_prob,
+            disable_belief_feedback=disable_belief_feedback,
+            disable_risk_coupling=disable_risk_coupling,
         )
         return out
 
@@ -1280,6 +1367,8 @@ class TileSeqNet(nn.Module):
             res["opp_pong_trap_prob"] = torch.sigmoid(out.opp_pong_trap_logits)
             res["opp_shanten_prob"] = torch.softmax(out.opp_shanten_logits, dim=-1)
             res["opp_fan_prob"] = torch.softmax(out.opp_fan_logits, dim=-1)
+            if out.opp_dealin_pay is not None:
+                res["opp_dealin_pay"] = out.opp_dealin_pay
         return res
 
 

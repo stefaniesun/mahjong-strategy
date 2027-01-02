@@ -725,6 +725,7 @@ class BeliefRolloutPolicy:
         self.model = self.base_policy.model
         self.device = self.base_policy.device
         self.is_v8 = self.base_policy.is_v8
+        self.is_v9 = self.base_policy.is_v9
         self.meta = self.base_policy.meta
         self.config = config or SearchConfig()
         self._call_counter = 0
@@ -742,16 +743,20 @@ class BeliefRolloutPolicy:
         actor: int,
         legal_actions: Sequence[Action],
     ) -> tuple[np.ndarray, float, dict[str, np.ndarray]]:
-        enc_fn = encode_v8_from_game if self.is_v8 else encode_v7_from_game
-        tile_np, glob_np, seq_t_np, seq_m_np, mask_np = enc_fn(state, recorder, actor, legal_actions)
+        tile_np, glob_np, seq_t_np, seq_m_np, mask_np, opp_np = self.base_policy.encode_from_game(
+            state, recorder, actor, legal_actions
+        )
         tile_t = torch.from_numpy(tile_np).unsqueeze(0).to(self.device)
         glob_t = torch.from_numpy(glob_np).unsqueeze(0).to(self.device)
         seq_tt = torch.from_numpy(seq_t_np).unsqueeze(0).to(self.device)
         seq_mt = torch.from_numpy(seq_m_np).unsqueeze(0).to(self.device)
         mask_t = torch.from_numpy(mask_np).unsqueeze(0).to(self.device)
+        opp_t = torch.from_numpy(opp_np).unsqueeze(0).to(self.device) if opp_np is not None else None
 
         if getattr(self.model.config, "enable_aux_heads", False):
-            out = self.model.forward_with_aux(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+            out = self.model.forward_with_aux(
+                tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t, opp_obs=opp_t
+            )
             probs = torch.softmax(out.policy_logits[0], dim=-1).cpu().numpy()
             val = float(out.value[0].item())
             beliefs = {
@@ -761,7 +766,7 @@ class BeliefRolloutPolicy:
                 "opp_pure_prob": torch.sigmoid(out.opp_pure_logits[0]).cpu().numpy(),
             }
         else:
-            out = self.model(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+            out = self.model(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t, opp_obs=opp_t)
             probs = torch.softmax(out.policy_logits[0], dim=-1).cpu().numpy()
             val = float(out.value[0].item())
             beliefs = {
@@ -780,21 +785,23 @@ class BeliefRolloutPolicy:
         """Run one batched forward pass of the base neural model for multiple rollout branches."""
         if not items:
             return []
-        enc_fn = encode_v8_from_game if self.is_v8 else encode_v7_from_game
-        t_list, g_list, st_list, sm_list, m_list = [], [], [], [], []
+        t_list, g_list, st_list, sm_list, m_list, o_list = [], [], [], [], [], []
         for st, rec, act_seat, leg in items:
-            t_np, g_np, st_np, sm_np, m_np = enc_fn(st, rec, act_seat, leg)
+            t_np, g_np, st_np, sm_np, m_np, o_np = self.base_policy.encode_from_game(st, rec, act_seat, leg)
             t_list.append(t_np)
             g_list.append(g_np)
             st_list.append(st_np)
             sm_list.append(sm_np)
             m_list.append(m_np)
+            if o_np is not None:
+                o_list.append(o_np)
         tile_t = torch.from_numpy(np.stack(t_list, axis=0)).to(self.device)
         glob_t = torch.from_numpy(np.stack(g_list, axis=0)).to(self.device)
         seq_tt = torch.from_numpy(np.stack(st_list, axis=0)).to(self.device)
         seq_mt = torch.from_numpy(np.stack(sm_list, axis=0)).to(self.device)
         mask_t = torch.from_numpy(np.stack(m_list, axis=0)).to(self.device)
-        out = self.model(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t)
+        opp_t = torch.from_numpy(np.stack(o_list, axis=0)).to(self.device) if o_list else None
+        out = self.model(tile_t, glob_t, seq_tt, seq_mt, legal_mask=mask_t, opp_obs=opp_t)
         picked = out.policy_logits.argmax(dim=-1).cpu().tolist()
         chosen_acts: list[Action] = []
         for (_st, _rec, _seat, leg), idx in zip(items, picked):
@@ -814,20 +821,21 @@ class BeliefRolloutPolicy:
     ) -> np.ndarray:
         if not states_and_recs:
             return np.zeros((0,), dtype=np.float32)
-        enc_fn = encode_v8_from_game if self.is_v8 else encode_v7_from_game
-        t_list, g_list, st_list, sm_list, m_list = [], [], [], [], []
+        t_list, g_list, st_list, sm_list, o_list = [], [], [], [], []
         for st, rec in states_and_recs:
-            t_np, g_np, st_np, sm_np, m_np = enc_fn(st, rec, viewer, [])
+            t_np, g_np, st_np, sm_np, _m_np, o_np = self.base_policy.encode_from_game(st, rec, viewer, [])
             t_list.append(t_np)
             g_list.append(g_np)
             st_list.append(st_np)
             sm_list.append(sm_np)
-            m_list.append(m_np)
+            if o_np is not None:
+                o_list.append(o_np)
         tile_t = torch.from_numpy(np.stack(t_list, axis=0)).to(self.device)
         glob_t = torch.from_numpy(np.stack(g_list, axis=0)).to(self.device)
         seq_tt = torch.from_numpy(np.stack(st_list, axis=0)).to(self.device)
         seq_mt = torch.from_numpy(np.stack(sm_list, axis=0)).to(self.device)
-        out = self.model(tile_t, glob_t, seq_tt, seq_mt, legal_mask=None)
+        opp_t = torch.from_numpy(np.stack(o_list, axis=0)).to(self.device) if o_list else None
+        out = self.model(tile_t, glob_t, seq_tt, seq_mt, legal_mask=None, opp_obs=opp_t)
         return out.value.float().cpu().numpy()
 
     def _select_candidates(

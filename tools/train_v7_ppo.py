@@ -1565,6 +1565,10 @@ class _AuxShardReplayBuffer:
                 torch.from_numpy(sh["oracle_opp_shanten"][sl].astype(np.int64)).to(device, non_blocking=True),
                 torch.from_numpy(sh["oracle_opp_fan"][sl].astype(np.int64)).to(device, non_blocking=True),
             ])
+            if "oracle_opp_dealin_pay" in sh:
+                oracle_items.append(
+                    torch.from_numpy(sh["oracle_opp_dealin_pay"][sl].astype(np.float32)).to(device, non_blocking=True)
+                )
         opp_t = (
             torch.from_numpy(sh["opp_obs"][sl].astype(np.float32)).to(device, non_blocking=True)
             if "opp_obs" in sh
@@ -1660,6 +1664,12 @@ def main() -> None:
         help="Per-decision exponential decay of paired advantage weight w_t = w0 * decay^t (default 0.85; 1.0 = flat)",
     )
     parser.add_argument("--anchor-prob", type=float, default=0.2, help="Prob of playing vs frozen anchor")
+    parser.add_argument(
+        "--league-prob",
+        type=float,
+        default=0.0,
+        help="Stratified prob of sampling from --league-opponents vs dynamic snapshots (0 = legacy uniform mix; e.g. 0.35)",
+    )
     parser.add_argument("--snapshot-every", type=int, default=25, help="Save snapshot every N updates")
     parser.add_argument(
         "--elite-only-snapshots",
@@ -2023,17 +2033,33 @@ def main() -> None:
             pg["lr"] = lr_now * float(pg.get("lr_mult", 1.0))
 
         # Pick opponent for this rollout (None if pure 4-seat self-play)
+        # Supports stratified sampling (--league-prob > 0): anchor_prob -> league_prob -> recent snapshots
         combined_pool = fixed_league_paths + snapshot_paths
         if args.learner_seats >= 4:
             opp = None
             opp_label = "self4"
+            opp_bucket = "self4"
         elif not combined_pool or rng.random() < args.anchor_prob:
             opp = anchor
             opp_label = "anchor"
+            opp_bucket = "anchor"
+        elif args.league_prob > 0.0 and fixed_league_paths and (
+            not snapshot_paths or rng.random() < (args.league_prob / max(1e-6, 1.0 - args.anchor_prob))
+        ):
+            pick = rng.choice(fixed_league_paths)
+            opp = _get_opp_model(pick)
+            opp_label = f"league:{Path(pick).parent.name}/{Path(pick).stem}"
+            opp_bucket = "league"
+        elif args.league_prob > 0.0 and snapshot_paths:
+            pick = rng.choice(snapshot_paths)
+            opp = _get_opp_model(pick)
+            opp_label = Path(pick).stem
+            opp_bucket = "snapshot"
         else:
             pick = rng.choice(combined_pool)
             opp = _get_opp_model(pick)
             opp_label = Path(pick).stem
+            opp_bucket = "league" if pick in fixed_league_paths else "snapshot"
 
         if args.paired_rollout and opp is not None and args.learner_seats in (1, 2):
             batch, r_stats, seed_cursor = _collect_paired_rollout_games(
@@ -2244,6 +2270,7 @@ def main() -> None:
                                 w_gen6_opp_pong=0.4 if has_g6_head else 0.0,
                                 w_gen6_shanten=0.6 if has_g6_head else 0.0,
                                 w_gen6_fan=0.4 if has_g6_head else 0.0,
+                                w_gen6_pay=0.5 if has_g6_head else 0.0,
                                 stage_weights=sw_rep,
                             )
                         loss = loss + float(args.aux_replay_coef) * r_aux_loss.float()
@@ -2356,6 +2383,7 @@ def main() -> None:
             "lr": round(lr_now, 8),
             "warmup": is_warmup,
             "opp": opp_label,
+            "opp_bucket": opp_bucket,
             "rollout_games": r_stats["games"],
             "rollout_samples": n_samples,
             "rollout_score": round(r_stats["mean_score"], 4),
