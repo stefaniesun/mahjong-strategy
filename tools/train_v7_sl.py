@@ -635,6 +635,23 @@ def main() -> None:
     best_path = args.out / "best_v7_sl.pt"
     state_path = args.out / "latest_v7_sl_trainstate.pt"
     hist_path = args.out / "reports" / "v7_sl_history.json"
+    split_path = args.out / "reports" / "sl_split.json"
+    train_shard_names = [p.name for p in train_shards]
+    val_shard_names = [p.name for p in val_shards] if len(shards) > 1 else []
+    split_path.write_text(
+        json.dumps(
+            {
+                "data_dir": str(args.data_dir),
+                "total_shards": len(shards),
+                "n_val_shards": len(val_shard_names),
+                "train_shards": train_shard_names,
+                "val_shards": val_shard_names,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
 
     schema = _shard_schema(shards[0])
     has_oracle = bool(schema["has_oracle"])
@@ -855,7 +872,13 @@ def main() -> None:
                 model,
                 epoch,
                 val_m,
-                extra={"data_dir": str(args.data_dir), "train_samples": tr_n},
+                extra={
+                    "data_dir": str(args.data_dir),
+                    "train_samples": tr_n,
+                    "train_shards": train_shard_names,
+                    "val_shards": val_shard_names,
+                    "n_val_shards": len(val_shard_names),
+                },
             )
 
         tmp_st = state_path.with_suffix(".tmp.pt")
@@ -867,6 +890,8 @@ def main() -> None:
                 "model_state_dict": model.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scaler_state_dict": scaler.state_dict() if scaler.is_enabled() else None,
+                "train_shards": train_shard_names,
+                "val_shards": val_shard_names,
                 "history": history,
             },
             tmp_st,

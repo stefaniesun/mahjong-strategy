@@ -18,12 +18,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from engine.config import active_rule_config
 from learning.models.tile_seq_net import TileSeqNet, TileSeqNetConfig
 from tools.promote_v7_gen import (
     ARENA_SEED_BASE,
     DEFAULT_REGISTRY,
     NEURAL_SEED_BASE,
     _cmd_arena,
+    _rule_config_dict,
     choose_fresh_seed_start,
     diagnose_arena_losses,
     evaluate_promotion_decision,
@@ -109,6 +111,7 @@ def _make_synthetic_arena(
         "seed_start": seed_start,
         "seed_min": seed_start,
         "seed_max": seed_start + deals - 1,
+        "rule_config": _rule_config_dict(active_rule_config()),
         "games": games,
     }
     if cand_sha or champ_sha:
@@ -322,6 +325,7 @@ def test_cmd_arena_rejects_all_review_p0_counterexamples_on_disk(tmp_path: Path)
                         "candidate_sha256": sha_a,
                         "parent_champion_id": "gen1_base",
                         "champion_sha256": sha_champ,
+                        "rule_config": _rule_config_dict(active_rule_config()),
                         "neural_seed_start": NEURAL_SEED_BASE,
                         "neural_seed_range": [NEURAL_SEED_BASE, NEURAL_SEED_BASE + 2499],
                         "neural_min_lcb": neural_min_lcb,
@@ -465,7 +469,8 @@ def promotion(tmp_path):
         "generations": [
             dict(gen_id="base", checkpoint=str(c), candidate_sha256=file_sha256(c), promoted=True),
             dict(gen_id="trial", checkpoint=str(a), candidate_sha256=file_sha256(a),
-                 parent_champion_id="base", champion_sha256=file_sha256(c), neural_passed=True,
+                 parent_champion_id="base", champion_sha256=file_sha256(c),
+                 rule_config=_rule_config_dict(active_rule_config()), neural_passed=True,
                  neural_gate=dict(deals=2500, games=10000, score_vs_sl=0.20, ci95=0.10), promoted=False),
         ],
     })

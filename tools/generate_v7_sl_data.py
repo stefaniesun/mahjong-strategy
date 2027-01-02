@@ -78,6 +78,91 @@ def _file_sha256(path: Path | None) -> str | None:
     return h.hexdigest()
 
 
+def _base_rule_dict(cfg: RuleConfig) -> dict:
+    return {
+        "base_score": int(cfg.base_score),
+        "max_fan": int(cfg.max_fan),
+        "self_draw_mode": str(cfg.self_draw_mode),
+        "enable_heavenly_hand": bool(cfg.enable_heavenly_hand),
+        "enable_earthly_hand": bool(cfg.enable_earthly_hand),
+        "enable_eighteen_arhats": bool(cfg.enable_eighteen_arhats),
+        "ming_gang_each": int(cfg.ming_gang_each),
+        "buji_gang_each": int(cfg.buji_gang_each),
+    }
+
+
+def _verify_resumed_shard(
+    shard_path: Path,
+    manifest_entry: dict,
+    *,
+    expected_shard_idx: int,
+    expected_seed_start: int,
+    expected_games: int,
+    expected_encoder_version: str,
+    expected_rule_mix: str,
+    expected_base_rule: dict,
+    expected_teachers: list[str],
+    expected_record_teachers: list[str],
+    expected_teacher_ckpt_sha: str | None,
+    expected_record_all_aux: bool,
+    expected_with_oracle: bool,
+    expected_with_gen4_oracle: bool,
+    expected_keep_forced: bool,
+    allow_teacher_switch: bool = False,
+) -> dict:
+    """Strictly verify a resumed shard's on-disk integrity, teacher weight SHA-256, and generation config."""
+    if not shard_path.is_file():
+        raise ValueError(f"Resume error: missing shard file {shard_path}")
+    try:
+        with np.load(shard_path) as data:
+            actual_samples = int(len(data["action_idx"]))
+            npz_meta = None
+            if "meta_json" in data.files:
+                npz_meta = json.loads(str(data["meta_json"].item()))
+    except Exception as exc:
+        raise ValueError(f"Resume error: corrupted or unreadable shard {shard_path.name}: {exc}") from exc
+
+    exp_samples = int(manifest_entry.get("samples", -1))
+    if actual_samples != exp_samples:
+        raise ValueError(
+            f"Resume error: {shard_path.name} sample count mismatch (npz={actual_samples} != manifest={exp_samples})"
+        )
+
+    man_prov = manifest_entry.get("provenance")
+    if npz_meta is not None and isinstance(man_prov, dict) and npz_meta != man_prov:
+        raise ValueError(f"Resume error: {shard_path.name} embedded meta_json disagrees with manifest provenance")
+    prov = npz_meta if isinstance(npz_meta, dict) else (man_prov if isinstance(man_prov, dict) else None)
+    if prov is None:
+        raise ValueError(
+            f"Resume error: {shard_path.name} lacks per-shard provenance (teacher_ckpt_sha256 / config). "
+            "Use a clean --out directory instead of resuming an unverified legacy dataset."
+        )
+
+    strict_checks = [
+        ("shard_idx", prov.get("shard_idx"), expected_shard_idx),
+        ("seed_start", prov.get("seed_start"), expected_seed_start),
+        ("games", prov.get("games"), expected_games),
+        ("encoder_version", prov.get("encoder_version"), expected_encoder_version),
+        ("rule_mix", prov.get("rule_mix"), expected_rule_mix),
+        ("base_rule_config", prov.get("base_rule_config"), expected_base_rule),
+        ("teacher_ckpt_sha256", prov.get("teacher_ckpt_sha256"), expected_teacher_ckpt_sha),
+        ("record_all_aux", bool(prov.get("record_all_aux")), bool(expected_record_all_aux)),
+        ("with_oracle", bool(prov.get("with_oracle")), bool(expected_with_oracle)),
+        ("with_gen4_oracle", bool(prov.get("with_gen4_oracle")), bool(expected_with_gen4_oracle)),
+        ("keep_forced", bool(prov.get("keep_forced")), bool(expected_keep_forced)),
+    ]
+    if not allow_teacher_switch:
+        strict_checks.append(("teachers", prov.get("teachers"), list(expected_teachers)))
+        strict_checks.append(("record_teachers", prov.get("record_teachers"), list(expected_record_teachers)))
+
+    mismatches = [f"{k}: shard={got!r} != current={exp!r}" for k, got, exp in strict_checks if got != exp]
+    if mismatches:
+        raise ValueError(
+            f"Resume config/weight mismatch on {shard_path.name}: {'; '.join(mismatches)}"
+        )
+    return prov
+
+
 def _release_caches() -> None:
     for name in _CACHE_MODULES:
         mod = sys.modules.get(name)
@@ -455,6 +540,8 @@ def _generate_shard(args: tuple) -> dict:
         encoder_version,
         rule_mix_spec,
         record_all_aux,
+        teacher_ckpt_str,
+        teacher_ckpt_sha,
         out_dir_str,
     ) = args
     import mahjong_rust
@@ -690,6 +777,23 @@ def _generate_shard(args: tuple) -> dict:
             arrays["oracle_big_dealin"] = np.stack(oracle_big_dealin_list, axis=0) if n else np.zeros((0, V7_NUM_TILES), dtype=np.uint8)
         if is_v8:
             arrays["oracle_next_opp_act"] = np.asarray(oracle_next_opp_list, dtype=np.int16)
+    shard_provenance = {
+        "shard_idx": int(shard_idx),
+        "seed_start": int(seed_start),
+        "games": int(num_games),
+        "encoder_version": f"rust.encoder.{encoder_version}",
+        "rule_mix": rule_mix_spec or "default",
+        "base_rule_config": _base_rule_dict(base_cfg),
+        "teachers": list(teacher_names),
+        "record_teachers": list(record_names or teacher_names),
+        "teacher_ckpt": str(teacher_ckpt_str),
+        "teacher_ckpt_sha256": teacher_ckpt_sha,
+        "record_all_aux": bool(record_all_aux),
+        "with_oracle": bool(with_oracle),
+        "with_gen4_oracle": bool(with_gen4_oracle),
+        "keep_forced": bool(keep_forced),
+    }
+    arrays["meta_json"] = np.asarray(json.dumps(shard_provenance, sort_keys=True, ensure_ascii=False))
     np.savez_compressed(tmp_path, **arrays)
     os.replace(tmp_path, shard_path)
     _release_caches()
@@ -705,6 +809,7 @@ def _generate_shard(args: tuple) -> dict:
         "samples": n,
         "teacher_samples": teacher_samples,
         "steps": total_steps,
+        "provenance": shard_provenance,
         "arbiter": {
             "enum_complete": arb_enum_complete,
             "enum_limit": arb_enum_limit,
@@ -775,7 +880,12 @@ def main() -> None:
         help="Also record trivial single-legal-action steps (default: skip them)",
     )
     parser.add_argument("--workers", type=int, default=max(1, (mp.cpu_count() or 4) - 1))
-    parser.add_argument("--resume", action="store_true", help="Skip shards already completed in manifest")
+    parser.add_argument("--resume", action="store_true", help="Skip shards already completed in manifest (with per-shard weight/config verification)")
+    parser.add_argument(
+        "--allow-teacher-switch",
+        action="store_true",
+        help="When --resume is set, allow existing verified shards to have different --teachers/--record-teachers (still strictly enforces teacher_ckpt_sha256, rule_config, encoder_version, and seed alignment)",
+    )
     parser.add_argument("--out", type=Path, default=Path("outputs/v7_sl_data_30k"))
     args = parser.parse_args()
 
@@ -810,17 +920,62 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     manifest_path = args.out / "manifest.json"
 
-    existing: dict[int, dict] = {}
-    if args.resume and manifest_path.exists():
-        old = json.loads(manifest_path.read_text(encoding="utf-8"))
-        for sh in old.get("shards", []):
-            if (args.out / sh["file"]).is_file():
-                existing[int(sh["shard_idx"])] = sh
+    from play.ai import DEFAULT_V7_PPO
 
+    resolved_teacher_ckpt = args.teacher_ckpt if args.teacher_ckpt is not None else DEFAULT_V7_PPO
+    teacher_ckpt_sha = _file_sha256(resolved_teacher_ckpt)
+    base_rule_meta = _base_rule_dict(active_rule_config())
     with_oracle = not args.no_oracle
     with_gen4_oracle = bool(with_oracle and args.with_gen4_oracle)
-    tasks = []
     num_shards = (args.games + args.shard_games - 1) // args.shard_games
+
+    existing: dict[int, dict] = {}
+    preserved_extra: dict[int, dict] = {}
+    if args.resume:
+        if manifest_path.exists():
+            old = json.loads(manifest_path.read_text(encoding="utf-8"))
+            old_by_idx = {int(sh["shard_idx"]): sh for sh in old.get("shards", [])}
+            for s_idx in range(num_shards):
+                expected_file = args.out / f"shard_{s_idx:04d}.npz"
+                if s_idx in old_by_idx:
+                    sh = old_by_idx[s_idx]
+                    sh_path = args.out / sh["file"]
+                    s_seed = args.seed_start + s_idx * args.shard_games
+                    s_games = min(args.shard_games, args.games - s_idx * args.shard_games)
+                    _verify_resumed_shard(
+                        sh_path,
+                        sh,
+                        expected_shard_idx=s_idx,
+                        expected_seed_start=s_seed,
+                        expected_games=s_games,
+                        expected_encoder_version=f"rust.encoder.{args.encoder_version}",
+                        expected_rule_mix=args.rule_mix or "default",
+                        expected_base_rule=base_rule_meta,
+                        expected_teachers=teacher_names,
+                        expected_record_teachers=record_names or teacher_names,
+                        expected_teacher_ckpt_sha=teacher_ckpt_sha,
+                        expected_record_all_aux=args.record_all_aux,
+                        expected_with_oracle=with_oracle,
+                        expected_with_gen4_oracle=with_gen4_oracle,
+                        expected_keep_forced=args.keep_forced,
+                        allow_teacher_switch=args.allow_teacher_switch,
+                    )
+                    existing[s_idx] = sh
+                elif expected_file.is_file():
+                    raise ValueError(
+                        f"Resume error: untracked orphan shard {expected_file.name} exists on disk without manifest entry"
+                    )
+            for s_idx, sh in old_by_idx.items():
+                if s_idx >= num_shards and (args.out / sh["file"]).is_file():
+                    preserved_extra[s_idx] = sh
+        else:
+            orphans = sorted(args.out.glob("shard_*.npz"))
+            if orphans:
+                raise ValueError(
+                    f"Resume error: found {len(orphans)} orphan shard(s) ({orphans[0].name}..) without manifest.json"
+                )
+
+    tasks = []
     for s_idx in range(num_shards):
         if s_idx in existing:
             continue
@@ -839,6 +994,8 @@ def main() -> None:
                 args.encoder_version,
                 args.rule_mix,
                 args.record_all_aux,
+                str(resolved_teacher_ckpt),
+                teacher_ckpt_sha,
                 str(args.out),
             )
         )
@@ -852,12 +1009,7 @@ def main() -> None:
     )
 
     t0 = time.time()
-    completed = dict(existing)
-
-    from play.ai import DEFAULT_V7_PPO
-
-    resolved_teacher_ckpt = args.teacher_ckpt if args.teacher_ckpt is not None else DEFAULT_V7_PPO
-    teacher_ckpt_sha = _file_sha256(resolved_teacher_ckpt)
+    completed = {**preserved_extra, **existing}
 
     def _save_manifest() -> None:
         shards_sorted = [completed[k] for k in sorted(completed.keys())]

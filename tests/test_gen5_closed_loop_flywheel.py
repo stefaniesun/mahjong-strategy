@@ -370,3 +370,415 @@ def test_p1_weighted_override_ce_and_aux_replay_missing_mask(tmp_path: Path):
     *_, flags = buf.sample_batch(8, torch.device("cpu"))
     assert flags == {"has_gen4": False, "has_next_opp": False, "has_qidu": False}
 
+
+def test_audit_p0_strict_promotion_rule_config_validation(tmp_path: Path):
+    """Audit P0-1: Formal promotion must validate ALL RuleConfig fields on BOTH Tier 1 and Tier 2.
+
+    Covers all 7 cases:
+    - normal active rule passes
+    - wrong max_fan rejected
+    - missing rule_config rejected
+    - empty {} rule_config rejected
+    - modified base_score (1->2) rejected
+    - modified ming_gang_each (1->0) rejected
+    - Tier 1 vs Tier 2 rule_config mismatch / missing Tier 1 rule_config rejected
+    """
+    import argparse
+    import json
+    from engine.config import active_rule_config
+    from tests.test_v7_phase_a_iteration import _make_synthetic_arena
+    from tools.promote_v7_gen import (
+        ARENA_SEED_BASE,
+        NEURAL_SEED_BASE,
+        _cmd_arena,
+        _rule_config_dict,
+        file_sha256,
+        load_registry,
+        save_registry,
+    )
+
+    cand = tmp_path / "cand.pt"
+    champ = tmp_path / "champ.pt"
+    cand.write_bytes(b"cand-weights")
+    champ.write_bytes(b"champ-weights")
+    sha_c = file_sha256(cand)
+    sha_ch = file_sha256(champ)
+    std_rule = _rule_config_dict(active_rule_config())
+
+    def _run_case(name: str, *, t2_rule_mode: str, t1_rule_override="STANDARD") -> bool:
+        reg_p = tmp_path / f"reg_{name}.json"
+        t1_entry = {
+            "gen_id": "trial",
+            "checkpoint": str(cand),
+            "candidate_sha256": sha_c,
+            "parent_champion_id": "base",
+            "champion_sha256": sha_ch,
+            "neural_seed_start": NEURAL_SEED_BASE,
+            "neural_seed_range": [NEURAL_SEED_BASE, NEURAL_SEED_BASE + 2499],
+            "neural_gate": {"deals": 2500, "games": 10000, "score_vs_sl": 0.25, "ci95": 0.08},
+            "neural_passed": True,
+            "promoted": False,
+        }
+        if t1_rule_override == "STANDARD":
+            t1_entry["rule_config"] = dict(std_rule)
+        elif t1_rule_override is not None:
+            t1_entry["rule_config"] = t1_rule_override
+        save_registry(
+            reg_p,
+            {
+                "schema_version": "v7_league_registry_v1",
+                "current_champion": "base",
+                "generations": [
+                    {"gen_id": "base", "checkpoint": str(champ), "candidate_sha256": sha_ch, "promoted": True},
+                    t1_entry,
+                ],
+            },
+        )
+        arena_data = _make_synthetic_arena(deals=40, seed_start=ARENA_SEED_BASE, cand_sha=sha_c, champ_sha=sha_ch)
+        if t2_rule_mode == "normal":
+            arena_data["rule_config"] = dict(std_rule)
+        elif t2_rule_mode == "wrong_max_fan":
+            arena_data["rule_config"] = {**std_rule, "max_fan": std_rule["max_fan"] + 1}
+        elif t2_rule_mode == "missing":
+            arena_data.pop("rule_config", None)
+        elif t2_rule_mode == "empty":
+            arena_data["rule_config"] = {}
+        elif t2_rule_mode == "base_score_2":
+            arena_data["rule_config"] = {**std_rule, "base_score": 2}
+        elif t2_rule_mode == "ming_gang_0":
+            arena_data["rule_config"] = {**std_rule, "ming_gang_each": 0}
+        arena_p = tmp_path / f"arena_{name}.json"
+        arena_p.write_text(json.dumps(arena_data), encoding="utf-8")
+        args = argparse.Namespace(
+            arena_json=arena_p,
+            candidate_ckpt=cand,
+            champion_ckpt=champ,
+            candidate_policy="v7_ppo",
+            champion_policy="v7_sl",
+            deals=40,
+            min_deals=20,
+            min_paired_deals=20,
+            require_full_rotation=True,
+            seed_start=None,
+            workers=1,
+            min_diff=-0.02,
+            require_arena_sig=False,
+            max_anchor_regression=0.10,
+            max_blowup_regression=0.010,
+            allow_arena_only=False,
+            trust_legacy_arena=False,
+            allow_reused_seeds=False,
+            out=None,
+            gen_id="trial",
+            registry=reg_p,
+        )
+        _cmd_arena(args)
+        return load_registry(reg_p)["current_champion"] == "trial"
+
+    assert _run_case("normal", t2_rule_mode="normal") is True
+    assert _run_case("wrong_max_fan", t2_rule_mode="wrong_max_fan") is False
+    assert _run_case("missing", t2_rule_mode="missing") is False
+    assert _run_case("empty", t2_rule_mode="empty") is False
+    assert _run_case("base_score_2", t2_rule_mode="base_score_2") is False
+    assert _run_case("ming_gang_0", t2_rule_mode="ming_gang_0") is False
+    assert _run_case(
+        "t1_t2_mismatch",
+        t2_rule_mode="normal",
+        t1_rule_override={**std_rule, "base_score": 2},
+    ) is False
+    assert _run_case("t1_missing", t2_rule_mode="normal", t1_rule_override=None) is False
+
+
+def test_audit_p0_aux_replay_excludes_sl_validation_shards(tmp_path: Path):
+    """Audit P0-2: PPO `_AuxShardReplayBuffer` must never read SL validation shards
+    (auto via init ckpt `val_shards`, explicit `exclude_val_shards=2`, or auto 5% fallback)."""
+    from tools.train_v7_ppo import _AuxShardReplayBuffer
+
+    n = 12
+    for s_idx in range(5):
+        # Tag tile_obs[:, 0, 0] with s_idx so we can prove no val-shard row is ever sampled
+        t_obs = np.full((n, 27, 42), float(s_idx), dtype=np.float16)
+        np.savez_compressed(
+            tmp_path / f"shard_{s_idx:04d}.npz",
+            tile_obs=t_obs,
+            global_obs=np.zeros((n, 56), dtype=np.float16),
+            seq_tiles=np.full((n, 128), 27, dtype=np.uint8),
+            seq_meta=np.zeros((n, 128, 14), dtype=np.float16),
+            legal_mask=np.ones((n, 637), dtype=np.bool_),
+            action_idx=np.zeros((n,), dtype=np.int16),
+            deal_seed=np.full((n,), 1000 + s_idx, dtype=np.int32),
+            final_score=np.zeros((n,), dtype=np.float32),
+            phase_id=np.full((n,), 2, dtype=np.uint8),
+            oracle_dealin=np.zeros((n, 27), dtype=np.uint8),
+            oracle_tile_loc=np.ones((n, 27, 4), dtype=np.uint8),
+            oracle_opp_tenpai=np.zeros((n, 3), dtype=np.uint8),
+            oracle_opp_pure=np.zeros((n, 3, 3), dtype=np.uint8),
+            oracle_opp_active=np.ones((n, 3), dtype=np.uint8),
+        )
+
+    # 1) Auto exclusion from SL checkpoint metadata `val_shards`
+    buf_meta = _AuxShardReplayBuffer(
+        tmp_path,
+        seed=11,
+        init_meta={"val_shards": ["shard_0003.npz", "shard_0004.npz"]},
+        exclude_val_shards=-1,
+    )
+    assert [p.name for p in buf_meta.shards] == ["shard_0000.npz", "shard_0001.npz", "shard_0002.npz"]
+    assert [p.name for p in buf_meta.excluded_shards] == ["shard_0003.npz", "shard_0004.npz"]
+    for _ in range(15):
+        t_b, *_ = buf_meta.sample_batch(6, torch.device("cpu"))
+        vals = set(t_b[:, 0, 0].round().long().tolist())
+        assert vals.issubset({0, 1, 2})
+
+    # 2) Explicit `--aux-replay-exclude-val-shards 2`
+    buf_exp = _AuxShardReplayBuffer(tmp_path, seed=11, exclude_val_shards=2)
+    assert [p.name for p in buf_exp.excluded_shards] == ["shard_0003.npz", "shard_0004.npz"]
+
+    # 3) Fail-safe default when init_meta has no `val_shards` (excludes tail >=1 shard)
+    buf_auto = _AuxShardReplayBuffer(tmp_path, seed=11, init_meta={}, exclude_val_shards=-1)
+    assert [p.name for p in buf_auto.excluded_shards] == ["shard_0004.npz"]
+
+
+def test_audit_p1_ppo_resume_is_bit_exact_reproducible(tmp_path: Path, monkeypatch):
+    """Audit P1-3: Continuous 2-update PPO vs 1-update stop + 1-update `--resume` must produce
+    identical sample counts, opponent picks, LR, losses, and bit-for-bit identical weights (0 differing tensors)."""
+    import json
+    import sys
+    from learning.models.tile_seq_net import V7_GLOBAL_DIM, V7_SEQ_LEN, V7_SEQ_META_DIM
+    from tools import train_v7_ppo
+
+    # Use V7 observation dims (supported on all local & Colab mahjong_rust builds) with full Gen5 heads & belief feedback
+    cfg = TileSeqNetConfig(
+        global_dim=V7_GLOBAL_DIM,
+        seq_len=V7_SEQ_LEN,
+        seq_meta_dim=V7_SEQ_META_DIM,
+        d_model=32,
+        d_seq=16,
+        conv_blocks=1,
+        transformer_layers=1,
+        seq_layers=1,
+        num_heads=4,
+        seq_heads=4,
+        dropout=0.0,
+        enable_aux_heads=True,
+        enable_cross_attn=True,
+        enable_gen4_aux_heads=True,
+        enable_next_opp_head=False,
+        enable_qidu_aux_head=True,
+        enable_belief_feedback=True,
+    )
+    torch.manual_seed(1234)
+    init_m = TileSeqNet(cfg).eval()
+    init_ckpt = tmp_path / "init_sl.pt"
+    torch.save(
+        {
+            "architecture": "tile_seq_v7",
+            "encoder_version": "rust.encoder.v7",
+            "model_config": cfg.to_dict(),
+            "model_state_dict": init_m.state_dict(),
+            "val_shards": ["shard_0002.npz"],
+        },
+        init_ckpt,
+    )
+
+    # Create 3 tiny aux replay shards (2 train + 1 val)
+    aux_dir = tmp_path / "aux_shards"
+    aux_dir.mkdir()
+    for s_idx in range(3):
+        n = 24
+        rng = np.random.default_rng(100 + s_idx)
+        np.savez_compressed(
+            aux_dir / f"shard_{s_idx:04d}.npz",
+            tile_obs=rng.random((n, 27, 42)).astype(np.float16),
+            global_obs=rng.random((n, V7_GLOBAL_DIM)).astype(np.float16),
+            seq_tiles=np.full((n, V7_SEQ_LEN), 27, dtype=np.uint8),
+            seq_meta=np.zeros((n, V7_SEQ_LEN, V7_SEQ_META_DIM), dtype=np.float16),
+            legal_mask=np.ones((n, 637), dtype=np.bool_),
+            action_idx=np.zeros((n,), dtype=np.int16),
+            deal_seed=np.full((n,), 2000 + s_idx, dtype=np.int32),
+            final_score=np.zeros((n,), dtype=np.float32),
+            phase_id=np.full((n,), 2, dtype=np.uint8),
+            oracle_dealin=np.zeros((n, 27), dtype=np.uint8),
+            oracle_tile_loc=np.ones((n, 27, 4), dtype=np.uint8),
+            oracle_opp_tenpai=np.zeros((n, 3), dtype=np.uint8),
+            oracle_opp_pure=np.zeros((n, 3, 3), dtype=np.uint8),
+            oracle_opp_active=np.ones((n, 3), dtype=np.uint8),
+            oracle_pong_trap=np.zeros((n, 27), dtype=np.uint8),
+            oracle_big_dealin=np.zeros((n, 27), dtype=np.uint8),
+            oracle_opp_qidu=np.zeros((n, 3), dtype=np.uint8),
+        )
+
+    import mahjong_rust
+
+    has_priv = hasattr(mahjong_rust.RustVecEnv(1), "encode_active_v7_privileged")
+
+    def _base_argv(out_dir: Path) -> list[str]:
+        argv = [
+            "train_v7_ppo.py",
+            "--init", str(init_ckpt),
+            "--anchor-ckpt", str(init_ckpt),
+            "--anchor-prob", "0.0",
+            "--aux-replay-dir", str(aux_dir),
+            "--aux-replay-coef", "0.20",
+            "--aux-replay-batch", "8",
+            "--archetype-prob", "0.35",
+            "--ema-decay", "0.95",
+            "--paired-rollout",
+            "--num-envs", "2",
+            "--games-per-update", "2",
+            "--updates", "2",
+            "--critic-warmup", "0",
+            "--ppo-epochs", "1",
+            "--minibatch-size", "16",
+            "--lr", "1e-4",
+            "--min-lr", "1e-5",
+            "--eval-every", "1",
+            "--eval-deals", "1",
+            "--snapshot-every", "1",
+            "--seed", "50000000",
+            "--eval-seed-start", "2900000",
+            "--device", "cpu",
+            "--no-amp",
+            "--out", str(out_dir),
+        ]
+        if has_priv:
+            argv.extend(["--asymmetric-critic", "--ppo-aux-coef", "0.15"])
+        return argv
+
+    out_cont = tmp_path / "run_cont"
+    out_split = tmp_path / "run_split"
+
+    monkeypatch.setattr(sys, "argv", _base_argv(out_cont))
+    train_v7_ppo.main()
+
+    monkeypatch.setattr(sys, "argv", _base_argv(out_split) + ["--stop-at-update", "1"])
+    train_v7_ppo.main()
+
+    monkeypatch.setattr(sys, "argv", _base_argv(out_split) + ["--resume"])
+    train_v7_ppo.main()
+
+    hist_c = json.loads((out_cont / "reports" / "v7_ppo_history.json").read_text(encoding="utf-8"))
+    hist_s = json.loads((out_split / "reports" / "v7_ppo_history.json").read_text(encoding="utf-8"))
+    assert len(hist_c) == 2 and len(hist_s) == 2
+    for u in (0, 1):
+        for k in ("update", "lr", "opp", "rollout_samples", "rollout_score", "pg_loss", "vf_loss", "replay_aux_loss"):
+            assert hist_c[u][k] == hist_s[u][k], f"Mismatch at upd {u+1} field {k}: {hist_c[u][k]} vs {hist_s[u][k]}"
+
+    st_c = torch.load(out_cont / "latest_v7_ppo_trainstate.pt", map_location="cpu", weights_only=False)
+    st_s = torch.load(out_split / "latest_v7_ppo_trainstate.pt", map_location="cpu", weights_only=False)
+    sd_keys = ["model_state_dict", "ema_model_state_dict"] + (["priv_critic_state_dict"] if has_priv else [])
+    for sd_key in sd_keys:
+        diffs = [k for k in st_c[sd_key] if not torch.equal(st_c[sd_key][k], st_s[sd_key][k])]
+        assert diffs == [], f"{sd_key} differed on {len(diffs)} tensors: {diffs[:5]}"
+
+
+def test_audit_p1_legacy_drive_registry_sync_and_shard_resume_verification(tmp_path: Path):
+    """Audit P1-4:
+    (a) Existing Drive registry auto-merges missing `gen4_v8_multirule` and `seed_ledger` from repo registry.
+    (b) SL shard `--resume` verifies per-shard teacher weight SHA-256, rule config, teachers, and `.npz` integrity.
+    """
+    import json
+    import pytest
+    from engine.config import active_rule_config
+    from tools.generate_v7_sl_data import _base_rule_dict, _verify_resumed_shard
+    from tools.promote_v7_gen import DEFAULT_REGISTRY, load_registry, save_registry, sync_registry_from_base
+
+    # (a) Old Drive registry missing gen4_v8_multirule and seed_ledger, but having a custom local draft entry
+    old_reg_path = tmp_path / "drive_registry.json"
+    save_registry(
+        old_reg_path,
+        {
+            "schema_version": "v7_league_registry_v1",
+            "current_champion": "gen3_cross_attn_asym",
+            "generations": [
+                {"gen_id": "gen3_cross_attn_asym", "promoted": True, "neural_seed_range": [3100000, 3102499]},
+                {"gen_id": "local_gen5_draft", "promoted": False, "notes": "keep-me"},
+            ],
+        },
+    )
+    info = sync_registry_from_base(old_reg_path, DEFAULT_REGISTRY)
+    assert "gen4_v8_multirule" in info["added_generations"]
+    merged = load_registry(old_reg_path)
+    assert merged["current_champion"] == "gen3_cross_attn_asym"
+    assert "seed_ledger" in merged
+    gen_map = {g["gen_id"]: g for g in merged["generations"]}
+    assert "gen4_v8_multirule" in gen_map
+    assert gen_map["gen4_v8_multirule"]["neural_seed_range"] == [3200000, 3202499]
+    assert gen_map["local_gen5_draft"]["notes"] == "keep-me"
+
+    # (b) Per-shard provenance verification on SL `--resume`
+    base_rule = _base_rule_dict(active_rule_config())
+    prov = {
+        "shard_idx": 0,
+        "seed_start": 1100000,
+        "games": 10,
+        "encoder_version": "rust.encoder.v8",
+        "rule_mix": "default",
+        "base_rule_config": base_rule,
+        "teachers": ["v7_ppo", "human_flush"],
+        "record_teachers": ["v7_ppo"],
+        "teacher_ckpt": "gen4.pt",
+        "teacher_ckpt_sha256": "aaa111",
+        "record_all_aux": True,
+        "with_oracle": True,
+        "with_gen4_oracle": True,
+        "keep_forced": False,
+    }
+    sp = tmp_path / "shard_0000.npz"
+    np.savez_compressed(
+        sp,
+        action_idx=np.zeros((8,), dtype=np.int16),
+        meta_json=np.asarray(json.dumps(prov, sort_keys=True)),
+    )
+    entry = {"shard_idx": 0, "file": "shard_0000.npz", "samples": 8, "provenance": prov}
+    common_kw = dict(
+        expected_shard_idx=0,
+        expected_seed_start=1100000,
+        expected_games=10,
+        expected_encoder_version="rust.encoder.v8",
+        expected_rule_mix="default",
+        expected_base_rule=base_rule,
+        expected_teachers=["v7_ppo", "human_flush"],
+        expected_record_teachers=["v7_ppo"],
+        expected_teacher_ckpt_sha="aaa111",
+        expected_record_all_aux=True,
+        expected_with_oracle=True,
+        expected_with_gen4_oracle=True,
+        expected_keep_forced=False,
+    )
+    # Exact match succeeds
+    _verify_resumed_shard(sp, entry, **common_kw)
+
+    # Teacher weight SHA mismatch must fail
+    with pytest.raises(ValueError, match="teacher_ckpt_sha256"):
+        _verify_resumed_shard(sp, entry, **{**common_kw, "expected_teacher_ckpt_sha": "bbb222"})
+
+    # Base rule mismatch must fail
+    with pytest.raises(ValueError, match="base_rule_config"):
+        _verify_resumed_shard(sp, entry, **{**common_kw, "expected_base_rule": {**base_rule, "base_score": 2}})
+
+    # Teacher switch rejected by default, allowed ONLY with allow_teacher_switch=True (same weights!)
+    with pytest.raises(ValueError, match="teachers"):
+        _verify_resumed_shard(
+            sp,
+            entry,
+            **{**common_kw, "expected_teachers": ["exact_v7_ppo", "human_flush"], "expected_record_teachers": ["exact_v7_ppo"]},
+        )
+    _verify_resumed_shard(
+        sp,
+        entry,
+        **{
+            **common_kw,
+            "expected_teachers": ["exact_v7_ppo", "human_flush"],
+            "expected_record_teachers": ["exact_v7_ppo"],
+            "allow_teacher_switch": True,
+        },
+    )
+
+    # Legacy shard without provenance must fail
+    sp_legacy = tmp_path / "shard_0001.npz"
+    np.savez_compressed(sp_legacy, action_idx=np.zeros((8,), dtype=np.int16))
+    with pytest.raises(ValueError, match="lacks per-shard provenance"):
+        _verify_resumed_shard(sp_legacy, {"shard_idx": 0, "file": "shard_0001.npz", "samples": 8}, **common_kw)
+
+

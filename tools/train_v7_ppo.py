@@ -1266,22 +1266,107 @@ def _save_policy_ckpt(
     os.replace(tmp, path)
 
 
-class _AuxShardReplayBuffer:
-    """Streams play-phase samples from SL `.npz` shards for exact 7-head + next-opp calibration during PPO.
+def _resolve_aux_replay_shards(
+    data_dir: Path,
+    *,
+    init_meta: dict | None = None,
+    exclude_val_shards: int = -1,
+    exclude_files: list[str] | None = None,
+) -> tuple[list[Path], list[Path]]:
+    """Resolve train-only shards for PPO auxiliary replay, strictly excluding SL validation shards.
 
-    Never treats missing optional labels as zero-targets: tracks exact per-head availability flags
-    (`has_gen4`, `has_next_opp`, `has_qidu`) and touches ONLY auxiliary loss (zero policy-gradient impact).
+    - `exclude_files`: explicit shard filenames to exclude.
+    - `exclude_val_shards > 0`: exclude the tail `N` shards (raises if `N >= len(shards)`).
+    - `exclude_val_shards == 0`: explicit opt-in to use all shards.
+    - `exclude_val_shards < 0` (default `-1`, auto fail-safe):
+        1. If `init_meta` contains non-empty `val_shards` matching files in `data_dir`, exclude those exact shards.
+        2. Otherwise, if `len(shards) > 1`, apply SL's default tail holdout `max(1, round(len(shards) * 0.05))`.
+    Also enforces strict deal-level (`deal_seed`) disjointness between replay and excluded shards.
+    """
+    from tools.train_v7_sl import _discover_shards
+
+    all_shards = _discover_shards(data_dir)
+    if exclude_files:
+        excl_set = {Path(x).name for x in exclude_files if str(x).strip()}
+        train_shards = [p for p in all_shards if p.name not in excl_set]
+        excluded_shards = [p for p in all_shards if p.name in excl_set]
+        if not train_shards:
+            raise ValueError(f"--aux-replay-exclude-files excluded all {len(all_shards)} shards in {data_dir}")
+    elif exclude_val_shards > 0:
+        if exclude_val_shards >= len(all_shards):
+            raise ValueError(
+                f"--aux-replay-exclude-val-shards={exclude_val_shards} >= total shards ({len(all_shards)}) in {data_dir}"
+            )
+        train_shards = all_shards[:-exclude_val_shards]
+        excluded_shards = all_shards[-exclude_val_shards:]
+    elif exclude_val_shards == 0:
+        train_shards = list(all_shards)
+        excluded_shards = []
+    else:
+        meta_val = list((init_meta or {}).get("val_shards") or [])
+        meta_val_set = {Path(x).name for x in meta_val if str(x).strip()}
+        matched = [p for p in all_shards if p.name in meta_val_set]
+        if matched and len(matched) < len(all_shards):
+            train_shards = [p for p in all_shards if p.name not in meta_val_set]
+            excluded_shards = matched
+        elif len(all_shards) > 1:
+            n_val = min(len(all_shards) - 1, max(1, int(round(len(all_shards) * 0.05))))
+            train_shards = all_shards[:-n_val]
+            excluded_shards = all_shards[-n_val:]
+        else:
+            train_shards = list(all_shards)
+            excluded_shards = []
+
+    if excluded_shards:
+        tr_deals: set[int] = set()
+        for sp in train_shards:
+            with np.load(sp) as d:
+                if "deal_seed" in d.files:
+                    tr_deals.update(int(x) for x in np.unique(d["deal_seed"]))
+        if tr_deals:
+            for sp in excluded_shards:
+                with np.load(sp) as d:
+                    if "deal_seed" in d.files:
+                        overlap = tr_deals.intersection(int(x) for x in np.unique(d["deal_seed"]))
+                        if overlap:
+                            raise ValueError(
+                                f"Deal-level leakage detected between aux replay shards and excluded val shards: "
+                                f"{sorted(overlap)[:5]}"
+                            )
+    return train_shards, excluded_shards
+
+
+class _AuxShardReplayBuffer:
+    """Streams play-phase samples from train-only SL `.npz` shards for exact 7-head calibration during PPO.
+
+    Never reads held-out SL validation shards (auto-excluded by default), never treats missing
+    optional labels as zero-targets, and supports exact `state_dict()` / `load_state_dict()`
+    serialization for bit-exact PPO resume reproducibility.
     """
 
-    def __init__(self, data_dir: Path, seed: int = 42) -> None:
-        from tools.train_v7_sl import _discover_shards, _load_shard
+    def __init__(
+        self,
+        data_dir: Path,
+        seed: int = 42,
+        *,
+        init_meta: dict | None = None,
+        exclude_val_shards: int = -1,
+        exclude_files: list[str] | None = None,
+    ) -> None:
+        from tools.train_v7_sl import _load_shard
 
         self._load_shard = _load_shard
-        self.shards = _discover_shards(data_dir)
+        self.shards, self.excluded_shards = _resolve_aux_replay_shards(
+            data_dir,
+            init_meta=init_meta,
+            exclude_val_shards=exclude_val_shards,
+            exclude_files=exclude_files,
+        )
         self.rng = np.random.default_rng(seed)
         self.shard_order = list(range(len(self.shards)))
         self.rng.shuffle(self.shard_order)
         self.shard_ptr = 0
+        self.cur_shard_idx = -1
         self.cur_shard: dict[str, np.ndarray] | None = None
         self.play_indices: np.ndarray = np.zeros((0,), dtype=np.int64)
         self.row_ptr = 0
@@ -1289,7 +1374,8 @@ class _AuxShardReplayBuffer:
 
     def _advance_shard(self) -> None:
         for _ in range(len(self.shards)):
-            sp = self.shards[self.shard_order[self.shard_ptr]]
+            s_idx = self.shard_order[self.shard_ptr]
+            sp = self.shards[s_idx]
             self.shard_ptr = (self.shard_ptr + 1) % len(self.shards)
             if self.shard_ptr == 0:
                 self.rng.shuffle(self.shard_order)
@@ -1299,11 +1385,40 @@ class _AuxShardReplayBuffer:
             play_idx = np.nonzero(sh["phase_id"] >= 2)[0]
             if len(play_idx) > 0:
                 self.rng.shuffle(play_idx)
+                self.cur_shard_idx = int(s_idx)
                 self.cur_shard = sh
                 self.play_indices = play_idx
                 self.row_ptr = 0
                 return
-        raise ValueError("No SL shards with play-phase Oracle labels found in --aux-replay-dir")
+        raise ValueError("No SL train shards with play-phase Oracle labels found in --aux-replay-dir")
+
+    def state_dict(self) -> dict:
+        return {
+            "shard_names": [p.name for p in self.shards],
+            "excluded_shard_names": [p.name for p in self.excluded_shards],
+            "rng_state": copy.deepcopy(self.rng.bit_generator.state),
+            "shard_order": list(self.shard_order),
+            "shard_ptr": int(self.shard_ptr),
+            "cur_shard_idx": int(self.cur_shard_idx),
+            "play_indices": self.play_indices.astype(np.int64).copy(),
+            "row_ptr": int(self.row_ptr),
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        cur_names = [p.name for p in self.shards]
+        saved_names = list(state.get("shard_names") or [])
+        if saved_names != cur_names:
+            raise ValueError(
+                f"Aux replay shard list mismatch on resume: saved={saved_names[:3]}..({len(saved_names)}) "
+                f"!= current={cur_names[:3]}..({len(cur_names)})"
+            )
+        self.rng.bit_generator.state = copy.deepcopy(state["rng_state"])
+        self.shard_order = [int(x) for x in state["shard_order"]]
+        self.shard_ptr = int(state["shard_ptr"])
+        self.cur_shard_idx = int(state["cur_shard_idx"])
+        self.cur_shard = self._load_shard(self.shards[self.cur_shard_idx])
+        self.play_indices = np.asarray(state["play_indices"], dtype=np.int64).copy()
+        self.row_ptr = int(state["row_ptr"])
 
     def sample_batch(self, batch_size: int, device: torch.device) -> tuple[
         torch.Tensor,
@@ -1513,6 +1628,18 @@ def main() -> None:
         default=256,
         help="Play-phase batch size sampled per PPO minibatch from --aux-replay-dir (default 256)",
     )
+    parser.add_argument(
+        "--aux-replay-exclude-val-shards",
+        type=int,
+        default=-1,
+        help="Exclude tail N SL validation shards from --aux-replay-dir (-1=auto from init ckpt val_shards or 5%% tail; 0=include all)",
+    )
+    parser.add_argument(
+        "--aux-replay-exclude-files",
+        type=str,
+        default="",
+        help="Optional comma-separated shard filenames to explicitly exclude from --aux-replay-dir",
+    )
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--resume", action="store_true")
@@ -1541,7 +1668,7 @@ def main() -> None:
     state_path = args.out / "latest_v7_ppo_trainstate.pt"
     hist_path = args.out / "reports" / "v7_ppo_history.json"
 
-    learner, _ = load_tile_seq_model(args.init, device)
+    learner, init_meta = load_tile_seq_model(args.init, device)
     anchor_path = args.anchor_ckpt or args.init
     anchor, _ = load_tile_seq_model(anchor_path, device)
     anchor.eval()
@@ -1577,7 +1704,10 @@ def main() -> None:
         cfg_key = tuple(sorted(cfg_obj.to_dict().items()))
         model_dst = opp_gpu_models.get(cfg_key)
         if model_dst is None:
-            model_dst = TileSeqNet(cfg_obj).to(device).eval()
+            # Isolate global Torch RNG so lazy opponent container creation never perturbs rollout/resume determinism
+            fork_devs = [device.index] if device.type == "cuda" else []
+            with torch.random.fork_rng(devices=fork_devs):
+                model_dst = TileSeqNet(cfg_obj).to(device).eval()
             for p in model_dst.parameters():
                 p.requires_grad_(False)
             opp_gpu_models[cfg_key] = model_dst
@@ -1614,6 +1744,39 @@ def main() -> None:
         for p in ema_learner.parameters():
             p.requires_grad_(False)
 
+    use_ppo_aux = bool(args.ppo_aux_coef > 0.0 and learner.config.enable_aux_heads)
+    if args.ppo_aux_coef > 0.0 and not learner.config.enable_aux_heads:
+        print("[WARN] --ppo-aux-coef > 0 ignored because learner checkpoint has enable_aux_heads=False", flush=True)
+    aux_replay_buf: _AuxShardReplayBuffer | None = None
+    if args.aux_replay_dir is not None and args.aux_replay_coef > 0.0 and learner.config.enable_aux_heads:
+        excl_files = [x.strip() for x in args.aux_replay_exclude_files.split(",") if x.strip()]
+        aux_replay_buf = _AuxShardReplayBuffer(
+            args.aux_replay_dir,
+            seed=args.seed + 313,
+            init_meta=init_meta,
+            exclude_val_shards=args.aux_replay_exclude_val_shards,
+            exclude_files=excl_files or None,
+        )
+        print(
+            f"Aux replay buffer: {len(aux_replay_buf.shards)} train shards "
+            f"(excluded {len(aux_replay_buf.excluded_shards)} val shards: "
+            f"{[p.name for p in aux_replay_buf.excluded_shards]})",
+            flush=True,
+        )
+    need_priv = (priv_critic is not None) or use_ppo_aux
+
+    vec_env = _make_rust_vec_env(args.num_envs, cfg)
+    if learner.config.is_v8 and not hasattr(vec_env, "encode_active_v8"):
+        raise RuntimeError(
+            "V8 checkpoint requires mahjong_rust built with encoder_v8. Rebuild with maturin build --release."
+        )
+    if need_priv and not hasattr(vec_env, "encode_active_v7_privileged"):
+        raise RuntimeError(
+            "--asymmetric-critic / --ppo-aux-coef requires mahjong_rust with RustVecEnv.encode_active_v7_privileged(). "
+            "Rebuild the Rust extension with: cd rust_engine && maturin develop --release"
+        )
+    rng = random.Random(args.seed + 777)
+
     if args.resume and state_path.is_file():
         st = torch.load(state_path, map_location=device, weights_only=False)
         learner.load_state_dict(st["model_state_dict"])
@@ -1635,31 +1798,26 @@ def main() -> None:
         best_eval_score = float(st.get("best_eval_score", -1e9))
         snapshot_paths = [p for p in st.get("snapshot_paths", []) if Path(p).is_file()]
         history = list(st.get("history", []))
+        if aux_replay_buf is not None and st.get("aux_replay_state") is not None:
+            aux_replay_buf.load_state_dict(st["aux_replay_state"])
+        if st.get("opp_rng_state") is not None:
+            rng.setstate(st["opp_rng_state"])
+        # Restore global RNG states LAST (after all model/env init) for bit-exact resume reproducibility
+        if st.get("py_rng_state") is not None:
+            random.setstate(st["py_rng_state"])
+        if st.get("np_rng_state") is not None:
+            np.random.set_state(st["np_rng_state"])
+        if st.get("torch_rng_state") is not None:
+            torch.set_rng_state(st["torch_rng_state"].detach().cpu().to(torch.uint8))
+        if torch.cuda.is_available() and st.get("cuda_rng_state_all") is not None:
+            saved_cuda = [s.detach().cpu().to(torch.uint8) for s in st["cuda_rng_state_all"]]
+            if len(saved_cuda) == torch.cuda.device_count():
+                torch.cuda.set_rng_state_all(saved_cuda)
         print(
             f"Resumed PPO from update {start_update - 1} | games={total_games_done:,} | "
             f"best_eval={best_eval_score:+.4f} | pool={len(snapshot_paths)}",
             flush=True,
         )
-
-    use_ppo_aux = bool(args.ppo_aux_coef > 0.0 and learner.config.enable_aux_heads)
-    if args.ppo_aux_coef > 0.0 and not learner.config.enable_aux_heads:
-        print("[WARN] --ppo-aux-coef > 0 ignored because learner checkpoint has enable_aux_heads=False", flush=True)
-    aux_replay_buf: _AuxShardReplayBuffer | None = None
-    if args.aux_replay_dir is not None and args.aux_replay_coef > 0.0 and learner.config.enable_aux_heads:
-        aux_replay_buf = _AuxShardReplayBuffer(args.aux_replay_dir, seed=args.seed + 313)
-    need_priv = (priv_critic is not None) or use_ppo_aux
-
-    vec_env = _make_rust_vec_env(args.num_envs, cfg)
-    if learner.config.is_v8 and not hasattr(vec_env, "encode_active_v8"):
-        raise RuntimeError(
-            "V8 checkpoint requires mahjong_rust built with encoder_v8. Rebuild with maturin build --release."
-        )
-    if need_priv and not hasattr(vec_env, "encode_active_v7_privileged"):
-        raise RuntimeError(
-            "--asymmetric-critic / --ppo-aux-coef requires mahjong_rust with RustVecEnv.encode_active_v7_privileged(). "
-            "Rebuild the Rust extension with: cd rust_engine && maturin develop --release"
-        )
-    rng = random.Random(args.seed + 777)
 
     if args.elite_only_snapshots and args.snapshot_every % args.eval_every != 0:
         print(
@@ -2030,6 +2188,16 @@ def main() -> None:
             "model_state_dict": learner.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "scaler_state_dict": scaler.state_dict() if scaler.is_enabled() else None,
+            "py_rng_state": random.getstate(),
+            "np_rng_state": np.random.get_state(),
+            "torch_rng_state": torch.get_rng_state().detach().cpu().to(torch.uint8),
+            "cuda_rng_state_all": (
+                [s.detach().cpu().to(torch.uint8) for s in torch.cuda.get_rng_state_all()]
+                if torch.cuda.is_available()
+                else None
+            ),
+            "opp_rng_state": rng.getstate(),
+            "aux_replay_state": aux_replay_buf.state_dict() if aux_replay_buf is not None else None,
             "history": history,
         }
         if priv_critic is not None and priv_optimizer is not None:

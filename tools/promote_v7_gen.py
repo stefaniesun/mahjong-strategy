@@ -70,9 +70,118 @@ def _rule_config_dict(cfg: Any) -> dict[str, Any]:
         "base_score": int(cfg.base_score),
         "max_fan": int(cfg.max_fan),
         "self_draw_mode": str(cfg.self_draw_mode),
+        "enable_heavenly_hand": bool(cfg.enable_heavenly_hand),
+        "enable_earthly_hand": bool(cfg.enable_earthly_hand),
+        "enable_eighteen_arhats": bool(cfg.enable_eighteen_arhats),
         "ming_gang_each": int(cfg.ming_gang_each),
         "buji_gang_each": int(cfg.buji_gang_each),
     }
+
+
+def _validate_rule_config(
+    raw: Any,
+    expected: dict[str, Any],
+    *,
+    label: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Strictly verify a rule_config dict has all RuleConfig fields and matches `expected` exactly."""
+    from engine.config import RuleConfig
+
+    if not isinstance(raw, dict) or len(raw) == 0:
+        return None, f"FAIL rule_config ({label}): missing or empty rule_config"
+    missing = [k for k in expected if k not in raw]
+    if missing:
+        return None, f"FAIL rule_config ({label}): missing required field(s) {missing}"
+    extra = [k for k in raw if k not in expected]
+    if extra:
+        return None, f"FAIL rule_config ({label}): unexpected field(s) {extra}"
+    try:
+        parsed = RuleConfig.from_mapping(dict(raw))
+    except (TypeError, ValueError) as exc:
+        return None, f"FAIL rule_config ({label}): invalid RuleConfig ({exc})"
+    canon = _rule_config_dict(parsed)
+    mismatches = [
+        f"{k}={raw[k]!r}!=expected {expected[k]!r}"
+        for k in expected
+        if type(raw[k]) is not type(expected[k]) or raw[k] != expected[k]
+    ]
+    if mismatches:
+        return canon, f"FAIL rule_config ({label}): mismatch ({', '.join(mismatches)})"
+    return canon, None
+
+
+def sync_registry_from_base(
+    target_path: Path,
+    base_path: Path = DEFAULT_REGISTRY,
+) -> dict[str, Any]:
+    """Merge missing historical generations & seed_ledger entries from `base_path` into `target_path`.
+
+    Protects existing entries and `current_champion` on `target_path` while guaranteeing that
+    pre-existing Drive registries automatically inherit newly added historical failure records
+    (e.g., `gen4_v8_multirule` seed range `[3200000..3202499]`) and `seed_ledger` namespaces.
+    """
+    import copy
+
+    base = load_registry(base_path)
+    with registry_lock(target_path):
+        if not target_path.is_file():
+            save_registry(target_path, copy.deepcopy(base))
+            return {
+                "created": True,
+                "added_generations": [g.get("gen_id") for g in base.get("generations", [])],
+                "updated_ledger_keys": list((base.get("seed_ledger") or {}).keys()),
+                "total_generations": len(base.get("generations", [])),
+            }
+
+        target = load_registry(target_path)
+        added_gens: list[str] = []
+        updated_ledger: list[str] = []
+
+        base_ledger = base.get("seed_ledger")
+        if isinstance(base_ledger, dict):
+            t_ledger = target.setdefault("seed_ledger", {})
+            for k, v in base_ledger.items():
+                if k not in t_ledger:
+                    t_ledger[k] = copy.deepcopy(v)
+                    updated_ledger.append(k)
+
+        t_gens = target.setdefault("generations", [])
+        by_id = {g.get("gen_id"): g for g in t_gens if g.get("gen_id")}
+        for bg in base.get("generations", []):
+            gid = bg.get("gen_id")
+            if not gid:
+                continue
+            if gid not in by_id:
+                cloned = copy.deepcopy(bg)
+                t_gens.append(cloned)
+                by_id[gid] = cloned
+                added_gens.append(str(gid))
+            else:
+                tg = by_id[gid]
+                for backfill_k in ("neural_seed_start", "neural_seed_range", "arena_seed_start", "arena_seed_range", "rule_config"):
+                    if backfill_k not in tg and backfill_k in bg:
+                        tg[backfill_k] = copy.deepcopy(bg[backfill_k])
+                if bg.get("arena_failures"):
+                    existing_fails = tg.setdefault("arena_failures", [])
+                    seen_ranges = {tuple(f.get("seed_range") or ()) for f in existing_fails}
+                    for bf in bg["arena_failures"]:
+                        sr = tuple(bf.get("seed_range") or ())
+                        if sr not in seen_ranges:
+                            existing_fails.append(copy.deepcopy(bf))
+                            seen_ranges.add(sr)
+
+        if target.get("current_champion") is None and base.get("current_champion") is not None:
+            target["current_champion"] = base["current_champion"]
+
+        if added_gens or updated_ledger or target != load_registry(target_path):
+            save_registry(target_path, target)
+
+        return {
+            "created": False,
+            "added_generations": added_gens,
+            "updated_ledger_keys": updated_ledger,
+            "total_generations": len(t_gens),
+        }
 
 
 def file_sha256(path: Path | str | None) -> str | None:
@@ -1101,14 +1210,19 @@ def _cmd_arena(args: argparse.Namespace) -> None:
 
             std_rule = _rule_config_dict(active_rule_config())
             rep_rule = data.get("rule_config") if isinstance(data, dict) else None
-            if rep_rule is not None and (
-                int(rep_rule.get("max_fan", std_rule["max_fan"])) != std_rule["max_fan"]
-                or str(rep_rule.get("self_draw_mode", std_rule["self_draw_mode"])) != std_rule["self_draw_mode"]
-            ):
-                extra_failures.append(f"FAIL rule_config: arena report rule {rep_rule} != standard {std_rule}")
-            elif isinstance(data, dict) and "rule_config" in data and rep_rule is None:
-                extra_failures.append("FAIL rule_config: missing arena rule_config metadata")
+            t2_canon, t2_err = _validate_rule_config(rep_rule, std_rule, label="Tier 2 arena")
+            if t2_err is not None:
+                extra_failures.append(t2_err)
             evidence = existing or {}
+            if evidence.get("neural_gate"):
+                t1_rule = evidence.get("rule_config")
+                t1_canon, t1_err = _validate_rule_config(t1_rule, std_rule, label="Tier 1 neural")
+                if t1_err is not None:
+                    extra_failures.append(t1_err)
+                if isinstance(t1_rule, dict) and isinstance(rep_rule, dict) and t1_rule != rep_rule:
+                    extra_failures.append(
+                        f"FAIL rule_config: Tier 1 ({t1_canon or t1_rule}) != Tier 2 arena ({t2_canon or rep_rule})"
+                    )
             parent_id = evidence.get("parent_champion_id")
             if args.allow_arena_only and not evidence.get("neural_gate"):
                 parent_id = pre_champion_id
@@ -1336,6 +1450,15 @@ def _cmd_show(args: argparse.Namespace) -> None:
         )
 
 
+def _cmd_sync_registry(args: argparse.Namespace) -> None:
+    info = sync_registry_from_base(args.registry, args.base)
+    print(
+        f"[Registry Sync] {args.registry} <= {args.base} | created={info['created']} | "
+        f"added_generations={info['added_generations']} | "
+        f"updated_ledger_keys={info['updated_ledger_keys']} | total={info['total_generations']}"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="v7 Generational Promotion Gate & League Registry")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1428,6 +1551,14 @@ def main() -> None:
     p_show = sub.add_parser("show", help="Print league registry leaderboard")
     p_show.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
     p_show.set_defaults(func=_cmd_show)
+
+    p_sync = sub.add_parser(
+        "sync-registry",
+        help="Merge missing historical generations & seed_ledger entries from repo registry into a target Drive registry",
+    )
+    p_sync.add_argument("--registry", type=Path, required=True, help="Target registry path (e.g. on Google Drive)")
+    p_sync.add_argument("--base", type=Path, default=DEFAULT_REGISTRY, help="Source repo registry path")
+    p_sync.set_defaults(func=_cmd_sync_registry)
 
     args = parser.parse_args()
     args.func(args)
