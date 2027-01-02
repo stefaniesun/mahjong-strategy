@@ -1705,7 +1705,11 @@ def main() -> None:
         model_dst = opp_gpu_models.get(cfg_key)
         if model_dst is None:
             # Isolate global Torch RNG so lazy opponent container creation never perturbs rollout/resume determinism
-            fork_devs = [device.index] if device.type == "cuda" else []
+            fork_devs = (
+                [torch.cuda.current_device() if device.index is None else device.index]
+                if device.type == "cuda"
+                else []
+            )
             with torch.random.fork_rng(devices=fork_devs):
                 model_dst = TileSeqNet(cfg_obj).to(device).eval()
             for p in model_dst.parameters():
