@@ -48,12 +48,20 @@ def test_gen2_neural_advisor_public_only_and_conservation_guards(tmp_path: Path)
 
     nn_play = play["review_context"]["neural_advisor"]
     assert nn_play["available"] is True
-    assert nn_play["gen_tag"] == "Gen3"
+    assert nn_play["gen_tag"] in ("Gen3", "Gen4")
     assert nn_play["unified_beliefs"] is True
     assert len(nn_play["dealin_prob"]) == 27
     assert len(nn_play["tile_location"]) == 27
     assert set(nn_play["opp_tenpai"].keys()) == {"1", "2", "3"}
     assert set(nn_play["opp_pure_suit"].keys()) == {"1", "2", "3"}
+    if nn_play["gen_tag"] == "Gen4":
+        assert len(nn_play["pong_trap_prob"]) == 27
+        assert len(nn_play["big_dealin_prob"]) == 27
+        for ti in range(27):
+            assert 0.0 <= nn_play["big_dealin_prob"][ti] <= nn_play["dealin_prob"][ti] + 1e-6
+            unres = play["review_context"]["tile_location"][ti]["unresolved_count"]
+            if unres < 2:
+                assert nn_play["pong_trap_prob"][ti] == 0.0
 
     suit_codes = ("W", "T", "B")
     for seat in (1, 2, 3):

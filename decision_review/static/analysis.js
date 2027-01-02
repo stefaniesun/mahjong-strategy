@@ -38,7 +38,9 @@ function safetyPill(c, withPrefix=false) {
   const s = safetyForCandidate(c);
   if (!s) return "";
   const extra = typeof s.nnProb === "number" ? ` · NN ${pct(s.nnProb,1)} / 规则 ${pct(s.ruleProb,1)}` : "";
-  const tip = `风险度 ${s.score}/100（0 最安全 · 100 最危险 · ${s.label} · ${s.source} ${pct(s.prob, 1)}${extra}）`;
+  const bigTxt = typeof s.nnBigDealin === "number" && s.nnBigDealin >= 0.01 ? ` · 大炮(≥2番) ${pct(s.nnBigDealin,1)}` : "";
+  const pongTxt = typeof s.nnPongTrap === "number" && s.nnPongTrap >= 0.03 ? ` · 喂碰进听 ${pct(s.nnPongTrap,1)}` : "";
+  const tip = `风险度 ${s.score}/100（0 最安全 · 100 最危险 · ${s.label} · ${s.source} ${pct(s.prob, 1)}${extra}${bigTxt}${pongTxt}）`;
   return `<span class="safe-pill" style="--safe-bg:${s.colors.softBg};--safe-bd:${s.colors.softBorder};--safe-fg:${s.colors.text};--safe-dot:${s.colors.solid}" title="${esc(tip)}"><i></i>${withPrefix?"风险 ":""}${s.score}</span>`;
 }
 function safetyMeter(c) {
@@ -80,13 +82,22 @@ function choiceDetail() {
     exactCostNote=`<div class="exact-cost ${totalCost>0.005?"warn":"safe"}"><b>尾局精确炮损</b>　合计 ${pct(totalProb,1)}${totalCost>0.005?` · 期望失 <b>${fixed(totalCost,2)}</b> 分`:" · 0 分"}${seatParts?`<br><small>${seatParts}</small>`:""}</div>`;
   }
   const trap=(ctx.endgame_enumeration?.pong_traps || []).filter(t=>t.tile===c.action.tile);
+  const nn=nnAdvisor();
+  const gTag=esc(nn?.gen_tag || "Gen4");
+  const nnPong=(idx>=0 && Array.isArray(nn?.pong_trap_prob)) ? nn.pong_trap_prob[idx] : null;
+  const nnBig=(idx>=0 && Array.isArray(nn?.big_dealin_prob)) ? nn.big_dealin_prob[idx] : null;
   const trapNote=trap.length
     ? `<div class="pong-warn">⚠ 喂碰进听：打出 ${tileName(c.action.tile)} 有 ${trap.map(t=>`${names[t.seat]} ${pct(t.prob,0)}${t.post_waits?.length?"（碰后听 "+t.post_waits.map(tileName).join("、")+"）":""}`).join("；")} 概率让未听牌对手碰牌直接进听。</div>`
+    : (typeof nnPong==="number" && nnPong>=0.12
+      ? `<div class="pong-warn">⚠ 喂碰预警：${gTag} 读牌网估打出 ${tileName(c.action.tile)} 有 <b>${pct(nnPong,1)}</b> 概率喂未听对手碰牌直接进听。</div>`
+      : "");
+  const bigNote=(e?.status!=="complete" && typeof nnBig==="number" && nnBig>=0.035)
+    ? `<div class="exact-cost warn"><b>💥 大炮警戒（≥2番）</b>　${gTag} 读牌网估点大牌概率 <b>${pct(nnBig,1)}</b></div>`
     : "";
-  const nnP=nnAdvisor()?.action_probs?.[String(c.action_id)];
+  const nnP=nn?.action_probs?.[String(c.action_id)];
   const nnBadge=typeof nnP==="number"?` · <span class="nn-prob-tag ${nnP>=0.25?"hi":""}">冠军偏好 ${pct(nnP,1)}</span>`:"";
   return `<div class="detail"><b>${label(c.action)} 后</b>　${shanten(c.hand_shape.post_shanten)} · 进张 ${c.hand_shape.useful_live_count} 张${nnBadge}
-    ${safetyMeter(c)}<p>${useful?.length?list(useful):"暂无有效进张"}</p><small>各家点炮(规)　${risks||"—"}</small>${exactCostNote}${trapNote}${scoreDetail(c)}</div>`;
+    ${safetyMeter(c)}<p>${useful?.length?list(useful):"暂无有效进张"}</p><small>各家点炮(规)　${risks||"—"}</small>${exactCostNote}${bigNote}${trapNote}${scoreDetail(c)}</div>`;
 }
 function compareSelection() {
   const alt=chosenCandidate() || byId(view.actual_action?.action_id);
@@ -388,6 +399,49 @@ function unreadyBanner() {
   if (e.status==="complete" && e.next_draw_zimo_prob>=0.45 && e.next_draw_seat!=null) {
     const opp=names[e.next_draw_seat];
     parts.push(`<div class="danger-banner"><div><span class="badge-danger">高危自摸预警</span> <b>${opp}</b></div><p>尾局精确枚举：若放过牌墙，${opp} 下巡摸牌自摸概率达 <b>${pct(e.next_draw_zimo_prob,0)}</b>${view.wall===1?"（海底牌）":""}！</p></div>`);
+  }
+  if (e.status==="complete" && Number(e.worlds)>0) {
+    const idxToCode=i=>`${(i%9)+1}${["W","T","B"][Math.floor(i/9)]}`;
+    const wallLines=[];
+    if (Number(view.wall)>0 && Array.isArray(e.expected_wall_copies)) {
+      const sr=Array.isArray(e.suit_ranges)?e.suit_ranges:null;
+      const zeroSuits=sr?["万","条","筒"].filter((_,si)=>Array.isArray(sr[si]) && sr[si][1]===0):[];
+      const topWall=e.expected_wall_copies
+        .map((cnt,i)=>({code:idxToCode(i),cnt:Number(cnt)||0,p:Number(e.weighted_wall_prob?.[i])||0}))
+        .filter(x=>x.cnt>0.01)
+        .sort((a,b)=>b.cnt-a.cnt)
+        .slice(0,5);
+      if (topWall.length) {
+        const wDesc=Number(view.wall)===1
+          ? topWall.map(x=>`<b>${tileName(x.code)} ${pct(x.p,1)}</b>`).join(" · ")
+          : topWall.map(x=>`<b>${tileName(x.code)}</b>(${fixed(x.cnt,1)}张/${pct(x.p,0)})`).join(" · ");
+        const zNote=zeroSuits.length?`（牌墙 0 张${zeroSuits.join("/")}）`:"";
+        wallLines.push(`<div><b>${Number(view.wall)===1?"海底牌精确锁定":"余墙精确分布"}</b>${zNote}：${wDesc}</div>`);
+      }
+    }
+    const oppWaitLines=[];
+    for (const s of view.seats.slice(1)) {
+      if (s.won) continue;
+      if (unready.includes(s.seat)) {
+        oppWaitLines.push(`<div><b>${names[s.seat]}</b>：已证 0% 听牌（必无叫）</div>`);
+        continue;
+      }
+      const ds=e.dealin_by_seat?.[String(s.seat)];
+      if (Array.isArray(ds)) {
+        const topW=ds.map((p,i)=>({code:idxToCode(i),p:Number(p)||0}))
+          .filter(x=>x.p>=0.02)
+          .sort((a,b)=>b.p-a.p)
+          .slice(0,5);
+        const zimoP=e.draw_win_prob_by_seat?.[String(s.seat)];
+        const zTxt=typeof zimoP==="number"?` · 下摸自摸 ${pct(zimoP,0)}`:"";
+        if (topW.length) {
+          oppWaitLines.push(`<div><b>${names[s.seat]}</b>：听 ${topW.map(x=>`<b>${tileName(x.code)}</b>(${pct(x.p,0)})`).join(" / ")}${zTxt}</div>`);
+        }
+      }
+    }
+    if (wallLines.length || oppWaitLines.length) {
+      parts.push(`<div class="iso-banner"><div><span class="badge-iso">🔍 残局精确透视</span> <b>穷举 ${e.worlds} 个合法世界</b></div><div style="margin-top:4px;line-height:1.6;font-size:12.5px">${wallLines.concat(oppWaitLines).join("")}</div></div>`);
+    }
   }
   for (const iso of (e.isolated_suits || [])) {
     const opp=names[iso.seat], sName=suits[iso.suit], vWho=(iso.void_seats||[]).map(s=>names[s]).join("、");

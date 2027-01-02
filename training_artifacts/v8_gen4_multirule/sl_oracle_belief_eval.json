@@ -1,0 +1,121 @@
+{
+  "checkpoint": "/content/drive/MyDrive/mahjong_s4_v2/v8_full_action_multirule/sl_run_v8/best_v7_sl.pt",
+  "games": 200,
+  "seed_start": 880000,
+  "neural": {
+    "dealin": {
+      "n": 19825,
+      "brier": 0.04206,
+      "ll": 0.15697,
+      "acc": 0.9507,
+      "mean_p": 0.0499,
+      "mean_y": 0.0493
+    },
+    "wall_all": {
+      "n": 54230,
+      "brier": 0.08911,
+      "ll": 0.62093,
+      "acc": 0.6762,
+      "mean_p": 0.5156,
+      "mean_y": 0.513
+    },
+    "wall_dead_iso": {
+      "n": 673,
+      "brier": 0.05183,
+      "ll": 0.16829,
+      "acc": 0.9183,
+      "mean_p": 0.8687,
+      "mean_y": 0.9027
+    },
+    "tenpai": {
+      "n": 5280,
+      "brier": 0.11439,
+      "ll": 0.35579,
+      "acc": 0.8345,
+      "mean_p": 0.2959,
+      "mean_y": 0.297
+    },
+    "pure": {
+      "n": 15840,
+      "brier": 0.00726,
+      "ll": 0.02445,
+      "acc": 0.9903,
+      "mean_p": 0.0147,
+      "mean_y": 0.0128
+    },
+    "pong_trap": {
+      "n": 19825,
+      "brier": 0.02823,
+      "ll": 0.11249,
+      "acc": 0.9689,
+      "mean_p": 0.0321,
+      "mean_y": 0.0311
+    },
+    "big_dealin": {
+      "n": 19825,
+      "brier": 0.00507,
+      "ll": 0.0219,
+      "acc": 0.9941,
+      "mean_p": 0.0064,
+      "mean_y": 0.0059
+    }
+  },
+  "decision_core": {
+    "dealin": {
+      "n": 19825,
+      "brier": 0.04468,
+      "ll": 0.1968,
+      "acc": 0.9509,
+      "mean_p": 0.0248,
+      "mean_y": 0.0493
+    },
+    "wall_all": {
+      "n": 54230,
+      "brier": 0.11776,
+      "ll": 0.79635,
+      "acc": 0.6545,
+      "mean_p": 0.5203,
+      "mean_y": 0.513
+    },
+    "wall_dead_iso": {
+      "n": 673,
+      "brier": 0.07556,
+      "ll": 0.26832,
+      "acc": 0.9094,
+      "mean_p": 0.8884,
+      "mean_y": 0.9027
+    },
+    "tenpai": {
+      "n": 5280,
+      "brier": 0.12939,
+      "ll": 0.3921,
+      "acc": 0.7983,
+      "mean_p": 0.3068,
+      "mean_y": 0.297
+    },
+    "pure": {
+      "n": 15840,
+      "brier": 0.08345,
+      "ll": 0.25469,
+      "acc": 0.88,
+      "mean_p": 0.1738,
+      "mean_y": 0.0128
+    },
+    "pong_trap": {
+      "n": 19825,
+      "brier": 0.03112,
+      "ll": 0.42997,
+      "acc": 0.9689,
+      "mean_p": 0.0,
+      "mean_y": 0.0311
+    },
+    "big_dealin": {
+      "n": 19825,
+      "brier": 0.0059,
+      "ll": 0.08154,
+      "acc": 0.9941,
+      "mean_p": 0.0,
+      "mean_y": 0.0059
+    }
+  }
+}

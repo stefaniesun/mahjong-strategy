@@ -222,9 +222,11 @@ function strategyTrace() {
     discard_v2:"战术基线综合进张、牌型、听口质量、大番潜力、早晚切/换牌邻张防守及海底规则，保留清缺顺序与清一色专项判断。"
   };
   const nn=nnAdvisor();
+  const has6Heads=Array.isArray(nn?.pong_trap_prob);
+  const headDesc=has6Heads?"6 路读牌头（点炮/牌墙/听牌/清一色/防喂碰/防大炮）":"4 路读牌头（点炮/牌墙/听牌/清一色）";
   const genDesc=nn?.unified_beliefs
-    ? `${esc(nn.gen_tag || "Gen3")} 单权重全能架构：同台展示 ${esc(nn.ppo_label || "v7 PPO")} 的策略/价值与在线校准 4 路读牌头（点炮/牌墙/听牌/清一色），主推荐保留规则新策略与尾局精确守恒仲裁供对照。`
-    : `${esc(nn?.gen_tag || "Gen2")} 双核架构：同台展示总冠军策略/价值与 Oracle 校准 4 路读牌网（点炮/牌墙/听牌/清一色），主推荐保留规则新策略与尾局精确守恒仲裁供对照。`;
+    ? `${esc(nn.gen_tag || "Gen4")} 单权重全能架构：同台展示 ${esc(nn.ppo_label || "v8 PPO")} 的策略/价值与在线校准 ${headDesc}，主推荐支持一键切换神经总冠军与规则底座对照。`
+    : `${esc(nn?.gen_tag || "Gen2")} 双核架构：同台展示总冠军策略/价值与 Oracle 校准 ${headDesc}，主推荐保留规则新策略与尾局精确守恒仲裁供对照。`;
   return hint(`${esc(s.version)} · ${strategyNames[s.source]}。${genDesc}`)+
     hint(rules[s.source]||"先评估杠牌，再考虑碰牌后的弃牌、进张与风险。未通过判断时过牌或出牌。")+
     (a?hint(`基线前两名评分差不超过 ${fixed(a.max_gap)} 时进一步比较新底座；尾局命中精确防炮/防喂碰条件时直接仲裁。${why[a.reason]}`):"")+

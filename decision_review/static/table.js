@@ -226,6 +226,12 @@ function safetyForCandidate(c) {
   const nnProb = (Array.isArray(nn?.dealin_prob) && idx >= 0 && typeof nn.dealin_prob[idx] === "number")
     ? Math.max(0, Math.min(1, nn.dealin_prob[idx]))
     : null;
+  const nnPongTrap = (Array.isArray(nn?.pong_trap_prob) && idx >= 0 && typeof nn.pong_trap_prob[idx] === "number")
+    ? Math.max(0, Math.min(1, nn.pong_trap_prob[idx]))
+    : null;
+  const nnBigDealin = (Array.isArray(nn?.big_dealin_prob) && idx >= 0 && typeof nn.big_dealin_prob[idx] === "number")
+    ? Math.max(0, Math.min(1, nn.big_dealin_prob[idx]))
+    : null;
   let prob = ruleProb;
   let source = "综合风险";
   if (e?.status === "complete" && idx >= 0 && Array.isArray(e.weighted_dealin_prob)) {
@@ -247,12 +253,12 @@ function safetyForCandidate(c) {
       source = "绝对安全";
     } else if (nnProb !== null) {
       prob = nnProb;
-      source = `${nn?.gen_tag || "Gen3"} 读牌网`;
+      source = `${nn?.gen_tag || "Gen4"} 读牌网`;
     }
   }
   prob = Math.max(0, Math.min(1, Number(prob) || 0));
   const score = prob <= 0.002 ? 0 : Math.max(0, Math.min(100, Math.round(100 * (1 - Math.pow(1 - prob, 3.6)))));
-  return { score, prob, nnProb, ruleProb, label: riskLabel(score), source, colors: riskColors(score) };
+  return { score, prob, nnProb, nnPongTrap, nnBigDealin, ruleProb, label: riskLabel(score), source, colors: riskColors(score) };
 }
 function safetyByTileMap() {
   const map = {};

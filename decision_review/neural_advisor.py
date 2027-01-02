@@ -26,7 +26,9 @@ from state.action_space import action_to_index
 from play.session import action_to_dict
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_V7_SL_BELIEF = ROOT / "training_artifacts" / "v7_gen3_cross_attn" / "best_v7_sl.pt"
+_V8_SL_BELIEF = ROOT / "training_artifacts" / "v8_gen4_multirule" / "best_v7_sl.pt"
+_V7_SL_BELIEF = ROOT / "training_artifacts" / "v7_gen3_cross_attn" / "best_v7_sl.pt"
+DEFAULT_V7_SL_BELIEF = _V8_SL_BELIEF if _V8_SL_BELIEF.is_file() else _V7_SL_BELIEF
 SUIT_CODES = ("W", "T", "B")
 
 
@@ -138,6 +140,8 @@ class NeuralGen2Advisor:
             "top_actions": [],
             "action_probs": {},
             "dealin_prob": None,
+            "pong_trap_prob": None,
+            "big_dealin_prob": None,
             "tile_location": None,
             "opp_tenpai": None,
             "opp_pure_suit": None,
@@ -176,14 +180,18 @@ class NeuralGen2Advisor:
                 out["agrees_with_strategy"] = bool(strat_ids and strat_ids[0] == best_id)
             out["value_pts"] = val_pts
 
-        # 2. Calibrated 4-head Oracle Beliefs (only active during play phase)
+        # 2. Calibrated 4/6-head Oracle Beliefs (only active during play phase)
         if engine_state.phase == "play":
-            dealin_raw = loc_raw = tenpai_raw = pure_raw = None
+            dealin_raw = loc_raw = tenpai_raw = pure_raw = pong_trap_raw = big_dealin_raw = None
             if unified_aux is not None and unified_aux.dealin_logits is not None:
                 dealin_raw = torch.sigmoid(unified_aux.dealin_logits)[0].cpu().numpy()
                 loc_raw = torch.softmax(unified_aux.tile_loc_logits, dim=-1)[0].cpu().numpy()
                 tenpai_raw = torch.sigmoid(unified_aux.opp_tenpai_logits)[0].cpu().numpy()
                 pure_raw = torch.sigmoid(unified_aux.opp_pure_logits)[0].cpu().numpy()
+                if getattr(unified_aux, "pong_trap_logits", None) is not None:
+                    pong_trap_raw = torch.sigmoid(unified_aux.pong_trap_logits)[0].cpu().numpy()
+                if getattr(unified_aux, "big_dealin_logits", None) is not None:
+                    big_dealin_raw = torch.sigmoid(unified_aux.big_dealin_logits)[0].cpu().numpy()
             else:
                 belief_model = self.sl_model
                 if (
@@ -198,6 +206,10 @@ class NeuralGen2Advisor:
                     loc_raw = raw["tile_loc_prob"][0].cpu().numpy()          # [27, 4]
                     tenpai_raw = raw["opp_tenpai_prob"][0].cpu().numpy()     # [3]
                     pure_raw = raw["opp_pure_prob"][0].cpu().numpy()         # [3, 3]
+                    if "pong_trap_prob" in raw:
+                        pong_trap_raw = raw["pong_trap_prob"][0].cpu().numpy()
+                    if "big_dealin_prob" in raw:
+                        big_dealin_raw = raw["big_dealin_prob"][0].cpu().numpy()
 
             if dealin_raw is not None:
                 out.update(
@@ -208,6 +220,8 @@ class NeuralGen2Advisor:
                         loc_raw=loc_raw,
                         tenpai_raw=tenpai_raw,
                         pure_raw=pure_raw,
+                        pong_trap_raw=pong_trap_raw,
+                        big_dealin_raw=big_dealin_raw,
                         snapshot_dict=snapshot_dict,
                         enumeration=enumeration,
                         winner_beliefs=winner_beliefs or [],
@@ -226,6 +240,8 @@ def _apply_public_conservation_guards(
     loc_raw: np.ndarray,
     tenpai_raw: np.ndarray,
     pure_raw: np.ndarray,
+    pong_trap_raw: np.ndarray | None = None,
+    big_dealin_raw: np.ndarray | None = None,
     snapshot_dict: dict[str, Any],
     enumeration: dict[str, Any] | None,
     winner_beliefs: list[dict[str, Any]],
@@ -329,6 +345,36 @@ def _apply_public_conservation_guards(
             exact_safe_tiles.append(code)
         else:
             dealin_out.append(round(float(np.clip(dealin_raw[ti], 0.0, 1.0)), 4))
+
+    pong_trap_out: list[float] | None = None
+    if pong_trap_raw is not None:
+        pong_trap_out = []
+        for ti in range(27):
+            s_code = SUIT_CODES[ti // 9]
+            # An opponent needs >=2 unseen copies of `ti` and >=2 concealed tiles to ever pong `ti`
+            can_pong_opps = (
+                unres_by_idx[ti] >= 2
+                and any(
+                    (engine_state.void_suits[opp] is None or engine_state.void_suits[opp].value != s_code)
+                    and engine_state.hands[opp].size >= 2
+                    for opp in active_opps
+                )
+            )
+            if not can_pong_opps:
+                pong_trap_out.append(0.0)
+            else:
+                pong_trap_out.append(round(float(np.clip(pong_trap_raw[ti], 0.0, 1.0)), 4))
+
+    big_dealin_out: list[float] | None = None
+    if big_dealin_raw is not None:
+        big_dealin_out = []
+        for ti in range(27):
+            d_p = dealin_out[ti]
+            if d_p <= 0.0:
+                big_dealin_out.append(0.0)
+            else:
+                # Monotonic probability invariant: P(deal-in >= 2 fan) <= P(any deal-in)
+                big_dealin_out.append(round(min(d_p, float(np.clip(big_dealin_raw[ti], 0.0, 1.0))), 4))
 
     # Tile location probabilities [27] -> {wall, next, across, previous} + exact wall-lock deductions
     certain_wall_set = set((enumeration or {}).get("certain_wall") or [])
@@ -534,6 +580,8 @@ def _apply_public_conservation_guards(
 
     return {
         "dealin_prob": dealin_out,
+        "pong_trap_prob": pong_trap_out,
+        "big_dealin_prob": big_dealin_out,
         "exact_safe_tiles": exact_safe_tiles,
         "tile_location": loc_out,
         "opp_tenpai": opp_tenpai_out,
