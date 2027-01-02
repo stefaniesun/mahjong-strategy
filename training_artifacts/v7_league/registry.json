@@ -1,6 +1,14 @@
 {
   "schema_version": "v7_league_registry_v1",
   "current_champion": "gen3_cross_attn_asym",
+  "seed_ledger": {
+    "sl_generation": [500000, 1999999],
+    "ppo_internal_eval": [2000000, 2999999],
+    "tier1_formal_promotion": [3000000, 3799999],
+    "paired_side_benchmarks": [3800000, 3999999],
+    "tier2_formal_arena": [4000000, 4999999],
+    "ppo_training_rollouts": [10000000, 99999999]
+  },
   "generations": [
     {
       "gen_id": "gen0_sl_mix30k",
@@ -213,6 +221,35 @@
         "PASS v9 anchor guardrail: +0.6431 ±0.2429",
         "PASS defense guardrail: blowup delta -0.0025 <= +0.0100"
       ]
+    },
+    {
+      "gen_id": "gen4_v8_multirule",
+      "timestamp": "2027-01-02 02:14:04",
+      "checkpoint": "training_artifacts/v8_gen4_multirule/best_v7_ppo.pt",
+      "candidate_sha256": "fcf047713b4216efb4dc33fe3ead44836536424da8e02454cfeb514b0f80c9dd",
+      "parent_champion": "training_artifacts/v7_gen3_cross_attn/best_v7_ppo.pt",
+      "parent_champion_id": "gen3_cross_attn_asym",
+      "champion_sha256": "29c1a897abcb53ce5efef1806a4234e0962a544c2fd6cb74db7d342d7581419a",
+      "checkpoint_update": 500,
+      "neural_seed_start": 3200000,
+      "neural_seed_range": [
+        3200000,
+        3202499
+      ],
+      "neural_min_lcb": 0.0,
+      "neural_gate": {
+        "deals": 2500,
+        "games": 10000,
+        "score_vs_sl": 0.0087,
+        "ci95": 0.0871,
+        "elapsed_sec": 730.37
+      },
+      "neural_passed": false,
+      "neural_gate_reasons": [
+        "FAIL neural gate: +0.0087 ±0.0871 (LCB=-0.0784 <= +0.0000)"
+      ],
+      "promoted": false,
+      "notes": "Encoder v8 full-action 6-head multirule baseline (70% 3fan + 20% 4fan + 10% add_fan); deployed in simulator, Gen3 remains formal registered 3-fan champion."
     }
   ]
 }

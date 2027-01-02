@@ -176,7 +176,8 @@ def test_gpu_archetype_perturbation_biases_and_preserves_legal_mask():
     tile_t[0, 18, 4] = 0.25    # one 1B off-suit tile
     mask_t[0, [9, 18]] = True  # legal: discard 1T (9) vs discard 1B (18)
 
-    # Row 1: qidu persona (2) with 4 pairs + singletons (0 melds)
+    # Row 1: qidu persona (2) with 4 pairs + singletons (0 melds, wall=48)
+    glob_t[1, 5] = 48.0 / 108.0
     for ti in (9, 11, 13, 15):
         tile_t[1, ti, 4] = 0.50  # 2 copies
         tile_t[1, ti, 1] = 1.0
@@ -187,7 +188,9 @@ def test_gpu_archetype_perturbation_biases_and_preserves_legal_mask():
     glob_t[2, 5] = 36.0 / 108.0
     mask_t[2, [54, 57]] = True
 
-    # Row 3: pong persona (4) with legal PONG(36) vs PASS(57)
+    # Row 3: pong persona (4) with 3 pairs + legal PONG(36) vs PASS(57)
+    for ti in (9, 11, 13):
+        tile_t[3, ti, 4] = 0.50
     mask_t[3, [36, 57]] = True
 
     personas = np.array([1, 2, 3, 4], dtype=np.int64)
@@ -204,3 +207,166 @@ def test_gpu_archetype_perturbation_biases_and_preserves_legal_mask():
     assert out[2, 57] > out[2, 54] + 1.5
     # Row 3 (pong): boosts PONG(36) over PASS(57)
     assert out[3, 36] > out[3, 57] + 1.2
+
+
+def test_p0_1_ema_snapshot_provenance_and_elite_pool_gating(tmp_path: Path):
+    """P0-1: Verify saved snapshot matches evaluated EMA tensor-for-tensor, records SHA-256 & source,
+    and unevaluated snapshots are strictly barred from elite pool."""
+    from tools.train_v7_ppo import _save_policy_ckpt, _should_add_snapshot_to_pool, _state_dict_sha256
+
+    cfg = TileSeqNetConfig(
+        global_dim=V8_GLOBAL_DIM,
+        seq_len=V8_SEQ_LEN,
+        seq_meta_dim=V8_SEQ_META_DIM,
+        d_model=64,
+        d_seq=32,
+        conv_blocks=1,
+        transformer_layers=1,
+        seq_layers=1,
+        num_heads=4,
+        seq_heads=4,
+        enable_aux_heads=True,
+    )
+    raw_learner = TileSeqNet(cfg).eval()
+    ema_learner = TileSeqNet(cfg).eval()
+    # Perturb raw_learner so raw != ema across tensors
+    with torch.no_grad():
+        for p in raw_learner.parameters():
+            p.add_(0.123)
+
+    ema_sha = _state_dict_sha256(ema_learner)
+    raw_sha = _state_dict_sha256(raw_learner)
+    assert ema_sha != raw_sha
+
+    eval_m = {"score_vs_sl": 0.25, "ci95": 0.08, "source": "ema", "update": 50, "weights_sha256": ema_sha}
+    sp = tmp_path / "v7_ppo_upd_0050.pt"
+    _save_policy_ckpt(sp, ema_learner, 50, eval_m, source="ema", weights_sha256=ema_sha)
+
+    loaded = torch.load(sp, map_location="cpu", weights_only=False)
+    assert loaded["source"] == "ema"
+    assert loaded["weights_sha256"] == ema_sha
+    assert loaded["eval_metrics"]["weights_sha256"] == ema_sha
+    for k, v in ema_learner.state_dict().items():
+        assert torch.equal(v, loaded["model_state_dict"][k])
+
+    # Unevaluated snapshot (`eval_m=None`) must NEVER enter elite pool
+    assert _should_add_snapshot_to_pool(True, None, 0.25, 0.15) is False
+    assert _should_add_snapshot_to_pool(True, eval_m, 0.25, 0.15) is True
+
+
+def test_p0_2_registry_seed_isolation_and_overlap_rejection():
+    """P0-2: Main registry includes Gen4 [3200000..3202499] while keeping Gen3 as champion,
+    auto-allocates [3300000..3302499] cleanly disjoint from [3800000+] side benchmarks,
+    and rejects partial interval overlaps."""
+    from tools.promote_v7_gen import DEFAULT_REGISTRY, choose_fresh_seed_start, load_registry
+
+    reg = load_registry(DEFAULT_REGISTRY)
+    assert reg["current_champion"] == "gen3_cross_attn_asym"
+    gen_ids = {g["gen_id"]: g for g in reg["generations"]}
+    assert "gen4_v8_multirule" in gen_ids
+    assert gen_ids["gen4_v8_multirule"]["promoted"] is False
+    assert gen_ids["gen4_v8_multirule"]["neural_seed_range"] == [3200000, 3202499]
+
+    fresh_start, overlaps = choose_fresh_seed_start(
+        reg,
+        None,
+        span=2500,
+        gen_id="gen5_closed_loop_specialist",
+        base=3_000_000,
+        stride=100_000,
+        key="neural_seed_start",
+        range_key="neural_seed_range",
+    )
+    assert fresh_start == 3_300_000 and overlaps is False
+
+    # Partial overlap with Gen4 [3200000..3202499] must be flagged as overlapping
+    _, partial_ov = choose_fresh_seed_start(
+        reg,
+        3_201_000,
+        span=2500,
+        gen_id="gen5_closed_loop_specialist",
+        key="neural_seed_start",
+        range_key="neural_seed_range",
+    )
+    assert partial_ov is True
+
+    # Side-benchmark range [3800000..3802499] must not overlap any registered Tier 1 interval
+    _, side_ov = choose_fresh_seed_start(
+        reg,
+        3_800_000,
+        span=2500,
+        gen_id="gen5_closed_loop_specialist",
+        key="neural_seed_start",
+        range_key="neural_seed_range",
+    )
+    assert side_ov is False
+
+
+def test_p0_3_single_rule_4fan_config_encoding_and_payout():
+    """P0-3: Single-entry `--rule-mix '4:add_di:1.0'` must switch base `cfg.max_fan` to 4,
+    encode `global_obs[48..51] == [4/6, 0, 1, 0]`, and pay 16 pts (vs 8 pts under 3-fan cap)."""
+    from engine.config import RuleConfig
+    from engine.fan_calc import WinContext, calculate_fan
+    from tools.train_v7_ppo import _resolve_rule_setup
+
+    base3 = RuleConfig(base_score=1, max_fan=3, self_draw_mode="add_di", ming_gang_each=1, buji_gang_each=0)
+    cfg4, rm4 = _resolve_rule_setup("4:add_di:1.0", base3)
+    assert cfg4.max_fan == 4 and cfg4.self_draw_mode == "add_di"
+    assert rm4 is not None and len(rm4) == 1 and rm4[0][0].max_fan == 4
+
+    # Default empty rule-mix preserves 3-fan
+    cfg_def, rm_def = _resolve_rule_setup("", base3)
+    assert cfg_def.max_fan == 3 and rm_def is None
+
+    # Verify v8 global_obs[48..51] encoding under 4-fan game
+    g4 = Game(seed=777, config=cfg4)
+    st4 = g4.reset()
+    rec4 = PublicRecorder(g4)
+    _, glob4, _, _, _ = encode_v8_from_game(st4, rec4, 0, g4.legal_actions(0))
+    assert np.isclose(glob4[48], 4.0 / 6.0)
+    assert glob4[49] == 0.0 and glob4[50] == 1.0 and glob4[51] == 0.0
+
+    # Same 4-fan pure-suit seven-pairs hand (pure_suit=2 + seven_pairs=2 = 4 fan):
+    # pays 8 pts under 3-fan cap, 16 pts under 4-fan cap!
+    h_4fan = Hand.from_strings("1W 1W 2W 2W 3W 3W 5W 5W 7W 7W 8W 8W 9W 9W".split())
+    res3 = calculate_fan(h_4fan, WinContext(self_draw=False), base3)
+    res4 = calculate_fan(h_4fan, WinContext(self_draw=False), cfg4)
+    assert res3.fan == 3 and res3.score_per_payer == 8
+    assert res4.fan == 4 and res4.score_per_payer == 16
+
+
+def test_p1_weighted_override_ce_and_aux_replay_missing_mask(tmp_path: Path):
+    """P1-4 & P1-5: Verify `_weighted_policy_ce` boosts override sample weight and
+    `_AuxShardReplayBuffer` masks absent optional heads rather than feeding fake zero targets."""
+    from tools.train_v7_ppo import _AuxShardReplayBuffer
+    from tools.train_v7_sl import _weighted_policy_ce
+
+    logits = torch.tensor([[2.0, 0.0], [0.0, 2.0]], requires_grad=True)
+    targets = torch.tensor([0, 0], dtype=torch.long)  # sample 1 is wrong!
+    ov = torch.tensor([False, True])
+    l1 = _weighted_policy_ce(logits, targets, ov, override_weight=1.0)
+    l5 = _weighted_policy_ce(logits, targets, ov, override_weight=5.0)
+    assert float(l5.item()) > float(l1.item()) * 1.4
+
+    # Create a legacy-style shard WITHOUT oracle_pong_trap / oracle_big_dealin / oracle_opp_qidu
+    n = 16
+    np.savez_compressed(
+        tmp_path / "shard_0000.npz",
+        tile_obs=np.zeros((n, 27, 42), dtype=np.float16),
+        global_obs=np.zeros((n, 56), dtype=np.float16),
+        seq_tiles=np.full((n, 128), 27, dtype=np.uint8),
+        seq_meta=np.zeros((n, 128, 14), dtype=np.float16),
+        legal_mask=np.ones((n, 637), dtype=np.bool_),
+        action_idx=np.zeros((n,), dtype=np.int16),
+        final_score=np.zeros((n,), dtype=np.float32),
+        phase_id=np.full((n,), 2, dtype=np.uint8),
+        oracle_dealin=np.zeros((n, 27), dtype=np.uint8),
+        oracle_tile_loc=np.ones((n, 27, 4), dtype=np.uint8),
+        oracle_opp_tenpai=np.zeros((n, 3), dtype=np.uint8),
+        oracle_opp_pure=np.zeros((n, 3, 3), dtype=np.uint8),
+        oracle_opp_active=np.ones((n, 3), dtype=np.uint8),
+    )
+    buf = _AuxShardReplayBuffer(tmp_path, seed=7)
+    *_, flags = buf.sample_batch(8, torch.device("cpu"))
+    assert flags == {"has_gen4": False, "has_next_opp": False, "has_qidu": False}
+

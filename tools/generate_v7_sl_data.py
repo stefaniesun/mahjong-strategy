@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import multiprocessing as mp
 import os
@@ -59,6 +60,22 @@ from state.action_space import action_to_index
 _WORKER_TEACHERS: dict[str, object] = {}
 _WORKER_CFG = None
 _CACHE_MODULES = ("assistant.winner_inference", "assistant.swap_v2", "assistant.swap_v1")
+_PERSONA_FIXED_ID: dict[str, int] = {
+    "human_flush": 101,
+    "human_qidu": 202,
+    "human_greed": 303,
+    "human_pong": 404,
+}
+
+
+def _file_sha256(path: Path | None) -> str | None:
+    if path is None or not path.is_file():
+        return None
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _release_caches() -> None:
@@ -282,7 +299,7 @@ def extract_gen4_oracle_labels(
     return pong_trap, big_dealin
 
 
-def _init_worker(teacher_names: list[str]) -> None:
+def _init_worker(teacher_names: list[str], teacher_ckpt_str: str = "") -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     global _WORKER_TEACHERS, _WORKER_CFG
@@ -292,10 +309,12 @@ def _init_worker(teacher_names: list[str]) -> None:
     from assistant.bot import AssistantPolicy
     from assistant.zoo import load_version, parse_zoo_spec
     from play.ai import DEFAULT_V7_PPO
-    from policies.human_archetypes import HumanArchetypePolicy, PERSONA_CATALOG
+    from policies.human_archetypes import HumanArchetypePolicy
     from policies.rule_policy import RulePolicy
     from policies.rule_policy_plus import PlusConfig, RulePlusPolicy
     from policies.tile_seq_policy import TileSeqPolicy
+
+    pinned_ckpt = Path(teacher_ckpt_str) if teacher_ckpt_str else DEFAULT_V7_PPO
 
     if any(
         n in ("v7_ppo", "exact_v7_ppo", "v7_ppo_rand", "gen1_ppo", "human_flush", "human_qidu", "human_greed", "human_pong")
@@ -311,7 +330,7 @@ def _init_worker(teacher_names: list[str]) -> None:
     def _get_shared_v7() -> TileSeqPolicy:
         nonlocal shared_base_v7
         if shared_base_v7 is None:
-            shared_base_v7 = TileSeqPolicy(DEFAULT_V7_PPO, device="cpu", stochastic=False)
+            shared_base_v7 = TileSeqPolicy(pinned_ckpt, device="cpu", stochastic=False)
         return shared_base_v7
 
     for name in set(teacher_names):
@@ -322,11 +341,13 @@ def _init_worker(teacher_names: list[str]) -> None:
         elif name == "exact_v7_ppo":
             from policies.exact_endgame_arbiter import ExactEndgameNeuralPolicy
 
-            _WORKER_TEACHERS[name] = ExactEndgameNeuralPolicy(DEFAULT_V7_PPO, device="cpu")
+            _WORKER_TEACHERS[name] = ExactEndgameNeuralPolicy(pinned_ckpt, device="cpu")
         elif name == "v7_ppo_rand":
-            _WORKER_TEACHERS[name] = TileSeqPolicy(DEFAULT_V7_PPO, device="cpu", stochastic=True, temperature=0.45)
-        elif name in ("human_flush", "human_qidu", "human_greed", "human_pong"):
-            _WORKER_TEACHERS[name] = HumanArchetypePolicy(name, base_policy=_get_shared_v7(), seed=hash(name) & 0xFFFF)
+            _WORKER_TEACHERS[name] = TileSeqPolicy(pinned_ckpt, device="cpu", stochastic=True, temperature=0.45)
+        elif name in _PERSONA_FIXED_ID:
+            _WORKER_TEACHERS[name] = HumanArchetypePolicy(
+                name, base_policy=_get_shared_v7(), seed=_PERSONA_FIXED_ID[name]
+            )
         elif name == "gen1_ppo":
             gen1_p = ROOT / "training_artifacts" / "v7_rust_run1" / "best_v7_ppo_v020_500upd.pt"
             _WORKER_TEACHERS[name] = TileSeqPolicy(gen1_p, device="cpu", stochastic=False)
@@ -461,6 +482,13 @@ def _generate_shard(args: tuple) -> dict:
     seq_m_list: list[np.ndarray] = []
     mask_list: list[np.ndarray] = []
     act_list: list[int] = []
+    raw_act_list: list[int] = []
+    arb_override_list: list[int] = []
+    arb_reason_list: list[int] = []
+    enum_status_list: list[int] = []
+    enum_ms_list: list[float] = []
+    deal_seed_list: list[int] = []
+    step_idx_list: list[int] = []
     score_list: list[float] = []
     phase_list: list[int] = []
     policy_mask_list: list[int] = []
@@ -496,14 +524,22 @@ def _generate_shard(args: tuple) -> dict:
         return rs_cache[key]
 
     total_steps = 0
+    arb_enum_complete = 0
+    arb_enum_limit = 0
+    arb_enum_ms_vals: list[float] = []
+    arb_reason_counts: dict[str, int] = {}
+    arb_override_deals: set[int] = set()
+
     for g in range(num_games):
         seed = seed_start + g
         dealer = seed % 4
         cfg = _pick_rule_for_seed(rule_mix, seed)
         rs_game = _get_rs_game(cfg)
-        lineup = [rng.choice(teacher_names) for _ in range(4)]
+        # Per-game deterministic rng seeded strictly from `seed` (100% invariant to shard_games & worker count!)
+        g_rng = random.Random(seed * 10007 + 13)
+        lineup = [g_rng.choice(teacher_names) for _ in range(4)]
         if record_set and not any(t in record_set for t in lineup):
-            lineup[rng.randrange(4)] = rng.choice(record_sorted)
+            lineup[g_rng.randrange(4)] = g_rng.choice(record_sorted)
 
         # Deterministic wall & dice shared between Python Game and RustGame
         py_rng_clone = random.Random(seed)
@@ -529,6 +565,11 @@ def _generate_shard(args: tuple) -> dict:
             legal = py_game.legal_actions(actor)
             t_name = lineup[actor]
             pol = _WORKER_TEACHERS[t_name]
+            # Per-(seed, step, actor, persona) deterministic RNG reset -> zero worker/PYTHONHASHSEED drift
+            if hasattr(pol, "rng") and t_name in _PERSONA_FIXED_ID:
+                pol.rng = random.Random(
+                    seed * 131071 + steps * 257 + actor * 37 + _PERSONA_FIXED_ID[t_name]
+                )
             if getattr(pol, "uses_rust_v7", False):
                 act = pol.choose_from_rust(rs_game, actor, legal)
             elif hasattr(pol, "choose_from_game"):
@@ -540,6 +581,18 @@ def _generate_shard(args: tuple) -> dict:
             is_rec_teacher = (record_set is None or t_name in record_set)
             is_nontrivial = (keep_forced or len(legal) > 1)
             should_record = is_nontrivial and (is_rec_teacher or (record_all_aux and py_game.state.phase == "play"))
+
+            diag = getattr(pol, "last_diag", None) if is_rec_teacher else None
+            if diag is not None and is_nontrivial:
+                if diag["enum_status_code"] == 1:
+                    arb_enum_complete += 1
+                elif diag["enum_status_code"] == 2:
+                    arb_enum_limit += 1
+                arb_enum_ms_vals.append(float(diag["enum_ms"]))
+                if diag.get("overridden"):
+                    rsn_str = str(diag.get("reason") or "unknown")
+                    arb_reason_counts[rsn_str] = arb_reason_counts.get(rsn_str, 0) + 1
+                    arb_override_deals.add(int(seed))
 
             if should_record:
                 tile_f, glob_f, seq_t, seq_m, mask_b = (
@@ -555,6 +608,13 @@ def _generate_shard(args: tuple) -> dict:
                 seq_m_list.append(np.asarray(seq_m, dtype=np.float16).reshape(s_len, s_meta))
                 mask_list.append(np.asarray(mask_b, dtype=np.bool_))
                 act_list.append(act_idx)
+                raw_act_list.append(int(diag["raw_action_id"]) if diag is not None else act_idx)
+                arb_override_list.append(1 if (diag is not None and diag.get("overridden")) else 0)
+                arb_reason_list.append(int(diag["reason_id"]) if diag is not None else 0)
+                enum_status_list.append(int(diag["enum_status_code"]) if diag is not None else 0)
+                enum_ms_list.append(float(diag["enum_ms"]) if diag is not None else 0.0)
+                deal_seed_list.append(int(seed))
+                step_idx_list.append(int(steps))
                 policy_mask_list.append(1 if is_rec_teacher else 0)
                 game_actors.append(actor)
 
@@ -606,6 +666,13 @@ def _generate_shard(args: tuple) -> dict:
         "seq_meta": np.stack(seq_m_list, axis=0) if n else np.zeros((0, s_len, s_meta), dtype=np.float16),
         "legal_mask": np.stack(mask_list, axis=0) if n else np.zeros((0, V7_ACTION_SIZE), dtype=np.bool_),
         "action_idx": np.asarray(act_list, dtype=np.int16),
+        "raw_action_idx": np.asarray(raw_act_list, dtype=np.int16),
+        "arbiter_override": np.asarray(arb_override_list, dtype=np.uint8),
+        "arbiter_reason_id": np.asarray(arb_reason_list, dtype=np.uint8),
+        "endgame_enum_status": np.asarray(enum_status_list, dtype=np.uint8),
+        "endgame_enum_ms": np.asarray(enum_ms_list, dtype=np.float16),
+        "deal_seed": np.asarray(deal_seed_list, dtype=np.int32),
+        "step_idx": np.asarray(step_idx_list, dtype=np.uint16),
         "final_score": np.asarray(score_list, dtype=np.float32),
         "phase_id": np.asarray(phase_list, dtype=np.uint8),
     }
@@ -629,13 +696,23 @@ def _generate_shard(args: tuple) -> dict:
 
     elapsed = time.time() - t0
     size_mb = shard_path.stat().st_size / (1024 * 1024)
+    teacher_samples = int(sum(policy_mask_list))
     return {
         "shard_idx": shard_idx,
         "file": shard_path.name,
         "seed_start": seed_start,
         "games": num_games,
         "samples": n,
+        "teacher_samples": teacher_samples,
         "steps": total_steps,
+        "arbiter": {
+            "enum_complete": arb_enum_complete,
+            "enum_limit": arb_enum_limit,
+            "overrides": int(sum(arb_override_list)),
+            "unique_override_deals": len(arb_override_deals),
+            "reasons": arb_reason_counts,
+            "mean_enum_ms": round(float(np.mean(arb_enum_ms_vals)), 3) if arb_enum_ms_vals else 0.0,
+        },
         "size_mb": round(size_mb, 2),
         "elapsed_sec": round(elapsed, 2),
     }
@@ -657,6 +734,12 @@ def main() -> None:
         type=str,
         default="",
         help="Optional comma-separated subset of --teachers whose turns are recorded as SL targets (default: record all)",
+    )
+    parser.add_argument(
+        "--teacher-ckpt",
+        type=Path,
+        default=None,
+        help="Explicitly pin neural base checkpoint for v7_ppo / exact_v7_ppo / human_* teachers (prevents DEFAULT_V7_PPO drift)",
     )
     parser.add_argument(
         "--no-oracle",
@@ -771,22 +854,45 @@ def main() -> None:
     t0 = time.time()
     completed = dict(existing)
 
+    from play.ai import DEFAULT_V7_PPO
+
+    resolved_teacher_ckpt = args.teacher_ckpt if args.teacher_ckpt is not None else DEFAULT_V7_PPO
+    teacher_ckpt_sha = _file_sha256(resolved_teacher_ckpt)
+
     def _save_manifest() -> None:
         shards_sorted = [completed[k] for k in sorted(completed.keys())]
+        tot_enum_comp = sum((s.get("arbiter") or {}).get("enum_complete", 0) for s in shards_sorted)
+        tot_enum_lim = sum((s.get("arbiter") or {}).get("enum_limit", 0) for s in shards_sorted)
+        tot_overrides = sum((s.get("arbiter") or {}).get("overrides", 0) for s in shards_sorted)
+        tot_ov_deals = sum((s.get("arbiter") or {}).get("unique_override_deals", 0) for s in shards_sorted)
+        agg_reasons: dict[str, int] = {}
+        for s in shards_sorted:
+            for rk, rv in ((s.get("arbiter") or {}).get("reasons") or {}).items():
+                agg_reasons[rk] = agg_reasons.get(rk, 0) + int(rv)
         payload = {
-            "version": f"{args.encoder_version}_sl_npz_v4" if args.encoder_version == "v8" else (
+            "version": f"{args.encoder_version}_sl_npz_v5" if args.encoder_version == "v8" else (
                 "v7_sl_npz_v3" if with_gen4_oracle else ("v7_sl_npz_v2" if with_oracle else "v7_sl_npz_v1")
             ),
             "encoder_version": f"rust.encoder.{args.encoder_version}",
             "rule_mix": args.rule_mix or "default",
             "teachers": teacher_names,
             "record_teachers": record_names or teacher_names,
+            "teacher_ckpt": str(resolved_teacher_ckpt),
+            "teacher_ckpt_sha256": teacher_ckpt_sha,
             "record_all_aux": args.record_all_aux,
             "with_oracle": with_oracle,
             "with_gen4_oracle": with_gen4_oracle,
             "seed_start": args.seed_start,
             "total_games": sum(s["games"] for s in shards_sorted),
             "total_samples": sum(s["samples"] for s in shards_sorted),
+            "total_teacher_samples": sum(s.get("teacher_samples", s["samples"]) for s in shards_sorted),
+            "arbiter_summary": {
+                "enum_complete": tot_enum_comp,
+                "enum_limit": tot_enum_lim,
+                "overrides": tot_overrides,
+                "unique_override_deals": tot_ov_deals,
+                "reasons": agg_reasons,
+            },
             "total_size_mb": round(sum(s["size_mb"] for s in shards_sorted), 2),
             "dims": list(mahjong_rust.v8_dims() if args.encoder_version == "v8" else mahjong_rust.v7_dims()),
             "shards": shards_sorted,
@@ -799,7 +905,7 @@ def main() -> None:
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=args.workers,
             initializer=_init_worker,
-            initargs=(teacher_names,),
+            initargs=(teacher_names, str(resolved_teacher_ckpt)),
         ) as ex:
             done_now = 0
             for res in ex.map(_generate_shard, tasks):

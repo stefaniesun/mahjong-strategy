@@ -79,6 +79,10 @@ def _load_shard(path: Path) -> dict[str, np.ndarray]:
             "seq_meta": data["seq_meta"],
             "legal_mask": data["legal_mask"],
             "action_idx": data["action_idx"],
+            "raw_action_idx": data["raw_action_idx"] if "raw_action_idx" in data.files else data["action_idx"],
+            "arbiter_override": data["arbiter_override"] if "arbiter_override" in data.files else np.zeros(len(data["action_idx"]), dtype=np.uint8),
+            "endgame_enum_status": data["endgame_enum_status"] if "endgame_enum_status" in data.files else np.zeros(len(data["action_idx"]), dtype=np.uint8),
+            "deal_seed": data["deal_seed"] if "deal_seed" in data.files else None,
             "final_score": data["final_score"],
             "phase_id": data["phase_id"] if "phase_id" in data.files else np.full(len(data["action_idx"]), 2, dtype=np.uint8),
             "policy_mask": data["policy_mask"] if "policy_mask" in data.files else np.ones(len(data["action_idx"]), dtype=np.uint8),
@@ -166,6 +170,9 @@ def _iter_shard_batches(
             shard["phase_id"][sl],
             torch.from_numpy(shard["policy_mask"][sl].astype(np.bool_)),
             oracle_batch,
+            torch.from_numpy(shard["arbiter_override"][sl].astype(np.bool_)),
+            torch.from_numpy(shard["raw_action_idx"][sl].astype(np.int64)),
+            shard["endgame_enum_status"][sl],
         )
 
 
@@ -274,6 +281,23 @@ def _compute_aux_loss(
     return aux_total, parts
 
 
+def _weighted_policy_ce(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    arb_override: torch.Tensor,
+    *,
+    override_weight: float = 1.0,
+    label_smoothing: float = 0.0,
+) -> torch.Tensor:
+    if logits.shape[0] == 0:
+        return logits.new_zeros(())
+    if abs(override_weight - 1.0) <= 1e-6 or not arb_override.any():
+        return F.cross_entropy(logits, targets, label_smoothing=label_smoothing)
+    per_row = F.cross_entropy(logits, targets, reduction="none", label_smoothing=label_smoothing)
+    weights = torch.where(arb_override, torch.full_like(per_row, float(override_weight)), torch.ones_like(per_row))
+    return (per_row * weights).sum() / weights.sum().clamp(min=1e-6)
+
+
 @torch.no_grad()
 def _evaluate(
     model: TileSeqNet,
@@ -304,6 +328,10 @@ def _evaluate(
     total_correct = 0
     phase_correct = [0, 0, 0, 0]
     phase_total = [0, 0, 0, 0]
+    arb_ov_total = 0
+    arb_ov_reproduced = 0
+    arb_keep_total = 0
+    arb_false_override = 0
 
     # Exact Oracle calibration accumulators
     dealin_n = 0
@@ -328,7 +356,9 @@ def _evaluate(
 
     for sp in val_shards:
         shard = _load_shard(sp)
-        for tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, pol_m, oracle_b in _iter_shard_batches(
+        for (
+            tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, pol_m, oracle_b, arb_ov, raw_act, enum_st
+        ) in _iter_shard_batches(
             shard, batch_size, shuffle=False, rng=rng
         ):
             tile_obs = tile_obs.to(device, non_blocking=True)
@@ -339,6 +369,8 @@ def _evaluate(
             act = act.to(device, non_blocking=True)
             val_t = val_t.to(device, non_blocking=True)
             pol_m = pol_m.to(device, non_blocking=True)
+            arb_ov_d = arb_ov.to(device, non_blocking=True)
+            raw_act_d = raw_act.to(device, non_blocking=True)
             ph_t = torch.from_numpy(ph.astype(np.int64)).to(device, non_blocking=True)
             oracle_t = tuple(x.to(device, non_blocking=True) for x in oracle_b) if (use_aux and oracle_b is not None) else None
 
@@ -379,6 +411,15 @@ def _evaluate(
                     if cnt:
                         phase_total[p_id] += cnt
                         phase_correct[p_id] += int(corr[m_ph].sum())
+                # Track exact endgame arbiter reproduction vs false-override rates
+                ov_pol = arb_ov_d[pol_m]
+                if ov_pol.any():
+                    arb_ov_total += int(ov_pol.sum().item())
+                    arb_ov_reproduced += int((preds[ov_pol] == act[pol_m][ov_pol]).sum().item())
+                enum_pol = torch.from_numpy((enum_st == 1)).to(device)[pol_m] & (~ov_pol)
+                if enum_pol.any():
+                    arb_keep_total += int(enum_pol.sum().item())
+                    arb_false_override += int((preds[enum_pol] != raw_act_d[pol_m][enum_pol]).sum().item())
 
             if use_aux and oracle_t is not None:
                 o_dealin, o_loc, o_tenpai, o_pure, o_active = oracle_t[:5]
@@ -445,6 +486,12 @@ def _evaluate(
         "value_mae_pts": round((total_vmae / denom) * 10.0, 3),
         "acc": round(total_correct / denom, 5),
         "phase_acc": phase_acc,
+        "arbiter_eval": {
+            "override_n": arb_ov_total,
+            "override_recall": round(arb_ov_reproduced / arb_ov_total, 4) if arb_ov_total else None,
+            "complete_keep_n": arb_keep_total,
+            "false_override_rate": round(arb_false_override / arb_keep_total, 4) if arb_keep_total else None,
+        },
     }
     if use_aux:
         res["aux_loss"] = round(total_auxloss / denom, 5)
@@ -520,6 +567,12 @@ def main() -> None:
         action="store_true",
         help="Enable Gen5 explicit eye-to-hand Belief-Feedback policy loop (Flamingo tanh(0) gated residual)",
     )
+    parser.add_argument(
+        "--override-loss-weight",
+        type=float,
+        default=1.0,
+        help="Policy CE loss multiplier on exact endgame arbiter override samples (e.g. 5.0; aux loss unchanged)",
+    )
     parser.add_argument("--label-smoothing", type=float, default=0.0)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--val-shards", type=int, default=0, help="Number of tail shards for val (0 = auto 5%, min 1)")
@@ -563,6 +616,19 @@ def main() -> None:
         n_val = min(n_val, len(shards) - 1)
         train_shards = shards[:-n_val]
         val_shards = shards[-n_val:]
+        # Enforce strict deal-level isolation between train_shards and val_shards
+        tr_deals: set[int] = set()
+        for sp in train_shards:
+            with np.load(sp) as d:
+                if "deal_seed" in d.files:
+                    tr_deals.update(int(x) for x in np.unique(d["deal_seed"]))
+        if tr_deals:
+            for sp in val_shards:
+                with np.load(sp) as d:
+                    if "deal_seed" in d.files:
+                        overlap = tr_deals.intersection(int(x) for x in np.unique(d["deal_seed"]))
+                        if overlap:
+                            raise ValueError(f"Deal-level leakage detected between train and val shards: {sorted(overlap)[:5]}")
 
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "reports").mkdir(parents=True, exist_ok=True)
@@ -661,7 +727,9 @@ def main() -> None:
 
         for sp in order:
             shard = _load_shard(sp)
-            for tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, pol_m, oracle_b in _iter_shard_batches(
+            for (
+                tile_obs, glob_obs, seq_t, seq_m, mask, act, val_t, ph, pol_m, oracle_b, arb_ov, _raw_act, _enum_st
+            ) in _iter_shard_batches(
                 shard, args.batch_size, shuffle=True, rng=rng
             ):
                 tile_obs = tile_obs.to(device, non_blocking=True)
@@ -672,6 +740,7 @@ def main() -> None:
                 act = act.to(device, non_blocking=True)
                 val_t = val_t.to(device, non_blocking=True)
                 pol_m = pol_m.to(device, non_blocking=True)
+                arb_ov = arb_ov.to(device, non_blocking=True)
                 ph_t = torch.from_numpy(ph.astype(np.int64)).to(device, non_blocking=True)
                 oracle_t = (
                     tuple(x.to(device, non_blocking=True) for x in oracle_b)
@@ -684,7 +753,13 @@ def main() -> None:
                     if enable_aux and oracle_t is not None:
                         out = model.forward_with_aux(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
                         ploss = (
-                            F.cross_entropy(out.policy_logits[pol_m], act[pol_m], label_smoothing=args.label_smoothing)
+                            _weighted_policy_ce(
+                                out.policy_logits[pol_m],
+                                act[pol_m],
+                                arb_ov[pol_m],
+                                override_weight=args.override_loss_weight,
+                                label_smoothing=args.label_smoothing,
+                            )
                             if pol_m.any()
                             else out.policy_logits.new_zeros(())
                         )
@@ -705,7 +780,13 @@ def main() -> None:
                     else:
                         out = model(tile_obs, glob_obs, seq_t, seq_m, legal_mask=mask)
                         ploss = (
-                            F.cross_entropy(out.policy_logits[pol_m], act[pol_m], label_smoothing=args.label_smoothing)
+                            _weighted_policy_ce(
+                                out.policy_logits[pol_m],
+                                act[pol_m],
+                                arb_ov[pol_m],
+                                override_weight=args.override_loss_weight,
+                                label_smoothing=args.label_smoothing,
+                            )
                             if pol_m.any()
                             else out.policy_logits.new_zeros(())
                         )

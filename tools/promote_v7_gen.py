@@ -48,6 +48,33 @@ ARENA_SEED_BASE = 4_000_000
 ARENA_SEED_STRIDE = 100_000
 
 
+def _git_head_commit() -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _rule_config_dict(cfg: Any) -> dict[str, Any]:
+    return {
+        "base_score": int(cfg.base_score),
+        "max_fan": int(cfg.max_fan),
+        "self_draw_mode": str(cfg.self_draw_mode),
+        "ming_gang_each": int(cfg.ming_gang_each),
+        "buji_gang_each": int(cfg.buji_gang_each),
+    }
+
+
 def file_sha256(path: Path | str | None) -> str | None:
     if not path:
         return None
@@ -902,6 +929,32 @@ def _cmd_neural(args: argparse.Namespace) -> None:
     for r in reasons:
         print("  -", r)
 
+    rule_meta = _rule_config_dict(cfg)
+    git_rev = _git_head_commit()
+    report_payload: dict[str, Any] = {
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "git_commit": git_rev,
+        "gen_id": args.gen_id,
+        "candidate": str(args.candidate),
+        "candidate_sha256": cand_sha,
+        "candidate_update": cand_meta.get("update"),
+        "candidate_source": (cand_meta.get("eval_metrics") or {}).get("source", "raw"),
+        "champion": str(args.champion),
+        "champion_sha256": champ_sha,
+        "parent_champion_id": parent_champ_id,
+        "rule_config": rule_meta,
+        "seed_start": seed_start,
+        "seed_range": [seed_start, seed_start + args.deals - 1],
+        "min_lcb": args.min_lcb,
+        "result": res,
+        "passed": neural_ok,
+        "reasons": reasons,
+    }
+    if getattr(args, "out", None) is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(report_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"Saved neural evaluation report: {args.out}")
+
     if args.registry and args.gen_id:
         with registry_lock(args.registry):
             reg = load_registry(args.registry)
@@ -914,7 +967,9 @@ def _cmd_neural(args: argparse.Namespace) -> None:
             if overlap:
                 raise ValueError("Tier 1 seeds already used by a concurrent evaluation")
             patch: dict[str, Any] = {
-                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "timestamp": report_payload["timestamp"],
+                "git_commit": git_rev,
+                "rule_config": rule_meta,
                 "checkpoint": str(args.candidate),
                 "candidate_sha256": cand_sha,
                 "parent_champion": str(args.champion),
@@ -1042,7 +1097,17 @@ def _cmd_arena(args: argparse.Namespace) -> None:
                 if margin["deals"] < max(1, args.min_paired_deals):
                     extra_failures.append(f"FAIL completeness: insufficient paired deals for {name}")
 
-            # Compare each source independently. Never substitute a CLI hash for missing report evidence.
+            from engine.config import active_rule_config
+
+            std_rule = _rule_config_dict(active_rule_config())
+            rep_rule = data.get("rule_config") if isinstance(data, dict) else None
+            if rep_rule is not None and (
+                int(rep_rule.get("max_fan", std_rule["max_fan"])) != std_rule["max_fan"]
+                or str(rep_rule.get("self_draw_mode", std_rule["self_draw_mode"])) != std_rule["self_draw_mode"]
+            ):
+                extra_failures.append(f"FAIL rule_config: arena report rule {rep_rule} != standard {std_rule}")
+            elif isinstance(data, dict) and "rule_config" in data and rep_rule is None:
+                extra_failures.append("FAIL rule_config: missing arena rule_config metadata")
             evidence = existing or {}
             parent_id = evidence.get("parent_champion_id")
             if args.allow_arena_only and not evidence.get("neural_gate"):
@@ -1294,6 +1359,7 @@ def main() -> None:
     p_neu.add_argument("--self-draw-mode", type=str, choices=["add_di", "add_fan"], default=None)
     p_neu.add_argument("--gen-id", type=str, default=None)
     p_neu.add_argument("--registry", type=Path, default=None)
+    p_neu.add_argument("--out", type=Path, default=None, help="Optional JSON file to save full neural duel report")
     p_neu.add_argument(
         "--promote-without-arena",
         action="store_true",

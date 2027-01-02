@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import os
@@ -139,8 +140,39 @@ def _encode_active_pair(
     return env_ids, actors, l_pack, o_pack, priv_np
 
 
+def _state_dict_sha256(model: TileSeqNet) -> str:
+    """Fast deterministic SHA-256 over `model.state_dict()` tensor shapes & raw bytes."""
+    h = hashlib.sha256()
+    sd = model.state_dict()
+    for k in sorted(sd.keys()):
+        t = sd[k].detach().cpu().contiguous()
+        h.update(k.encode("utf-8"))
+        h.update(str(tuple(t.shape)).encode("ascii"))
+        h.update(str(t.dtype).encode("ascii"))
+        h.update(t.numpy().tobytes())
+    return h.hexdigest()
+
+
+def _resolve_rule_setup(
+    rule_mix_spec: str,
+    base_cfg: RuleConfig,
+) -> tuple[RuleConfig, list[tuple[RuleConfig, float]] | None]:
+    """Resolve effective base `RuleConfig` and optional per-seed `rule_mix`.
+
+    Fixes single-rule `--rule-mix '4:add_di:1.0'`: when `rule_mix` specifies a single rule,
+    `effective_cfg` itself becomes that rule so BOTH `RustVecEnv` training tables and internal
+    paired peak-selection (`_evaluate_paired_vs_anchor`) run under the requested rule!
+    """
+    if not rule_mix_spec or not rule_mix_spec.strip():
+        return base_cfg, None
+    rm = _parse_rule_mix(rule_mix_spec, base_cfg)
+    if len(rm) == 1:
+        return rm[0][0], rm
+    return base_cfg, rm
+
+
 def _apply_env_rule(vec_env, env_idx: int, rule_mix: list[tuple[RuleConfig, float]] | None, seed: int) -> None:
-    if not rule_mix or len(rule_mix) <= 1 or not hasattr(vec_env, "set_env_rule"):
+    if not rule_mix or not hasattr(vec_env, "set_env_rule"):
         return
     rcfg = _pick_rule_for_seed(rule_mix, seed)
     vec_env.set_env_rule(
@@ -176,75 +208,187 @@ def _apply_gpu_archetype_logits(
     mask_t: torch.Tensor,
     persona_np: np.ndarray,
 ) -> torch.Tensor:
-    """Vectorized GPU opponent style perturbation (1=flush, 2=qidu, 3=greed, 4=pong).
+    """Calibrated vectorized GPU opponent style perturbation (1=flush, 2=qidu, 3=greed, 4=pong).
 
-    Consumes strictly the opponent's own observation tensor `(tile_t, glob_t, mask_t)` — zero leakage.
+    Aligned 1:1 in scale and triggers with `policies/human_archetypes.py` (swap_three,
+    declare_void, 3-void-1 / 2-void-1 flush chase, 4+ pair qidu protection, greed pass-win,
+    and aggressive pong-drive) while consuming strictly the opponent's own observation tensor.
     """
     if not np.any(persona_np > 0):
         return logits
     p_t = torch.from_numpy(persona_np).to(logits.device, dtype=torch.long)
     out = logits.clone()
+    dev = logits.device
+
     counts = torch.round(tile_t[:, :, 4] * 4.0)             # [N, 27] own concealed counts 0..4
-    own_meld = (tile_t[:, :, 10] > 0.1).float()             # [N, 27] own meld presence
+    own_meld_val = tile_t[:, :, 10]                         # [N, 27] >0 for pong/kong
+    own_meld = (own_meld_val > 0.1).float()                 # [N, 27]
     is_void = tile_t[:, :, 26] > 0.5                        # [N, 27] own void suit mask
-    has_melds = own_meld.sum(dim=-1) > 0.5                  # [N]
+    n_melds = own_meld.sum(dim=-1)                          # [N]
+    has_melds = n_melds > 0.5                               # [N]
+    has_void_in_hand = ((counts > 0.5) & is_void).any(dim=-1)
+    wall_rem = glob_t[:, 5] * 108.0                         # [N]
 
-    # 1 = human_flush (清一色狂: push dominant non-void suit when >=7 tiles & 0 off-suit melds)
-    m1 = p_t == 1
+    is_swap = glob_t[:, 0] > 0.5
+    is_decl = glob_t[:, 1] > 0.5
+    is_play = ~(is_swap | is_decl)
+
+    c_suits = counts.view(-1, 3, 9).sum(dim=-1) + 3.0 * own_meld.view(-1, 3, 9).sum(dim=-1)  # [N, 3]
+
+    # ---------- Opening Phase (Swap Three 142..637 & Declare Void 139..142) ----------
+    m_open_flush = (p_t == 1) & (is_swap | is_decl)
+    if m_open_flush.any():
+        out[m_open_flush] = out[m_open_flush] * (0.65 / 1.20)
+        max_s = c_suits.argmax(dim=-1)
+        min_s = c_suits.argmin(dim=-1)
+        for s_idx in range(3):
+            sw_lo, sw_hi = 142 + 165 * s_idx, 142 + 165 * (s_idx + 1)
+            is_max = (max_s == s_idx) & m_open_flush & is_swap
+            is_not_max = (max_s != s_idx) & m_open_flush & is_swap
+            if is_max.any():
+                out[is_max, sw_lo:sw_hi] -= 4.2
+            if is_not_max.any():
+                short_b = torch.where(c_suits[is_not_max, s_idx] <= 4.0, 2.5, 1.2).unsqueeze(1)
+                out[is_not_max, sw_lo:sw_hi] += short_b
+            is_min_decl = (min_s == s_idx) & m_open_flush & is_decl
+            if is_min_decl.any():
+                out[is_min_decl, 139 + s_idx] += 2.2
+
+    m_open_qp = ((p_t == 2) | (p_t == 4)) & is_decl
+    if m_open_qp.any():
+        out[m_open_qp] = out[m_open_qp] * 0.60
+        pairs_by_s = torch.div(counts.long().view(-1, 3, 9), 2, rounding_mode="floor").sum(dim=-1).float()
+        out[m_open_qp, 139:142] -= 1.6 * pairs_by_s[m_open_qp]
+
+    # ---------- Play Phase: 1 = human_flush (清一色狂魔) ----------
+    m1 = (p_t == 1) & is_play
     if m1.any():
-        out[m1] = out[m1] * 0.74
-        c_s = counts.view(-1, 3, 9).sum(dim=-1) + 3.0 * own_meld.view(-1, 3, 9).sum(dim=-1)  # [N, 3]
-        v_s = is_void.view(-1, 3, 9)[:, :, 0]                                                 # [N, 3]
-        m_s = own_meld.view(-1, 3, 9).sum(dim=-1) > 0.5                                       # [N, 3]
-        score_s = c_s.masked_fill(v_s, -99.0)
-        dom_s = score_s.argmax(dim=-1)                                                        # [N]
-        dom_cnt = score_s.gather(1, dom_s.unsqueeze(-1)).squeeze(-1)
-        meld_cnt_suits = m_s.long().sum(dim=-1)
-        dom_has_meld = m_s.gather(1, dom_s.unsqueeze(-1)).squeeze(-1)
-        no_off_meld = (meld_cnt_suits == 0) | ((meld_cnt_suits == 1) & dom_has_meld)
-        active_f = m1 & (dom_cnt >= 7.0) & no_off_meld
-        if active_f.any():
-            tile_suits = (torch.arange(27, device=logits.device) // 9).unsqueeze(0)           # [1, 27]
-            is_dom = tile_suits == dom_s.unsqueeze(1)                                         # [N, 27]
-            is_off_nv = (~is_dom) & (~is_void)
-            disc_bias = torch.where(is_off_nv, 1.15, torch.where(is_dom, -1.05, 0.0))
-            pong_bias = torch.where(is_dom, 1.35, -1.50)
-            af = active_f.unsqueeze(1)
-            out[:, 0:27] = out[:, 0:27] + torch.where(af, disc_bias, 0.0)
-            out[:, 27:54] = out[:, 27:54] + torch.where(af, pong_bias, 0.0)
+        out[m1] = out[m1] * (0.65 / 1.20)
+        v_s = is_void.view(-1, 3, 9)[:, :, 0]                                   # [N, 3]
+        m_s = own_meld.view(-1, 3, 9).sum(dim=-1) > 0.5                         # [N, 3]
+        meld_suit_cnt = m_s.long().sum(dim=-1)                                  # [N]
+        # Count active opponents void in each suit s (tile_t[:, s*9, 27..30], active = glob_t[:, 16..19] < 0.5)
+        opp_active = (glob_t[:, 16:19] < 0.5).float()                           # [N, 3]
+        opp_void_s = (tile_t[:, [0, 9, 18], 27:30] > 0.5).float()               # [N, 3(suit), 3(opp)]
+        other_void_cnt = (opp_void_s * opp_active.unsqueeze(1)).sum(dim=-1)     # [N, 3]
 
-    # 2 = human_qidu (七对党: 0 melds & >=4 pairs -> keep pairs, shed singletons, refuse pongs)
-    m2 = (p_t == 2) & (~has_melds)
+        best_str = torch.zeros_like(wall_rem)
+        best_suit = torch.zeros_like(p_t)
+        for s_idx in range(3):
+            ok_s = (~v_s[:, s_idx]) & ((meld_suit_cnt == 0) | ((meld_suit_cnt == 1) & m_s[:, s_idx]))
+            cnt = c_suits[:, s_idx]
+            ov = other_void_cnt[:, s_idx]
+            st_s = torch.zeros_like(wall_rem)
+            st_s = torch.where((cnt >= 9.0), torch.full_like(st_s, 1.00), st_s)
+            st_s = torch.where((cnt >= 7.0) & (wall_rem >= 28.0), torch.maximum(st_s, torch.full_like(st_s, 0.75)), st_s)
+            st_s = torch.where((cnt >= 8.0) & (wall_rem >= 12.0), torch.maximum(st_s, 0.85 + 0.15 * (cnt - 8.0).clamp(min=0.0)), st_s)
+            st_s = torch.where((ov >= 2.0) & (cnt >= 5.0) & (wall_rem >= 18.0), torch.maximum(st_s, 0.90 + 0.12 * (cnt - 5.0).clamp(min=0.0)), st_s)
+            st_s = torch.where((ov >= 3.0) & (cnt >= 4.0) & (wall_rem >= 18.0), torch.maximum(st_s, 1.15 + 0.12 * (cnt - 4.0).clamp(min=0.0)), st_s)
+            st_s = torch.where(ok_s, st_s.clamp(max=1.60), torch.zeros_like(st_s))
+            better = st_s > best_str
+            best_str = torch.where(better, st_s, best_str)
+            best_suit = torch.where(better, torch.full_like(best_suit, s_idx), best_suit)
+
+        af = m1 & (best_str > 0.0)
+        if af.any():
+            tile_suits = (torch.arange(27, device=dev) // 9).unsqueeze(0)       # [1, 27]
+            is_dom = tile_suits == best_suit.unsqueeze(1)                       # [N, 27]
+            is_off_nv = (~is_dom) & (~is_void)
+            has_off = (counts * is_off_nv.float()).sum(dim=-1) > 0.5            # [N]
+            st_col = (best_str / 1.20).unsqueeze(1)                             # temperature-matched
+
+            can_shed = af & (~has_void_in_hand)
+            if can_shed.any():
+                disc_b = torch.where(
+                    is_off_nv,
+                    5.2 * st_col,
+                    torch.where(is_dom & has_off.unsqueeze(1), -3.5 * st_col, torch.zeros_like(st_col)),
+                )
+                out[:, 0:27] = out[:, 0:27] + torch.where(can_shed.unsqueeze(1), disc_b, 0.0)
+
+            pong_b = torch.where(is_dom, 4.2 * st_col, -7.5 * st_col)
+            kong_b = torch.where(is_dom, 4.0 * st_col, -7.0 * st_col)
+            af_col = af.unsqueeze(1)
+            out[:, 27:54] = out[:, 27:54] + torch.where(af_col, pong_b, 0.0)
+            out[:, 58:85] = out[:, 58:85] + torch.where(af_col, kong_b, 0.0)
+            # Pass mixed cheap win when 1-2 off-suit tiles remain early/mid game
+            off_cnt = (counts * is_off_nv.float()).sum(dim=-1)
+            pass_flush = af & (wall_rem >= 18.0) & (off_cnt >= 1.0) & (off_cnt <= 2.0) & mask_t[:, 54] & mask_t[:, 57]
+            if pass_flush.any():
+                out[pass_flush, 57] += 3.0
+
+    # ---------- Play Phase: 2 = human_qidu (七对门清党) ----------
+    m2 = (p_t == 2) & is_play & (~has_melds) & (wall_rem >= 6.0)
     if m2.any():
-        pair_slots = ((counts >= 2.0).long() + (counts >= 4.0).long()).sum(dim=-1)
+        nv_counts = torch.where(is_void, torch.zeros_like(counts), counts)
+        pair_slots = torch.div(nv_counts.long(), 2, rounding_mode="floor").sum(dim=-1)
         aq = m2 & (pair_slots >= 4)
         if aq.any():
-            out[aq] = out[aq] * 0.76
-            is_single = (counts == 1.0) & (~is_void)
-            is_pair = counts == 2.0
-            q_disc = torch.where(is_single, 1.15, torch.where(is_pair, -1.35, 0.0))
-            aq2 = aq.unsqueeze(1)
-            out[:, 0:27] = out[:, 0:27] + torch.where(aq2, q_disc, 0.0)
-            out[aq, 27:54] -= 2.20
-            out[aq, 58:85] -= 2.20
+            out[aq] = out[aq] * (0.60 / 1.15)
+            q_str = torch.where(pair_slots >= 5, 2.10 / 1.15, 1.35 / 1.15).unsqueeze(1)
+            out[aq, 27:54] -= 9.5 * q_str[aq]
+            out[aq, 58:139] -= 8.5 * q_str[aq]
+            aq_clean = aq & (~has_void_in_hand)
+            if aq_clean.any():
+                mid_mask = ((torch.arange(27, device=dev) % 9) >= 2) & ((torch.arange(27, device=dev) % 9) <= 6)
+                tenpai_mid = ((pair_slots >= 6).unsqueeze(1) & mid_mask.unsqueeze(0)).float() * 1.3
+                q_disc = torch.where(
+                    (counts == 1.0) & (~is_void),
+                    6.2 * q_str + tenpai_mid,
+                    torch.where(
+                        (counts == 3.0) & (~is_void),
+                        5.5 * q_str,
+                        torch.where((counts == 2.0) | (counts == 4.0), -7.5 * q_str, torch.zeros_like(q_str)),
+                    ),
+                )
+                out[:, 0:27] = out[:, 0:27] + torch.where(aq_clean.unsqueeze(1), q_disc, 0.0)
 
-    # 3 = human_greed (贪牌怪: pass discard win when wall >= 18 to chase zimo / higher fan)
-    m3 = p_t == 3
+    # ---------- Play Phase: 3 = human_greed (贪牌赌徒) ----------
+    m3 = (p_t == 3) & is_play
     if m3.any():
-        out[m3] = out[m3] * 0.85
-        wall_rem = glob_t[:, 5] * 108.0
-        can_greed = m3 & (wall_rem >= 18.0) & mask_t[:, 54] & mask_t[:, 57]
-        if can_greed.any():
-            out[can_greed, 57] += 1.75
+        out[m3] = out[m3] * (0.65 / 1.25)
+        active_opps = (glob_t[:, 16:19] < 0.5).long().sum(dim=-1)
+        from_prev = glob_t[:, 44] > 0.5
+        # Estimate whether hand lacks big-hand structure (not pure suit & <3 melds) -> cheap 0-1 fan discard win
+        v_s3 = is_void.view(-1, 3, 9)[:, :, 0]
+        max_s3 = c_suits.masked_fill(v_s3, -99.0).max(dim=-1).values
+        likely_cheap = (max_s3 < 13.5) & (n_melds <= 2.5)
+        can_win_pass = m3 & mask_t[:, 54] & mask_t[:, 57]
+        g_strong = can_win_pass & likely_cheap & (wall_rem >= 16.0) & (active_opps >= 2)
+        g_mild = can_win_pass & (~g_strong) & (wall_rem >= 26.0) & (active_opps >= 2)
+        if g_strong.any():
+            out[g_strong, 57] += (5.0 + 1.2 * from_prev[g_strong].float())
+        if g_mild.any():
+            out[g_mild, 57] += 2.6
+        can_kong3 = m3 & (wall_rem >= 6.0)
+        if can_kong3.any():
+            out[can_kong3, 58:139] += 3.0
+        m3_clean = m3 & (~has_void_in_hand)
+        if m3_clean.any():
+            keep_pair = torch.where(counts >= 2.0, -1.0, 0.0)
+            out[:, 0:27] = out[:, 0:27] + torch.where(m3_clean.unsqueeze(1), keep_pair, 0.0)
 
-    # 4 = human_pong (碰碰胡狂: aggressive pong/kong + pair retention)
-    m4 = p_t == 4
+    # ---------- Play Phase: 4 = human_pong (猛攻碰碰党) ----------
+    m4 = (p_t == 4) & is_play
     if m4.any():
-        out[m4] = out[m4] * 0.80
-        out[m4, 27:54] += 1.45
-        out[m4, 58:139] += 1.05
-        p_disc = torch.where((counts == 1.0) & (~is_void), 0.65, torch.where(counts == 2.0, -0.85, 0.0))
-        out[:, 0:27] = out[:, 0:27] + torch.where(m4.unsqueeze(1), p_disc, 0.0)
+        out[m4] = out[m4] * (0.70 / 1.15)
+        pairs_or_trips = ((counts >= 2.0) & (~is_void)).long().sum(dim=-1)
+        p_high = m4 & ((n_melds >= 2.0) | (pairs_or_trips >= 4))
+        p_mid = m4 & (~p_high) & (((n_melds >= 1.0) & (pairs_or_trips >= 2)) | (pairs_or_trips >= 3))
+        if p_high.any():
+            out[p_high, 27:54] += 4.4
+        if p_mid.any():
+            out[p_mid, 27:54] += 2.5
+        m4_kong = m4 & (wall_rem >= 6.0)
+        if m4_kong.any():
+            out[m4_kong, 58:139] += 2.2
+        p_drive = (p_high | p_mid) & (~has_void_in_hand)
+        if p_drive.any():
+            hi_col = p_high.unsqueeze(1)
+            s_bonus = torch.where(hi_col, 2.6, 1.6)
+            p_pen = torch.where(hi_col, -2.6, -1.4)
+            p_disc = torch.where((counts == 1.0) & (~is_void), s_bonus, torch.where(counts >= 2.0, p_pen, 0.0))
+            out[:, 0:27] = out[:, 0:27] + torch.where(p_drive.unsqueeze(1), p_disc, 0.0)
 
     return out.masked_fill(~mask_t, -1e9)
 
@@ -1094,9 +1238,18 @@ def _evaluate_paired_vs_anchor(
     }
 
 
-def _save_policy_ckpt(path: Path, model: TileSeqNet, update: int, eval_metrics: dict | None) -> None:
+def _save_policy_ckpt(
+    path: Path,
+    model: TileSeqNet,
+    update: int,
+    eval_metrics: dict | None,
+    *,
+    source: str = "raw",
+    weights_sha256: str | None = None,
+) -> None:
     tmp = path.with_suffix(".tmp.pt")
     enc_ver = "rust.encoder.v8" if model.config.is_v8 else "rust.encoder.v7"
+    w_sha = weights_sha256 or _state_dict_sha256(model)
     torch.save(
         {
             "architecture": "tile_seq_v7",
@@ -1104,11 +1257,99 @@ def _save_policy_ckpt(path: Path, model: TileSeqNet, update: int, eval_metrics: 
             "model_config": model.config.to_dict(),
             "model_state_dict": model.state_dict(),
             "update": update,
+            "source": source,
+            "weights_sha256": w_sha,
             "eval_metrics": eval_metrics,
         },
         tmp,
     )
     os.replace(tmp, path)
+
+
+class _AuxShardReplayBuffer:
+    """Streams play-phase samples from SL `.npz` shards for exact 7-head + next-opp calibration during PPO.
+
+    Never treats missing optional labels as zero-targets: tracks exact per-head availability flags
+    (`has_gen4`, `has_next_opp`, `has_qidu`) and touches ONLY auxiliary loss (zero policy-gradient impact).
+    """
+
+    def __init__(self, data_dir: Path, seed: int = 42) -> None:
+        from tools.train_v7_sl import _discover_shards, _load_shard
+
+        self._load_shard = _load_shard
+        self.shards = _discover_shards(data_dir)
+        self.rng = np.random.default_rng(seed)
+        self.shard_order = list(range(len(self.shards)))
+        self.rng.shuffle(self.shard_order)
+        self.shard_ptr = 0
+        self.cur_shard: dict[str, np.ndarray] | None = None
+        self.play_indices: np.ndarray = np.zeros((0,), dtype=np.int64)
+        self.row_ptr = 0
+        self._advance_shard()
+
+    def _advance_shard(self) -> None:
+        for _ in range(len(self.shards)):
+            sp = self.shards[self.shard_order[self.shard_ptr]]
+            self.shard_ptr = (self.shard_ptr + 1) % len(self.shards)
+            if self.shard_ptr == 0:
+                self.rng.shuffle(self.shard_order)
+            sh = self._load_shard(sp)
+            if "oracle_dealin" not in sh:
+                continue
+            play_idx = np.nonzero(sh["phase_id"] >= 2)[0]
+            if len(play_idx) > 0:
+                self.rng.shuffle(play_idx)
+                self.cur_shard = sh
+                self.play_indices = play_idx
+                self.row_ptr = 0
+                return
+        raise ValueError("No SL shards with play-phase Oracle labels found in --aux-replay-dir")
+
+    def sample_batch(self, batch_size: int, device: torch.device) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        tuple[torch.Tensor, ...],
+        dict[str, bool],
+    ]:
+        if self.cur_shard is None or self.row_ptr + batch_size > len(self.play_indices):
+            self._advance_shard()
+        assert self.cur_shard is not None
+        sl = self.play_indices[self.row_ptr : self.row_ptr + batch_size]
+        self.row_ptr += len(sl)
+        sh = self.cur_shard
+
+        has_gen4 = ("oracle_pong_trap" in sh) and ("oracle_big_dealin" in sh)
+        has_next_opp = "oracle_next_opp_act" in sh
+        has_qidu = "oracle_opp_qidu" in sh
+
+        n = len(sl)
+        z27 = np.zeros((n, 27), dtype=np.float32)
+        neg1 = np.full((n,), -1, dtype=np.int64)
+        z3 = np.zeros((n, 3), dtype=np.float32)
+        oracle_t = (
+            torch.from_numpy(sh["oracle_dealin"][sl].astype(np.float32)).to(device, non_blocking=True),
+            torch.from_numpy(sh["oracle_tile_loc"][sl].astype(np.float32)).to(device, non_blocking=True),
+            torch.from_numpy(sh["oracle_opp_tenpai"][sl].astype(np.float32)).to(device, non_blocking=True),
+            torch.from_numpy(sh["oracle_opp_pure"][sl].astype(np.float32)).to(device, non_blocking=True),
+            torch.from_numpy(sh["oracle_opp_active"][sl].astype(np.float32)).to(device, non_blocking=True),
+            torch.from_numpy(sh["oracle_pong_trap"][sl].astype(np.float32) if has_gen4 else z27).to(device, non_blocking=True),
+            torch.from_numpy(sh["oracle_big_dealin"][sl].astype(np.float32) if has_gen4 else z27).to(device, non_blocking=True),
+            torch.from_numpy(sh["oracle_next_opp_act"][sl].astype(np.int64) if has_next_opp else neg1).to(device, non_blocking=True),
+            torch.from_numpy(sh["oracle_opp_qidu"][sl].astype(np.float32) if has_qidu else z3).to(device, non_blocking=True),
+        )
+        flags = {"has_gen4": has_gen4, "has_next_opp": has_next_opp, "has_qidu": has_qidu}
+        return (
+            torch.from_numpy(sh["tile_obs"][sl].astype(np.float32)).to(device, non_blocking=True),
+            torch.from_numpy(sh["global_obs"][sl].astype(np.float32)).to(device, non_blocking=True),
+            torch.from_numpy(sh["seq_tiles"][sl].astype(np.int64)).to(device, non_blocking=True),
+            torch.from_numpy(sh["seq_meta"][sl].astype(np.float32)).to(device, non_blocking=True),
+            torch.from_numpy(sh["phase_id"][sl].astype(np.int64)).to(device, non_blocking=True),
+            oracle_t,
+            flags,
+        )
 
 
 def _training_seed_range(args: argparse.Namespace, start_update: int, seed_cursor: int) -> tuple[int, int]:
@@ -1147,7 +1388,13 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("outputs/v7_ppo_run1"))
     parser.add_argument("--num-envs", type=int, default=256, help="Parallel Rust tables")
     parser.add_argument("--games-per-update", type=int, default=512, help="Completed games per PPO update")
-    parser.add_argument("--updates", type=int, default=2000, help="Total PPO updates")
+    parser.add_argument("--updates", type=int, default=2000, help="Total PPO updates (sets LR schedule horizon)")
+    parser.add_argument(
+        "--stop-at-update",
+        type=int,
+        default=0,
+        help="Optional early pause checkpoint (e.g. 250 for P2 short-run gate) while keeping --updates LR horizon for seamless --resume",
+    )
     parser.add_argument("--ppo-epochs", type=int, default=3)
     parser.add_argument("--minibatch-size", type=int, default=2048)
     parser.add_argument("--lr", type=float, default=1e-4)
@@ -1243,6 +1490,29 @@ def main() -> None:
         default=0.0,
         help="Exponential moving average shadow weight decay (e.g. 0.995; 0 disables EMA)",
     )
+    parser.add_argument(
+        "--eval-raw-too",
+        action="store_true",
+        help="When EMA is enabled, also evaluate raw learner on identical eval deals for ablation logging",
+    )
+    parser.add_argument(
+        "--aux-replay-dir",
+        type=Path,
+        default=None,
+        help="Optional SL shard directory to replay real 7-head (incl. pong_trap & big_dealin) auxiliary labels during PPO",
+    )
+    parser.add_argument(
+        "--aux-replay-coef",
+        type=float,
+        default=0.20,
+        help="Loss weight for --aux-replay-dir real 7-head calibration (default 0.20)",
+    )
+    parser.add_argument(
+        "--aux-replay-batch",
+        type=int,
+        default=256,
+        help="Play-phase batch size sampled per PPO minibatch from --aux-replay-dir (default 256)",
+    )
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--resume", action="store_true")
@@ -1258,7 +1528,7 @@ def main() -> None:
 
     device = _select_device(args.device)
     use_amp, amp_dtype = _amp_settings(device, args.no_amp)
-    cfg = active_rule_config()
+    cfg, rule_mix = _resolve_rule_setup(args.rule_mix, active_rule_config())
 
     args.out.mkdir(parents=True, exist_ok=True)
     snap_dir = args.out / "snapshots"
@@ -1266,6 +1536,7 @@ def main() -> None:
     (args.out / "reports").mkdir(parents=True, exist_ok=True)
 
     best_path = args.out / "best_v7_ppo.pt"
+    raw_best_path = args.out / "raw_best_v7_ppo.pt"
     ema_path = args.out / "ema_v7_ppo.pt"
     state_path = args.out / "latest_v7_ppo_trainstate.pt"
     hist_path = args.out / "reports" / "v7_ppo_history.json"
@@ -1373,10 +1644,12 @@ def main() -> None:
     use_ppo_aux = bool(args.ppo_aux_coef > 0.0 and learner.config.enable_aux_heads)
     if args.ppo_aux_coef > 0.0 and not learner.config.enable_aux_heads:
         print("[WARN] --ppo-aux-coef > 0 ignored because learner checkpoint has enable_aux_heads=False", flush=True)
+    aux_replay_buf: _AuxShardReplayBuffer | None = None
+    if args.aux_replay_dir is not None and args.aux_replay_coef > 0.0 and learner.config.enable_aux_heads:
+        aux_replay_buf = _AuxShardReplayBuffer(args.aux_replay_dir, seed=args.seed + 313)
     need_priv = (priv_critic is not None) or use_ppo_aux
 
     vec_env = _make_rust_vec_env(args.num_envs, cfg)
-    rule_mix = _parse_rule_mix(args.rule_mix, cfg) if args.rule_mix.strip() else None
     if learner.config.is_v8 and not hasattr(vec_env, "encode_active_v8"):
         raise RuntimeError(
             "V8 checkpoint requires mahjong_rust built with encoder_v8. Rebuild with maturin build --release."
@@ -1411,7 +1684,8 @@ def main() -> None:
         flush=True,
     )
 
-    for upd in range(start_update, args.updates + 1):
+    end_update = args.updates if args.stop_at_update <= 0 else min(args.updates, args.stop_at_update)
+    for upd in range(start_update, end_update + 1):
         t0 = time.time()
         lr_now = _scheduled_lr(upd, args.updates, args.critic_warmup, args.lr, min_lr, args.lr_schedule)
         for pg in optimizer.param_groups:
@@ -1496,7 +1770,9 @@ def main() -> None:
                 p.requires_grad_(True)
 
         idx_gen = np.random.default_rng(args.seed + upd * 997)
-        pg_losses, vf_losses, priv_vf_losses, aux_losses, ent_vals, kl_vals, ref_kl_vals = [], [], [], [], [], [], []
+        pg_losses, vf_losses, priv_vf_losses, aux_losses, rep_aux_losses, ent_vals, kl_vals, ref_kl_vals = (
+            [], [], [], [], [], [], [], []
+        )
         if priv_critic is not None:
             priv_critic.train()
         from tools.train_v7_sl import _compute_aux_loss
@@ -1591,6 +1867,30 @@ def main() -> None:
                             )
                         loss = loss + args.ppo_aux_coef * aux_loss.float()
                         aux_losses.append(float(aux_loss.item()))
+                    if aux_replay_buf is not None:
+                        r_tile, r_glob, r_st, r_sm, r_ph, r_oracle, r_flags = aux_replay_buf.sample_batch(
+                            args.aux_replay_batch, device
+                        )
+                        has_g4_head = bool(getattr(learner.config, "enable_gen4_aux_heads", False) and r_flags["has_gen4"])
+                        has_no_head = bool(getattr(learner.config, "enable_next_opp_head", False) and r_flags["has_next_opp"])
+                        has_qd_head = bool(getattr(learner.config, "enable_qidu_aux_head", False) and r_flags["has_qidu"])
+                        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                            r_out = learner.forward_with_aux(r_tile, r_glob, r_st, r_sm)
+                            r_aux_loss, _ = _compute_aux_loss(
+                                r_out,
+                                r_ph,
+                                r_oracle,
+                                w_dealin=1.0,
+                                w_loc=0.6,
+                                w_tenpai=0.5,
+                                w_pure=0.5,
+                                w_pong_trap=0.5 if has_g4_head else 0.0,
+                                w_big_dealin=0.8 if has_g4_head else 0.0,
+                                w_next_opp=0.25 if has_no_head else 0.0,
+                                w_qidu=0.5 if has_qd_head else 0.0,
+                            )
+                        loss = loss + float(args.aux_replay_coef) * r_aux_loss.float()
+                        rep_aux_losses.append(float(r_aux_loss.item()))
                     pg_losses.append(float(pg_loss.item()))
                     vf_losses.append(float(vf_loss.item()))
                     ent_vals.append(float(ent.item()))
@@ -1625,8 +1925,11 @@ def main() -> None:
         gps = r_stats["games"] / max(1e-6, t_roll)
 
         eval_m = None
-        if upd % args.eval_every == 0 or upd == args.updates:
-            cand_model = ema_learner if ema_learner is not None else learner
+        cand_model = ema_learner if ema_learner is not None else learner
+        cand_source = "ema" if ema_learner is not None else "raw"
+        cand_sha: str | None = None
+        if upd % args.eval_every == 0 or upd == args.updates or upd == end_update:
+            cand_sha = _state_dict_sha256(cand_model)
             eval_m = _evaluate_paired_vs_anchor(
                 learner=cand_model,
                 anchor=anchor,
@@ -1638,16 +1941,47 @@ def main() -> None:
                 use_amp=use_amp,
                 amp_dtype=amp_dtype,
             )
+            eval_m["source"] = cand_source
+            eval_m["update"] = upd
+            eval_m["weights_sha256"] = cand_sha
+            eval_m["rule_config"] = {"max_fan": cfg.max_fan, "self_draw_mode": cfg.self_draw_mode}
+            if args.eval_raw_too and ema_learner is not None:
+                raw_m = _evaluate_paired_vs_anchor(
+                    learner=learner,
+                    anchor=anchor,
+                    num_deals=args.eval_deals,
+                    eval_envs=args.num_envs,
+                    seed_start=args.eval_seed_start,
+                    cfg=cfg,
+                    device=device,
+                    use_amp=use_amp,
+                    amp_dtype=amp_dtype,
+                )
+                raw_sha = _state_dict_sha256(learner)
+                eval_m["raw_score_vs_sl"] = raw_m["score_vs_sl"]
+                eval_m["raw_ci95"] = raw_m["ci95"]
+                eval_m["raw_weights_sha256"] = raw_sha
+                raw_best_prev = max(
+                    (float(h["eval"].get("raw_score_vs_sl", -1e9)) for h in history if h.get("eval")),
+                    default=-1e9,
+                )
+                if raw_m["score_vs_sl"] > raw_best_prev:
+                    raw_m["source"] = "raw"
+                    raw_m["update"] = upd
+                    raw_m["weights_sha256"] = raw_sha
+                    _save_policy_ckpt(raw_best_path, learner, upd, raw_m, source="raw", weights_sha256=raw_sha)
             if ema_learner is not None:
-                eval_m["source"] = "ema"
-                _save_policy_ckpt(ema_path, ema_learner, upd, eval_m)
+                _save_policy_ckpt(ema_path, ema_learner, upd, eval_m, source="ema", weights_sha256=cand_sha)
             if eval_m["score_vs_sl"] > best_eval_score:
                 best_eval_score = eval_m["score_vs_sl"]
-                _save_policy_ckpt(best_path, cand_model, upd, eval_m)
+                _save_policy_ckpt(best_path, cand_model, upd, eval_m, source=cand_source, weights_sha256=cand_sha)
 
         if upd % args.snapshot_every == 0:
+            # P0-1 fix: always save the exact evaluated model (`cand_model` = EMA when active, else raw)
+            # into `snapshots/` so every checkpoint admitted to `snapshot_paths` matches `eval_m` bit-for-bit!
             sp = snap_dir / f"v7_ppo_upd_{upd:04d}.pt"
-            _save_policy_ckpt(sp, learner, upd, eval_m)
+            sp_sha = cand_sha or _state_dict_sha256(cand_model)
+            _save_policy_ckpt(sp, cand_model, upd, eval_m, source=cand_source, weights_sha256=sp_sha)
             add_to_pool = _should_add_snapshot_to_pool(
                 elite_only=args.elite_only_snapshots,
                 eval_m=eval_m,
@@ -1677,6 +2011,7 @@ def main() -> None:
             "vf_loss": round(float(np.mean(vf_losses)), 5),
             "priv_vf_loss": round(float(np.mean(priv_vf_losses)), 5) if priv_vf_losses else None,
             "aux_loss": round(float(np.mean(aux_losses)), 5) if aux_losses else None,
+            "replay_aux_loss": round(float(np.mean(rep_aux_losses)), 5) if rep_aux_losses else None,
             "entropy": round(float(np.mean(ent_vals)), 5),
             "kl": round(float(np.mean(kl_vals)), 5),
             "ref_kl": round(float(np.mean(ref_kl_vals)), 5),
@@ -1717,11 +2052,12 @@ def main() -> None:
         )
         pvf_str = f" pvf={rec['priv_vf_loss']:.4f}" if rec.get("priv_vf_loss") is not None else ""
         aux_str = f" aux={rec['aux_loss']:.4f}" if rec.get("aux_loss") is not None else ""
+        raux_str = f" rAux={rec['replay_aux_loss']:.4f}" if rec.get("replay_aux_loss") is not None else ""
         tag = "[WARMUP] " if is_warmup else ""
         print(
             f"{tag}[Upd {upd:04d}/{args.updates:04d}] games={total_games_done:,} ({gps:.1f} g/s) lr={lr_now:.1e} | "
             f"opp={opp_label} sc={rec['rollout_score']:+.3f}{pm_str} n={n_samples:,} | "
-            f"vf={rec['vf_loss']:.4f}{pvf_str}{aux_str} ent={rec['entropy']:.3f} kl={rec['kl']:.4f} rKL={rec['ref_kl']:.4f} | "
+            f"vf={rec['vf_loss']:.4f}{pvf_str}{aux_str}{raux_str} ent={rec['entropy']:.3f} kl={rec['kl']:.4f} rKL={rec['ref_kl']:.4f} | "
             f"roll={t_roll:.1f}s opt={t_opt:.1f}s{eval_str}",
             flush=True,
         )

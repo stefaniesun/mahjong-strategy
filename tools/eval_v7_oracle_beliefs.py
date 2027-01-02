@@ -70,6 +70,7 @@ class _Accum:
         self.acc = 0
         self.p_sum = 0.0
         self.y_sum = 0.0
+        self._pairs: list[tuple[float, float]] = []
 
     def add(self, p: float, y: float) -> None:
         pc = max(1e-6, min(1.0 - 1e-6, float(p)))
@@ -80,10 +81,30 @@ class _Accum:
         self.acc += int((pc >= 0.5) == (yf >= 0.5))
         self.p_sum += pc
         self.y_sum += yf
+        self._pairs.append((pc, yf))
 
     def summary(self) -> dict:
         if self.n == 0:
             return {"n": 0}
+        # Rare-event precision/recall (@0.20 and @0.50) + Top-5% high-risk bucket calibration
+        tp20 = fp20 = fn20 = 0
+        for pc, yf in self._pairs:
+            pos = yf >= 0.5
+            pred20 = pc >= 0.20
+            if pred20 and pos:
+                tp20 += 1
+            elif pred20 and not pos:
+                fp20 += 1
+            elif (not pred20) and pos:
+                fn20 += 1
+        prec20 = round(tp20 / (tp20 + fp20), 4) if (tp20 + fp20) > 0 else None
+        rec20 = round(tp20 / (tp20 + fn20), 4) if (tp20 + fn20) > 0 else None
+
+        ranked = sorted(self._pairs, key=lambda xy: xy[0], reverse=True)
+        top_k = max(1, self.n // 20)
+        top_slice = ranked[:top_k]
+        top5_pred = round(sum(x[0] for x in top_slice) / len(top_slice), 4)
+        top5_true = round(sum(x[1] for x in top_slice) / len(top_slice), 4)
         return {
             "n": self.n,
             "brier": round(self.brier / self.n, 5),
@@ -91,6 +112,10 @@ class _Accum:
             "acc": round(self.acc / self.n, 4),
             "mean_p": round(self.p_sum / self.n, 4),
             "mean_y": round(self.y_sum / self.n, 4),
+            "prec_at_020": prec20,
+            "rec_at_020": rec20,
+            "top5pct_pred": top5_pred,
+            "top5pct_true": top5_true,
         }
 
 
@@ -100,6 +125,8 @@ def evaluate_beliefs(
     num_games: int = 200,
     seed_start: int = 860000,
     device_arg: str = "auto",
+    all_seats: bool = False,
+    table_mode: str = "assistant",
 ) -> dict:
     device = (
         torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -112,10 +139,23 @@ def evaluate_beliefs(
     model.eval()
 
     cfg = active_rule_config()
-    bots = [AssistantPolicy(stochastic=False) for _ in range(4)]
+    if table_mode == "human_league":
+        from policies.human_archetypes import HumanArchetypePolicy
+        from policies.tile_seq_policy import TileSeqPolicy
+
+        base_pol = TileSeqPolicy(ckpt_path, device=str(device), stochastic=False)
+        bots = [
+            base_pol,
+            HumanArchetypePolicy("human_flush", base_policy=base_pol, seed=101),
+            HumanArchetypePolicy("human_qidu", base_policy=base_pol, seed=202),
+            HumanArchetypePolicy("human_greed", base_policy=base_pol, seed=303),
+        ]
+    else:
+        bots = [AssistantPolicy(stochastic=False) for _ in range(4)]
 
     has_gen4 = bool(getattr(model.config, "enable_gen4_aux_heads", False))
     has_qidu = bool(getattr(model.config, "enable_qidu_aux_head", False))
+    has_next_opp = bool(getattr(model.config, "enable_next_opp_head", False))
     keys = (
         ("dealin", "wall_all", "wall_dead_iso", "tenpai", "pure")
         + (("pong_trap", "big_dealin") if has_gen4 else ())
@@ -123,6 +163,8 @@ def evaluate_beliefs(
     )
     nn_acc = {k: _Accum() for k in keys}
     dc_acc = {k: _Accum() for k in keys}
+    next_opp_preds: list[tuple[int, int, int]] = []  # (game_idx, actor, ev_pos, pred_cls)
+    by_wall_stage: dict[str, _Accum] = {"early": _Accum(), "mid": _Accum(), "late": _Accum()}
 
     for g in range(num_games):
         seed = seed_start + g
@@ -136,7 +178,8 @@ def evaluate_beliefs(
             if actor is None:
                 break
             legal = game.legal_actions(actor)
-            if st.phase == "play" and actor == 0 and st.pending_discard is None and st.pending_rob_kong is None and len(legal) > 1:
+            seat_ok = True if all_seats else (actor == 0)
+            if st.phase == "play" and seat_ok and st.pending_discard is None and st.pending_rob_kong is None and len(legal) > 1:
                 o_dealin, o_loc, o_tenpai, o_pure, o_active = extract_oracle_labels(st, actor)
                 o_pt, o_bd = extract_gen4_oracle_labels(st, actor, cfg) if has_gen4 else (None, None)
                 o_qd = extract_qidu_oracle_labels(st, actor) if has_qidu else None
@@ -157,6 +200,9 @@ def evaluate_beliefs(
                 nn_pt = bel["pong_trap_prob"][0].cpu().numpy() if has_gen4 and "pong_trap_prob" in bel else None
                 nn_bd = bel["big_dealin_prob"][0].cpu().numpy() if has_gen4 and "big_dealin_prob" in bel else None
                 nn_qd = bel["opp_qidu_prob"][0].cpu().numpy() if has_qidu and "opp_qidu_prob" in bel else None
+                if has_next_opp and "next_opp_prob" in bel:
+                    pred_no = int(bel["next_opp_prob"][0].argmax().item())
+                    next_opp_preds.append((actor, len(rec.action_events), pred_no))
 
                 # 2) decision_core predictions (exact same public snapshot)
                 uniq = list(dict.fromkeys(legal))
@@ -178,9 +224,12 @@ def evaluate_beliefs(
                 ]
 
                 # Score deal-in risk on legal discard tiles in hand
+                w_rem = len(st.wall)
+                w_stage = "early" if w_rem > 36 else ("mid" if w_rem > 16 else "late")
                 for ti, dc_r in dc_cand_risk.items():
                     y = float(o_dealin[ti])
                     nn_acc["dealin"].add(float(nn_dealin[ti]), y)
+                    by_wall_stage[w_stage].add(float(nn_dealin[ti]), y)
                     dc_acc["dealin"].add(dc_r, y)
                     if has_gen4 and nn_pt is not None and o_pt is not None:
                         nn_acc["pong_trap"].add(float(nn_pt[ti]), float(o_pt[ti]))
@@ -220,13 +269,55 @@ def evaluate_beliefs(
 
             act = bots[actor].choose_from_game(st, rec, actor, legal)
             rec.step(actor, act)
+        if has_next_opp and next_opp_preds:
+            from tools.generate_v7_sl_data import _next_opp_event_label
+
+            for p_actor, ev_pos, pred_c in next_opp_preds:
+                true_c = _next_opp_event_label(rec.action_events, ev_pos, p_actor)
+                if true_c >= 0:
+                    if "_no_pairs" not in locals():
+                        _no_pairs: list[tuple[int, int]] = []
+                    _no_pairs.append((pred_c, true_c))
+            next_opp_preds.clear()
+
+    next_opp_summary = None
+    if "_no_pairs" in locals() and _no_pairs:
+        def _cat(c: int) -> str:
+            return "discard" if c < 27 else ("claim" if c < 54 else "win")
+
+        cat_tot = {"discard": 0, "claim": 0, "win": 0}
+        cat_exact = {"discard": 0, "claim": 0, "win": 0}
+        cat_hit = {"discard": 0, "claim": 0, "win": 0}
+        for pc, tc in _no_pairs:
+            ct = _cat(tc)
+            cat_tot[ct] += 1
+            if pc == tc:
+                cat_exact[ct] += 1
+            if _cat(pc) == ct:
+                cat_hit[ct] += 1
+        next_opp_summary = {
+            "n": len(_no_pairs),
+            "exact_acc": round(sum(cat_exact.values()) / len(_no_pairs), 4),
+            "by_kind": {
+                k: {
+                    "n": cat_tot[k],
+                    "exact_recall": round(cat_exact[k] / cat_tot[k], 4) if cat_tot[k] else None,
+                    "kind_recall": round(cat_hit[k] / cat_tot[k], 4) if cat_tot[k] else None,
+                }
+                for k in ("discard", "claim", "win")
+            },
+        }
 
     report = {
         "checkpoint": str(ckpt_path),
         "games": num_games,
         "seed_start": seed_start,
+        "all_seats": all_seats,
+        "table_mode": table_mode,
         "neural": {k: nn_acc[k].summary() for k in keys},
         "decision_core": {k: dc_acc[k].summary() for k in keys},
+        "dealin_by_wall_stage": {k: v.summary() for k, v in by_wall_stage.items()},
+        "next_opp": next_opp_summary,
     }
     print(f"\n=== Oracle Belief Calibration ({num_games} blind games, seed={seed_start}) ===")
     for k in keys:
@@ -250,10 +341,25 @@ def main() -> None:
     parser.add_argument("--games", type=int, default=200)
     parser.add_argument("--seed-start", type=int, default=860000)
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--all-seats", action="store_true", help="Audit all 4 seats instead of seat 0 only")
+    parser.add_argument(
+        "--table-mode",
+        type=str,
+        default="assistant",
+        choices=("assistant", "human_league"),
+        help="Table policies: 'assistant' (comparability baseline) or 'human_league' (neural + 3 personas)",
+    )
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args()
 
-    rep = evaluate_beliefs(args.ckpt, num_games=args.games, seed_start=args.seed_start, device_arg=args.device)
+    rep = evaluate_beliefs(
+        args.ckpt,
+        num_games=args.games,
+        seed_start=args.seed_start,
+        device_arg=args.device,
+        all_seats=args.all_seats,
+        table_mode=args.table_mode,
+    )
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import time
 from typing import Any, Sequence
 
 from decision_core.build import build_decision_snapshot
@@ -346,6 +347,16 @@ def arbitrate_with_exact_endgame(
     return lead_action_id, None, None
 
 
+ARBITER_REASON_IDS: dict[str, int] = {
+    "exact_zero_out_safety": 1,
+    "exact_lethal_dealin_rescue": 2,
+    "exact_avoid_pong_trap": 3,
+    "exact_rob_kong_veto": 4,
+    "exact_deny_zimo_pong": 5,
+}
+ARBITER_ID_TO_REASON: dict[int, str] = {v: k for k, v in ARBITER_REASON_IDS.items()}
+
+
 class ExactEndgameNeuralPolicy(BasePolicy):
     """Wraps `TileSeqPolicy` with zero-sampling-error `wall <= 12` exact endgame arbitration."""
 
@@ -359,6 +370,7 @@ class ExactEndgameNeuralPolicy(BasePolicy):
         self.base = TileSeqPolicy(checkpoint_path, device=device, stochastic=False)
         self.config = config
         self.last_override: dict[str, Any] | None = None
+        self.last_diag: dict[str, Any] | None = None
 
     @property
     def meta(self) -> dict[str, Any]:
@@ -375,6 +387,7 @@ class ExactEndgameNeuralPolicy(BasePolicy):
         legal_actions: Sequence[Action],
     ) -> Action:
         self.last_override = None
+        self.last_diag = None
         actions = list(legal_actions)
         if not actions:
             raise ValueError("ExactEndgameNeuralPolicy received empty legal_actions")
@@ -406,6 +419,8 @@ class ExactEndgameNeuralPolicy(BasePolicy):
         if len(uniq_actions) <= 1:
             return lead_act
 
+        lead_id = action_to_index(action_to_dict(lead_act))
+        t_enum0 = time.perf_counter()
         snap = build_decision_snapshot(
             engine_state,
             actor,
@@ -413,7 +428,19 @@ class ExactEndgameNeuralPolicy(BasePolicy):
             public_events=_recorder_to_public_events(recorder),
         )
         endgame = enumerate_endgame(snap.public)
-        if endgame.get("status") != "complete":
+        enum_ms = (time.perf_counter() - t_enum0) * 1000.0
+        st_str = str(endgame.get("status", "incomplete"))
+        self.last_diag = {
+            "enum_status": st_str,
+            "enum_status_code": 1 if st_str == "complete" else 2,
+            "enum_ms": round(enum_ms, 3),
+            "raw_action_id": lead_id,
+            "chosen_action_id": lead_id,
+            "overridden": False,
+            "reason": None,
+            "reason_id": 0,
+        }
+        if st_str != "complete":
             return lead_act
 
         probs_np = torch.softmax(logits, dim=-1).cpu().numpy()
@@ -421,7 +448,6 @@ class ExactEndgameNeuralPolicy(BasePolicy):
             str(aid): float(probs_np[engine_action_to_index(act)])
             for aid, act in by_id.items()
         }
-        lead_id = action_to_index(action_to_dict(lead_act))
         cands = snap.candidates["table"].candidates
         chosen_id, reason, detail = arbitrate_with_exact_endgame(
             lead_action_id=lead_id,
@@ -432,11 +458,20 @@ class ExactEndgameNeuralPolicy(BasePolicy):
             cfg=self.config,
         )
         if reason is not None and chosen_id in by_id and chosen_id != lead_id:
+            rsn_id = ARBITER_REASON_IDS.get(reason, 0)
             self.last_override = {
                 "from": lead_id,
                 "to": chosen_id,
                 "reason": reason,
+                "reason_id": rsn_id,
                 "detail": detail,
+                "enum_ms": round(enum_ms, 3),
             }
+            self.last_diag.update(
+                chosen_action_id=chosen_id,
+                overridden=True,
+                reason=reason,
+                reason_id=rsn_id,
+            )
             return by_id[chosen_id]
         return lead_act
