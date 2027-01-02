@@ -255,9 +255,9 @@ def test_p0_1_ema_snapshot_provenance_and_elite_pool_gating(tmp_path: Path):
 
 
 def test_p0_2_registry_seed_isolation_and_overlap_rejection():
-    """P0-2: Main registry includes Gen4 [3200000..3202499] while keeping Gen3 as champion,
-    auto-allocates [3300000..3302499] cleanly disjoint from [3800000+] side benchmarks,
-    and rejects partial interval overlaps."""
+    """P0-2: Main registry includes Gen4 [3200000..3202499] and Gen5 [3300000..3302499] while keeping
+    Gen3 as champion, auto-allocates [3400000..3402499] for Gen6 cleanly disjoint from [3800000+]
+    side benchmarks, and rejects partial interval overlaps."""
     from tools.promote_v7_gen import DEFAULT_REGISTRY, choose_fresh_seed_start, load_registry
 
     reg = load_registry(DEFAULT_REGISTRY)
@@ -266,25 +266,28 @@ def test_p0_2_registry_seed_isolation_and_overlap_rejection():
     assert "gen4_v8_multirule" in gen_ids
     assert gen_ids["gen4_v8_multirule"]["promoted"] is False
     assert gen_ids["gen4_v8_multirule"]["neural_seed_range"] == [3200000, 3202499]
+    assert "gen5_closed_loop_specialist" in gen_ids
+    assert gen_ids["gen5_closed_loop_specialist"]["promoted"] is False
+    assert gen_ids["gen5_closed_loop_specialist"]["neural_seed_range"] == [3300000, 3302499]
 
     fresh_start, overlaps = choose_fresh_seed_start(
         reg,
         None,
         span=2500,
-        gen_id="gen5_closed_loop_specialist",
+        gen_id="gen6_universal_belief",
         base=3_000_000,
         stride=100_000,
         key="neural_seed_start",
         range_key="neural_seed_range",
     )
-    assert fresh_start == 3_300_000 and overlaps is False
+    assert fresh_start == 3_400_000 and overlaps is False
 
     # Partial overlap with Gen4 [3200000..3202499] must be flagged as overlapping
     _, partial_ov = choose_fresh_seed_start(
         reg,
         3_201_000,
         span=2500,
-        gen_id="gen5_closed_loop_specialist",
+        gen_id="gen6_universal_belief",
         key="neural_seed_start",
         range_key="neural_seed_range",
     )
@@ -295,7 +298,7 @@ def test_p0_2_registry_seed_isolation_and_overlap_rejection():
         reg,
         3_800_000,
         span=2500,
-        gen_id="gen5_closed_loop_specialist",
+        gen_id="gen6_universal_belief",
         key="neural_seed_start",
         range_key="neural_seed_range",
     )

@@ -250,6 +250,56 @@
       ],
       "promoted": false,
       "notes": "Encoder v8 full-action 6-head multirule baseline (70% 3fan + 20% 4fan + 10% add_fan); deployed in simulator, Gen3 remains formal registered 3-fan champion."
+    },
+    {
+      "gen_id": "gen5_closed_loop_specialist",
+      "timestamp": "2027-01-02 15:00:37",
+      "git_commit": "634c258",
+      "rule_config": {
+        "base_score": 1,
+        "max_fan": 3,
+        "self_draw_mode": "add_di",
+        "enable_heavenly_hand": false,
+        "enable_earthly_hand": false,
+        "enable_eighteen_arhats": false,
+        "ming_gang_each": 1,
+        "buji_gang_each": 0
+      },
+      "checkpoint": "training_artifacts/v9_gen5_closed_loop/best_v7_ppo.pt",
+      "candidate_sha256": "33bdb65c48195f3365f537283a6d93b23ade19dba4b11d1d5c82c6216cb00761",
+      "parent_champion": "training_artifacts/v7_gen3_cross_attn/best_v7_ppo.pt",
+      "parent_champion_id": "gen3_cross_attn_asym",
+      "champion_sha256": "29c1a897abcb53ce5efef1806a4234e0962a544c2fd6cb74db7d342d7581419a",
+      "checkpoint_update": 100,
+      "neural_seed_start": 3300000,
+      "neural_seed_range": [
+        3300000,
+        3302499
+      ],
+      "neural_min_lcb": 0.0,
+      "neural_gate": {
+        "deals": 2500,
+        "games": 10000,
+        "score_vs_sl": 0.0364,
+        "ci95": 0.0855,
+        "elapsed_sec": 746.92
+      },
+      "neural_passed": false,
+      "neural_gate_reasons": [
+        "FAIL neural gate: +0.0364 ±0.0855 (LCB=-0.0491 <= +0.0000)"
+      ],
+      "promoted": false,
+      "side_duel_vs_gen4": {
+        "seed_range": [
+          3800000,
+          3802499
+        ],
+        "deals": 2500,
+        "games": 10000,
+        "score_vs_gen4": -0.0228,
+        "ci95": 0.0655
+      },
+      "notes": "250-update P2 short-run gate stopped early (EMA upd100). All-time best 7-head blind beliefs (dealin Brier=0.03880/95.4%, wall_dead_iso=0.05191/92.0%, tenpai=83.7%, qidu=0.03690/95.3%) deployed in simulator; Gen3 remains formal 3-fan champion."
     }
   ]
 }

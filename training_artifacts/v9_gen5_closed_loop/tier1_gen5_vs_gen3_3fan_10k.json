@@ -1,0 +1,39 @@
+{
+  "timestamp": "2027-01-02 15:00:37",
+  "git_commit": "634c258",
+  "gen_id": "gen5_closed_loop_specialist",
+  "candidate": "/content/drive/MyDrive/mahjong_s4_v2/v9_gen5_closed_loop/ppo_run_gen5_3fan/best_v7_ppo.pt",
+  "candidate_sha256": "33bdb65c48195f3365f537283a6d93b23ade19dba4b11d1d5c82c6216cb00761",
+  "candidate_update": 100,
+  "candidate_source": "ema",
+  "champion": "/content/mahjong-strategy/training_artifacts/v7_gen3_cross_attn/best_v7_ppo.pt",
+  "champion_sha256": "29c1a897abcb53ce5efef1806a4234e0962a544c2fd6cb74db7d342d7581419a",
+  "parent_champion_id": "gen3_cross_attn_asym",
+  "rule_config": {
+    "base_score": 1,
+    "max_fan": 3,
+    "self_draw_mode": "add_di",
+    "enable_heavenly_hand": false,
+    "enable_earthly_hand": false,
+    "enable_eighteen_arhats": false,
+    "ming_gang_each": 1,
+    "buji_gang_each": 0
+  },
+  "seed_start": 3300000,
+  "seed_range": [
+    3300000,
+    3302499
+  ],
+  "min_lcb": 0.0,
+  "result": {
+    "deals": 2500,
+    "games": 10000,
+    "score_vs_sl": 0.0364,
+    "ci95": 0.0855,
+    "elapsed_sec": 746.92
+  },
+  "passed": false,
+  "reasons": [
+    "FAIL neural gate: +0.0364 ±0.0855 (LCB=-0.0491 <= +0.0000)"
+  ]
+}
